@@ -1137,8 +1137,21 @@ class InjectionComposer:
             and clean_text(metadata.get("summary_perspective"), 40) == "neutral_third_person"
             and detail_schema_version > 0
         )
+        from .temporal_freshness import (
+            rewrite_aged_image_observation_text,
+            should_rewrite_rendered_image_observation,
+            temporal_staleness_guard,
+        )
+
         detail_source = content if historical_detailed else (fact_text or canonical or content)
+        if should_rewrite_rendered_image_observation(memory):
+            detail_source = rewrite_aged_image_observation_text(
+                detail_source,
+                occurred_at=clean_text(getattr(memory, "occurred_at", ""), 80),
+                created_at=clean_text(getattr(memory, "created_at", ""), 80),
+            )
         detail = self._redact_sensitive_text(clean_text(detail_source, content_limit))
+        staleness_guard = temporal_staleness_guard(memory)
         if evidence and evidence != detail and evidence not in detail and not compact and vividness == 0:
             # 模糊了的记忆不再附证据原文：证据会绕过上面的模糊化，把细节又还给模型。
             detail = clean_text(f"{detail}（证据：{evidence}）", content_limit + 120)
@@ -1215,7 +1228,9 @@ class InjectionComposer:
             if line and hesitation_text:
                 line = f"{line}（此刻心态：{hesitation_text}）"
             if line:
-                return line
+                return f"{line} {staleness_guard}" if staleness_guard else line
+        if staleness_guard:
+            parts.append(staleness_guard)
         return "- " + "；".join(part for part in parts if part)
 
     def _humanized_memory_line(
@@ -1651,6 +1666,10 @@ class InjectionComposer:
         metadata = InjectionComposer._metadata_dict(memory)
 
         memory_type = clean_text(memory.memory_type, 80).lower()
+        from .temporal_freshness import is_forbidden_open_loop_type
+
+        if is_forbidden_open_loop_type(memory_type):
+            return "stable_facts" if memory_type == "user_profile" else "other_memory"
         # Group summaries use an observer voice while covering many participants.
         # Keep them available as context without turning them into the Bot's own
         # continuity or an unresolved personal promise.

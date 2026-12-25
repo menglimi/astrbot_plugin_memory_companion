@@ -7457,6 +7457,93 @@ class MemoryStore(SummaryBatchStore):
             with self._transaction_sync():
                 return self._normalize_internal_bot_self_scopes_sync()
 
+    def retire_legacy_image_observations(
+        self,
+        *,
+        min_age_hours: float = 24.0,
+        ttl_days: int = 7,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """One-time idempotent pass demoting aged legacy image_observation rows."""
+        from .temporal_freshness import retire_legacy_image_observations_in_conn
+
+        return retire_legacy_image_observations_in_conn(
+            self,
+            min_age_hours=min_age_hours,
+            ttl_days=ttl_days,
+            force=force,
+        )
+
+    async def retire_legacy_image_observations_async(
+        self,
+        *,
+        min_age_hours: float = 24.0,
+        ttl_days: int = 7,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        return await self._run_recoverable_database_operation(
+            self.retire_legacy_image_observations,
+            min_age_hours=min_age_hours,
+            ttl_days=ttl_days,
+            force=force,
+        )
+
+    async def supersede_completed_situational_assertions(
+        self,
+        *,
+        owner_bot_id: str,
+        platform: str,
+        subject_id: str,
+        completion_text: str,
+        persona_id: str = "",
+        completion_dimension: str = "",
+        completion_memory_id: str = "",
+        completion_occurred_at: str = "",
+        source_scope: str = "",
+    ) -> list[str]:
+        from .temporal_freshness import supersede_completed_situational_assertions_in_conn
+
+        return await self._run_recoverable_database_operation(
+            supersede_completed_situational_assertions_in_conn,
+            self,
+            owner_bot_id=owner_bot_id,
+            platform=platform,
+            subject_id=subject_id,
+            completion_text=completion_text,
+            persona_id=persona_id,
+            completion_dimension=completion_dimension,
+            completion_memory_id=completion_memory_id,
+            completion_occurred_at=completion_occurred_at,
+            source_scope=source_scope,
+        )
+
+    async def list_recent_group_completion_memories(
+        self,
+        *,
+        owner_bot_id: str,
+        platform: str,
+        subject_id: str,
+        since_at: str,
+        persona_id: str = "",
+        excluded_group_ids: tuple[str, ...] = (),
+        denied_group_ids: set[str] | frozenset[str] = frozenset(),
+        limit: int = 24,
+    ) -> list[dict[str, Any]]:
+        from .temporal_freshness import list_recent_group_completion_memories_in_conn
+
+        return await self._run_sync(
+            list_recent_group_completion_memories_in_conn,
+            self,
+            owner_bot_id=owner_bot_id,
+            platform=platform,
+            subject_id=subject_id,
+            since_at=since_at,
+            persona_id=persona_id,
+            excluded_group_ids=excluded_group_ids,
+            denied_group_ids=denied_group_ids,
+            limit=limit,
+        )
+
     def _normalize_legacy_manual_visibility_sync(self) -> int:
         private_cur = self._conn.execute(
             """
@@ -9104,8 +9191,12 @@ class MemoryStore(SummaryBatchStore):
 
                 replace_targets: list[MemoryRecord] = []
                 explicit_replace_ids: set[str] = set()
-                if incoming_stable:
-                    replaced = same_dimension if cardinality == "single" else []
+                incoming_short_term_active = (
+                    record.lifecycle == "short_term_candidate"
+                    and record.review_status != "pending"
+                )
+                if incoming_stable or (incoming_short_term_active and explicit_supersedes_ids):
+                    replaced = same_dimension if (incoming_stable and cardinality == "single") else []
                     explicit_replaced: list[MemoryRecord] = []
                     seen_replace_ids = {canonical.id, *(item.id for item in replaced), *(item.id for item in corrected)}
                     for sid in explicit_supersedes_ids:
@@ -9117,7 +9208,7 @@ class MemoryStore(SummaryBatchStore):
                             seen_replace_ids.add(target.id)
                     explicit_replace_ids = {item.id for item in explicit_replaced}
                     replace_targets = [
-                        other for other in [*replaced, *corrected, *explicit_replaced]
+                        other for other in [*replaced, *(corrected if incoming_stable else []), *explicit_replaced]
                         if other.id != canonical.id
                     ]
                     if replace_targets:

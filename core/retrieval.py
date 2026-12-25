@@ -5487,7 +5487,11 @@ class RetrievalEngine:
             (ctx.scope == "private" and (memory.visibility == "private_pair" or memory.scope == "private"))
             or (ctx.scope == "group" and (memory.visibility == "group_public" or memory.scope == "group"))
         ):
-            return "current_window"
+            from .temporal_freshness import is_current_window_fresh
+
+            if is_current_window_fresh(memory, ctx):
+                return "current_window"
+            return "stable_memory"
         return "stable_memory"
 
     @staticmethod
@@ -5498,8 +5502,12 @@ class RetrievalEngine:
             except Exception:
                 return 0.0
 
+        from .temporal_freshness import is_forbidden_open_loop_type
+
         tags = {clean_text(tag, 80).lower() for tag in (memory.tags or [])}
         memory_type = clean_text(memory.memory_type, 80).lower()
+        if is_forbidden_open_loop_type(memory_type):
+            return False
         if (
             memory_type == "conversation_summary"
             and (memory.scope == "group" or memory.visibility == "group_public")
