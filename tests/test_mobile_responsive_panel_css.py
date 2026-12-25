@@ -122,8 +122,8 @@ class MobileResponsivePanelCssTests(unittest.TestCase):
 
         actions_btn = re.search(r"\.topbar-actions\s+\.tool-btn\s*\{([^}]*)\}", self.app_mobile)
         self.assertIsNotNone(actions_btn)
-        self.assertIn("min-width: 36px;", actions_btn.group(1))
-        self.assertIn("min-height: 36px;", actions_btn.group(1))
+        self.assertIn("min-width: 44px;", actions_btn.group(1))
+        self.assertIn("min-height: 44px;", actions_btn.group(1))
         eyebrow_rule = re.search(r"\.topbar-copy\s+\.eyebrow\s*\{([^}]*)\}", self.app_mobile)
         self.assertIsNotNone(eyebrow_rule)
         self.assertIn("white-space: nowrap;", eyebrow_rule.group(1))
@@ -144,7 +144,7 @@ class MobileResponsivePanelCssTests(unittest.TestCase):
         self.assertIn(".mobile-subnav[hidden] { display: none; }", self.app_mobile)
         subnav_pill = re.search(r"\.mobile-subnav-pill\s*\{([^}]*)\}", self.app_mobile)
         self.assertIsNotNone(subnav_pill)
-        self.assertIn("min-height: 40px;", subnav_pill.group(1))
+        self.assertIn("min-height: 44px;", subnav_pill.group(1))
 
     def test_app_css_mobile_full_site_sweep_and_touch_targets(self) -> None:
         # 裸单列网格容器必须显式声明 grid-template-columns: minmax(0, 1fr)，

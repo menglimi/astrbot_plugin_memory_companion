@@ -599,7 +599,12 @@ test("mobile <=768px HUD stays single-row with collapsible search, glass bottom 
   assert.ok(/\.atlas-bottom-row[\s\S]*?flex-wrap:\s*nowrap/.test(mobileCss), "手机端底栏必须保持单行不溢出裁切");
   assert.ok(mobileCss.includes(".is-mobile-search-open"), "手机端搜索栏应按需展开，默认不遮挡星海");
   assert.ok(mobileCss.includes(".is-mobile-legend-open"), "手机端图例应默认收起并在点击后单行横滑展开");
-  assert.ok(mobileCss.includes("max-height: 52dvh"), "手机端点击星点抽屉应限制 <=52dvh 保留上半屏星空可见");
+  assert.ok(
+    mobileCss.includes("height: 88dvh") &&
+    mobileCss.includes("translate3d(0, var(--atlas-sheet-y, 32dvh), 0)") &&
+    mobileCss.includes("translate3d(0, 100%, 0)"),
+    "手机端点击星点抽屉应采用多档上拉底抽屉（默认 56dvh 预览、可上拉至 88dvh、纯竖直无闪收起）"
+  );
   assert.ok(atlasCss.includes("touch-action: none"), "2D/3D 星图画布必须声明 touch-action: none 保障单指拖动与双指缩放流畅");
 });
 

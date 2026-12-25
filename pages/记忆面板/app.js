@@ -42,6 +42,17 @@ function safeStorageSet(key, value) {
   } catch (error) { /* 忽略沙箱存储禁用 */ }
 }
 
+function readUrlTheme() {
+  try {
+    if (typeof location === "undefined" || !location || typeof location.search !== "string") return "";
+    if (typeof URLSearchParams !== "function") return "";
+    const value = new URLSearchParams(location.search).get("theme");
+    return value === "light" || value === "dark" ? value : "";
+  } catch (error) {
+    return "";
+  }
+}
+
 /* ------------------------------------------------------------
    基础工具
    ------------------------------------------------------------ */
@@ -838,6 +849,9 @@ const state = {
    ------------------------------------------------------------ */
 let toastTimer = 0;
 let scrimTimer = 0;
+let drawerCleanupTimer = 0;
+let drawerCloseSeq = 0;
+let drawerCleanupListener = null;
 let drawerLastFocus = null;
 let assemblyViewerTicket = 0;
 
@@ -904,6 +918,8 @@ function openDrawer(title, eyebrow, html, options) {
   const drawer = $("#drawer");
   const scrim = $("#scrim");
   const nonModal = Boolean(options && options.nonModal);
+  drawerCloseSeq += 1;
+  cancelDrawerCleanup(drawer);
   if (drawer && !drawer.classList.contains("is-open")) {
     drawerLastFocus = document.activeElement;
   }
@@ -929,9 +945,36 @@ function openDrawer(title, eyebrow, html, options) {
     }
   }
   if (drawer) {
+    const wasOpen = Boolean(drawer.classList && drawer.classList.contains("is-open"));
+    const wasAtlasPeek = Boolean(drawer.classList && drawer.classList.contains("is-atlas-peek"));
     drawer.inert = false;
-    if (nonModal) drawer.classList.add("is-atlas-peek");
-    else drawer.classList.remove("is-atlas-peek");
+    if (nonModal) {
+      if (options && options.atlasInspector && drawer.classList) {
+        drawer.classList.add("is-atlas-inspector");
+      }
+      if (options && options.atlasStage && drawer.dataset) {
+        drawer.dataset.atlasStage = String(options.atlasStage);
+      }
+      if (options && options.atlasStarColorway && drawer.dataset) {
+        drawer.dataset.atlasStarColorway = String(options.atlasStarColorway);
+      }
+      if (options && options.atlasDetent && drawer.dataset) {
+        drawer.dataset.atlasDetent = String(options.atlasDetent);
+      }
+      if (options && typeof options.atlasSheetY === "string" && drawer.style && typeof drawer.style.setProperty === "function") {
+        if (options.atlasSheetY) drawer.style.setProperty("--atlas-sheet-y", options.atlasSheetY);
+        else drawer.style.removeProperty("--atlas-sheet-y");
+      }
+      drawer.classList.add("is-atlas-peek");
+      if (!wasOpen && !wasAtlasPeek) {
+        const prevTransition = drawer.style ? drawer.style.transition : "";
+        if (drawer.style) drawer.style.transition = "none";
+        void drawer.offsetWidth;
+        if (drawer.style) drawer.style.transition = prevTransition;
+      }
+    } else {
+      clearAtlasDrawerState(drawer);
+    }
     drawer.classList.add("is-open");
     drawer.setAttribute("aria-hidden", "false");
     if (document.body && document.body.classList && typeof document.body.classList.add === "function") {
@@ -940,19 +983,77 @@ function openDrawer(title, eyebrow, html, options) {
   }
 }
 
+function cancelDrawerCleanup(drawer) {
+  window.clearTimeout(drawerCleanupTimer);
+  drawerCleanupTimer = 0;
+  if (drawer && drawerCleanupListener && typeof drawer.removeEventListener === "function") {
+    drawer.removeEventListener("transitionend", drawerCleanupListener);
+  }
+  drawerCleanupListener = null;
+}
+
+function clearAtlasDrawerState(drawer) {
+  if (!drawer) return;
+  if (drawer.classList) {
+    drawer.classList.remove("is-atlas-peek", "is-atlas-inspector", "is-dragging");
+  }
+  if (drawer.dataset) {
+    delete drawer.dataset.atlasStage;
+    delete drawer.dataset.atlasStarColorway;
+    delete drawer.dataset.atlasDetent;
+  }
+  if (drawer.style && typeof drawer.style.removeProperty === "function") {
+    drawer.style.removeProperty("--atlas-sheet-y");
+  }
+}
+
 function closeDrawer() {
   if (typeof openMemoryGuard !== "undefined" && openMemoryGuard) openMemoryGuard.abort();
   const drawer = $("#drawer");
   const scrim = $("#scrim");
+  const closeSeq = ++drawerCloseSeq;
+  cancelDrawerCleanup(drawer);
   if (drawer) {
     const active = document.activeElement;
     if (active && typeof drawer.contains === "function" && drawer.contains(active) && typeof active.blur === "function") {
       active.blur();
     }
-    drawer.classList.remove("is-open");
-    drawer.classList.remove("is-atlas-peek");
+    const hasAtlasState = Boolean(
+      (drawer.classList && (
+        drawer.classList.contains("is-atlas-peek") ||
+        drawer.classList.contains("is-atlas-inspector") ||
+        drawer.classList.contains("is-dragging")
+      )) ||
+      (drawer.dataset && (drawer.dataset.atlasStage || drawer.dataset.atlasStarColorway || drawer.dataset.atlasDetent))
+    );
+    if (drawer.classList) {
+      drawer.classList.remove("is-dragging");
+      drawer.classList.remove("is-open");
+    }
     drawer.setAttribute("aria-hidden", "true");
     drawer.inert = true;
+    if (hasAtlasState) {
+      const finishAtlasCleanup = () => {
+        if (closeSeq !== drawerCloseSeq) return;
+        cancelDrawerCleanup(drawer);
+        if (!drawer.classList || !drawer.classList.contains("is-open")) {
+          clearAtlasDrawerState(drawer);
+        }
+      };
+      if (prefersReducedMotion()) {
+        finishAtlasCleanup();
+      } else {
+        if (typeof drawer.addEventListener === "function") {
+          drawerCleanupListener = (event) => {
+            if (event && event.target !== drawer) return;
+            if (event && event.propertyName && event.propertyName !== "transform") return;
+            finishAtlasCleanup();
+          };
+          drawer.addEventListener("transitionend", drawerCleanupListener);
+        }
+        drawerCleanupTimer = window.setTimeout(finishAtlasCleanup, 320);
+      }
+    }
   }
   if (document.body && document.body.classList && typeof document.body.classList.remove === "function") {
     document.body.classList.remove("is-drawer-open");
@@ -1651,7 +1752,7 @@ function setMobileMoreOpen(open) {
     if (prefersReducedMotion()) {
       hide();
     } else {
-      window.setTimeout(hide, 220);
+      window.setTimeout(hide, 260);
     }
   }
 }
@@ -2832,6 +2933,11 @@ async function openAssemblyViewer(memoryId) {
   document.body.classList.add("assembly-viewer-open");
   $("#assemblyViewerLoading").hidden = false;
   $("#assemblyViewerRetry").hidden = true;
+  // 让出一帧确保 #assemblyViewer 实底遮罩先提交到合成器，再执行同步 WebGL 初始化，避免二次打开闪露底层抽屉
+  if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+    await new Promise((resolve) => window.requestAnimationFrame(resolve));
+    if (ticket !== assemblyViewerTicket || viewer.hidden) return;
+  }
   const mount = () => window.MemoryCinema3D?.mountAssemblyViewer(canvas, {
     onState: (value) => { const node = $("#assemblyViewerState"); if (node) node.textContent = value; },
     onError: () => { const node = $("#assemblyViewerRetry"); if (node) node.hidden = false; },
@@ -3091,10 +3197,10 @@ function renderCinemaOverview(data) {
   return '<section class="terminal-stage" aria-label="Rhine Lab 记忆终端">' +
     '<div class="terminal-stage-top"><span class="terminal-kicker">RHINE LAB / MEMORY ARCHIVE</span><span class="terminal-session mono">SESSION M-' + String(int(stats.total_memories)).padStart(6, "0") + ' <i></i> AUTHORIZED</span></div>' +
     '<div class="terminal-scene-wrap"><div class="cinema-scene" id="cinemaScene" aria-label="三维档案阵列"><span class="scene-loading">ARCHIVE SCENE / LOADING</span></div><div class="terminal-scanline" aria-hidden="true"></div></div>' +
-    '<div class="terminal-callout"><div class="terminal-label">INTERNAL DATABASE <span>/</span> <b id="terminalCategory">记忆档案</b></div><button class="terminal-file-title" id="terminalFileTitle" type="button"><span>FILE NUMBER: </span><strong id="terminalFileId">M-001</strong><span>↗</span></button><div class="terminal-rule"><i></i></div><div class="terminal-summary"><strong id="terminalSelectedTitle">等待档案</strong><span id="terminalSelectedMeta">MEMORY CHANNEL</span></div><button class="terminal-access" id="terminalAccess" type="button">ACCESS MEMORY <span>→</span></button></div>' +
-    '<div class="terminal-feed-head"><span class="terminal-label">ARCHIVE STREAM / 记录带</span><label><span>/</span><input id="terminalSearch" type="search" placeholder="检索记录" autocomplete="off" /></label><b id="terminalResultCount">' + fmtInt(records.length) + ' RECORDS</b></div>' +
+    '<div class="terminal-callout"><div class="terminal-label">INTERNAL DATABASE <span aria-hidden="true">/</span> <b id="terminalCategory">记忆档案</b></div><button class="terminal-file-title" id="terminalFileTitle" type="button"><span>FILE NUMBER: </span><strong id="terminalFileId">M-001</strong><span>↗</span></button><div class="terminal-rule"><i></i></div><div class="terminal-summary"><strong id="terminalSelectedTitle">等待档案</strong><span id="terminalSelectedMeta">MEMORY CHANNEL</span></div><button class="terminal-access" id="terminalAccess" type="button">ACCESS MEMORY <span>→</span></button></div>' +
+    '<div class="terminal-feed-head"><span class="terminal-label">ARCHIVE STREAM / 记录带</span><label><span aria-hidden="true">/</span><input id="terminalSearch" type="search" placeholder="检索记录" autocomplete="off" /></label><b id="terminalResultCount">' + fmtInt(records.length) + ' RECORDS</b></div>' +
     '<div class="terminal-feed" id="terminalFeed">' + (recordButtons || emptyState("暂无记录", "连接后会在这里展开记忆流。")) + '</div>' +
-    '<div class="terminal-controls"><div class="terminal-counter"><span>ARCHIVE / SELECT</span><strong><b id="terminalSelectedNumber">01</b><i>/</i><b>' + String(Math.max(records.length, 1)).padStart(2, "0") + '</b></strong></div><div class="terminal-arrows"><button type="button" data-terminal-prev aria-label="上一个记忆">↑</button><button type="button" data-terminal-next aria-label="下一个记忆">↓</button></div><div class="terminal-column"><button type="button" data-terminal-column-prev aria-label="上一记忆通道">←</button><span><small>MEMORY CHANNEL</small><b id="terminalChannel">ALL RECORDS</b></span><button type="button" data-terminal-column-next aria-label="下一记忆通道">→</button></div><span class="terminal-hint"><kbd>←</kbd><kbd>→</kbd> 通道 <span>/</span> <kbd>↑</kbd><kbd>↓</kbd> 档案 <span>/</span> <kbd>ENTER</kbd> 读取</span></div>' +
+    '<div class="terminal-controls"><div class="terminal-counter"><span>ARCHIVE / SELECT</span><strong><b id="terminalSelectedNumber">01</b><i aria-hidden="true">/</i><b>' + String(Math.max(records.length, 1)).padStart(2, "0") + '</b></strong></div><div class="terminal-arrows"><button type="button" data-terminal-prev aria-label="上一个记忆">↑</button><button type="button" data-terminal-next aria-label="下一个记忆">↓</button></div><div class="terminal-column"><button type="button" data-terminal-column-prev aria-label="上一记忆通道">←</button><span><small>MEMORY CHANNEL</small><b id="terminalChannel">ALL RECORDS</b></span><button type="button" data-terminal-column-next aria-label="下一记忆通道">→</button></div><span class="terminal-hint"><kbd>←</kbd><kbd>→</kbd> 通道 <span aria-hidden="true">/</span> <kbd>↑</kbd><kbd>↓</kbd> 档案 <span aria-hidden="true">/</span> <kbd>ENTER</kbd> 读取</span></div>' +
     '<div class="terminal-marquee"><span>ARCHIVE CHANNEL CONNECTED</span><i>●</i><span>PERSONAL CONTEXT READY</span><i>●</i><span>RECALL ENGINE STANDBY</span><i>●</i><span>ARCHIVE CHANNEL CONNECTED</span></div>' +
     '</section>' + summaryRecoveryCard(data.recovery);
 }
@@ -4125,20 +4231,27 @@ defineView("inspect", {
       syncBatchCheckboxes(incrementalScope);
     };
 
+    const reloadInspectInPlace = () => {
+      if (listEl && listEl.classList) listEl.classList.add("is-loading");
+      Promise.resolve(go("inspect", { inPlace: true, preserveScroll: false })).finally(() => {
+        if (listEl && listEl.isConnected && listEl.classList) listEl.classList.remove("is-loading");
+      });
+    };
+
     $$("[data-filter-key]", node).forEach((button) => {
       button.addEventListener("click", () => {
         const key = button.dataset.filterKey;
         const value = button.dataset.filterValue;
         state.filters[key] = value;
         if (key === "scope") state.filters.target = "";
-        go("inspect");
+        reloadInspectInPlace();
       });
     });
     const applyBtn = $("#applyQueryBtn", node);
     if (applyBtn) {
       applyBtn.addEventListener("click", () => {
         state.filters.q = $("#inspectQuery", node).value.trim();
-        go("inspect");
+        reloadInspectInPlace();
       });
       const inspectInput = $("#inspectQuery", node);
       if (inspectInput) {
@@ -4157,7 +4270,7 @@ defineView("inspect", {
         state.filters = { scope: "", q: "", visibility: "", lifecycle: "", memoryType: "", target: "", ownerBot: "", sourcePlugin: "" };
         const topGlobalSearch = $("#globalSearch");
         if (topGlobalSearch) topGlobalSearch.value = "";
-        go("inspect");
+        reloadInspectInPlace();
       });
     }
     if (listEl) {
@@ -10246,6 +10359,27 @@ function showHealthClinicPreviewModal(preview) {
 }
 
 function renderHealthClinicCard(scanRes, lastRepair) {
+  if (scanRes && scanRes.loading) {
+    const loadingActions =
+      '<button class="btn is-sm" type="button" id="healthClinicRefreshBtn" disabled>体检中…</button>';
+    const loadingBody =
+      '<div class="health-clinic-notice is-loading" role="status" aria-live="polite">' +
+        '<span class="health-clinic-loading-head"><i class="health-clinic-loading-dot" aria-hidden="true"></i><b>正在只读体检数据库…</b></span>' +
+        "<p>后台扫描隐性数据债务中，下方数据库体检、备份、时光机与迁移工具已可直接操作。</p>" +
+      "</div>";
+    return (
+      '<div id="healthClinicCard" class="health-clinic-wrap">' +
+      card(
+        "记忆健康诊所",
+        "开箱毫秒级自检隐性数据债务，干跑预览、自动冷备后一键幂等自愈",
+        loadingBody,
+        loadingActions,
+        "health-clinic-card"
+      ) +
+      "</div>"
+    );
+  }
+
   const actions =
     '<button class="btn is-sm" type="button" id="healthClinicRefreshBtn">重新诊断</button>';
 
@@ -10973,7 +11107,7 @@ function fetchLmOrphanStatusSnapshot(signal) {
 function renderLmImportTargetSelectOptions(targets, selectedKey) {
   const list = Array.isArray(targets) ? targets : [];
   const opts = [
-    '<option value="">导入时不自动认领（保留原状，导入后也可在上方卡片认领）</option>',
+    '<option value="">暂不自动认领（导入后可再认领）</option>',
   ];
   list.forEach((item) => {
     const key = compact(item && item.target_key);
@@ -11198,7 +11332,7 @@ function renderLivingMemoryOrphanCard(orphanRes, uiState) {
 
 function renderMigrateOutputContent(output) {
   return output
-    ? '<pre style="margin:0;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' + esc(jsonPreview(output)) + "</pre>"
+    ? '<pre style="margin:0;max-height:min(460px,58dvh);overflow:auto;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' + esc(jsonPreview(output)) + "</pre>"
     : emptyState("还没有输出", "执行任一操作后，结果会显示在这里。");
 }
 
@@ -11497,9 +11631,8 @@ defineView("migrate", {
   hint: "记忆健康诊所、记忆时光机、数据库体检瘦身、影子向量重建、功能预设、运维诊断、可移植数据、LivingMemory 迁移与可回滚审计",
   async load(_opts, reqCtx) {
     const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
-    const [preset, healthClinic, dbHealth, backups, mutationLedger, shadowEmbed, lmOrphans] = await Promise.all([
+    const [preset, dbHealth, backups, mutationLedger, shadowEmbed, lmOrphans] = await Promise.all([
       apiTry(() => apiGet("/operations/preset", reqOpts), { preset: {}, allowed_import_roots: {} }),
-      fetchHealthClinicScan(reqOpts),
       fetchDbHealthSnapshot(reqOpts),
       fetchBackupsSnapshot(reqOpts),
       fetchMutationLedgerSnapshot(50),
@@ -11508,7 +11641,7 @@ defineView("migrate", {
     ]);
     return {
       preset: preset.preset || {},
-      healthClinic,
+      healthClinic: { loading: true },
       clinicLastRepair: migrateHealthClinicRepair,
       dbHealth,
       backups,
@@ -11678,6 +11811,13 @@ defineView("migrate", {
   },
   mount(node, data) {
     let healthClinicBusy = false;
+    let healthClinicController = null;
+    const abortHealthClinicRequests = () => {
+      if (healthClinicController && typeof healthClinicController.abort === "function") {
+        try { healthClinicController.abort(); } catch (_err) { /* 忽略 */ }
+      }
+      healthClinicController = null;
+    };
     let dbHealthRefreshBusy = false;
     let backupBusy = false;
     let ledgerBusy = false;
@@ -12679,6 +12819,25 @@ defineView("migrate", {
     bindLmOrphanControls();
     scheduleShadowPollIfActive(data && data.shadowEmbed);
 
+    if (data && data.healthClinic && data.healthClinic.loading) {
+      healthClinicBusy = true;
+      abortHealthClinicRequests();
+      healthClinicController = typeof AbortController === "function" ? new AbortController() : null;
+      const clinicSignal = healthClinicController ? healthClinicController.signal : undefined;
+      fetchHealthClinicScan(clinicSignal ? { signal: clinicSignal } : undefined)
+        .then((nextScan) => {
+          if ((clinicSignal && clinicSignal.aborted) || node.isConnected === false || state.view !== "migrate") return;
+          renderHealthClinicSlot(nextScan, migrateHealthClinicRepair);
+        })
+        .catch(() => {
+          if ((clinicSignal && clinicSignal.aborted) || node.isConnected === false || state.view !== "migrate") return;
+          renderHealthClinicSlot({ ok: false, error: "暂无法读取记忆健康诊所诊断结果" }, migrateHealthClinicRepair);
+        })
+        .finally(() => {
+          healthClinicBusy = false;
+        });
+    }
+
     if (state.pendingViewFocus && state.pendingViewFocus.viewId === "migrate") {
       const targetId = state.pendingViewFocus.target;
       state.pendingViewFocus = null;
@@ -12934,6 +13093,7 @@ defineView("migrate", {
     return () => {
       stopShadowPoll();
       abortLmOrphanRequests();
+      abortHealthClinicRequests();
     };
   },
 });
@@ -13441,7 +13601,7 @@ const CONFIG_OPTION_LABELS = {
   },
   "conversation_memory.group_capture_mode": {
     auto: "自动（沿用已有设置）",
-    engaged_window: "互动前后滑窗（推荐默认 · 静默群零消耗）",
+    engaged_window: "互动前后滑窗（推荐默认）",
     all_active: "全群旁听模式（记录所有正常群友发言）",
     directed_only: "仅直呼模式（仅记录 @ 或回复她的发言）",
   },
@@ -18483,7 +18643,11 @@ async function boot() {
       if (typeof prefs.tour_seen === "boolean") {
         applyTourSeen(prefs.tour_seen, { persist: false });
       }
-      if (typeof prefs.dark_mode === "boolean" && prefs.dark_mode_saved !== false) {
+      const hasExplicitUrlTheme =
+        typeof readUrlTheme === "function" &&
+        Boolean(readUrlTheme()) &&
+        !(typeof getBridge === "function" && getBridge());
+      if (typeof prefs.dark_mode === "boolean" && prefs.dark_mode_saved !== false && !hasExplicitUrlTheme) {
         const want = prefs.dark_mode ? "dark" : "light";
         state.explicitTheme = want;
         if (!state.manualThemeToggled && want !== state.theme) {

@@ -30,10 +30,14 @@ test("Desktop inspector drawer shifts top-right Atlas HUD clear and boot collaps
     ".atlas-root.is-drawer-open .atlas-probe-panel",
     ".atlas-root.is-drawer-open .atlas-hud-bottom",
     ".atlas-root.is-drawer-open .atlas-compass-3d",
-    ".atlas-root.is-drawer-open .atlas-defaults-overlay",
   ]) {
     assert.ok(cssSrc.includes(sel), `atlas.css must include drawer avoidance selector ${sel}`);
   }
+  assert.equal(
+    cssSrc.includes(".atlas-root.is-drawer-open .atlas-defaults-overlay"),
+    false,
+    "atlas-defaults-overlay must span full viewport above #drawer without right-seam shift"
+  );
   assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(cssSrc), "atlas.css must contain 0 #hex colors");
   assert.ok(!cssSrc.includes("backdrop-filter:"), "atlas.css must contain 0 backdrop-filter:");
   assert.ok(

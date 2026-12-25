@@ -532,7 +532,11 @@ async function loadPreferences() {
     if (typeof prefs.readiness_bar_dismissed === "boolean") {
       state.readinessBarDismissed = prefs.readiness_bar_dismissed;
     }
-    if (typeof prefs.dark_mode === "boolean" && prefs.dark_mode_saved !== false) {
+    const hasExplicitUrlTheme =
+      typeof readUrlTheme === "function" &&
+      Boolean(readUrlTheme()) &&
+      !(typeof getBridge === "function" && getBridge());
+    if (typeof prefs.dark_mode === "boolean" && prefs.dark_mode_saved !== false && !hasExplicitUrlTheme) {
       const want = prefs.dark_mode ? "dark" : "light";
       state.explicitTheme = want;
       if (!state.manualThemeToggled) {

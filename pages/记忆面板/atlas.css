@@ -81,6 +81,7 @@ html[data-ui-mode="cinema"] body.is-atlas-active .content {
 
 body.is-atlas-active .content > :has(> .atlas-root),
 body.is-atlas-active .content > div:has(.atlas-root) {
+  animation: none;
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;
@@ -117,7 +118,7 @@ body.is-atlas-active .atlas-root {
   --atlas-glass-soft: color-mix(in srgb, rgba(244, 247, 252, 0.94) 96%, var(--accent) 4%);
   --atlas-ink: rgb(22, 33, 50);
   --atlas-ink-2: rgb(68, 84, 108);
-  --atlas-ink-3: rgb(116, 132, 156);
+  --atlas-ink-3: rgb(86, 102, 126);
   --atlas-rim: color-mix(in srgb, rgba(52, 74, 108, 0.14) 86%, var(--accent) 14%);
   --atlas-rim-accent: color-mix(in srgb, var(--accent) 44%, rgba(42, 68, 108, 0.20));
   --atlas-glow: color-mix(in srgb, var(--accent) 14%, transparent);
@@ -146,7 +147,7 @@ body.is-atlas-active .atlas-root {
   --atlas-glass-soft: rgba(239, 233, 222, 0.94);
   --atlas-ink: rgb(31, 28, 24);
   --atlas-ink-2: rgb(84, 77, 68);
-  --atlas-ink-3: rgb(130, 122, 110);
+  --atlas-ink-3: rgb(98, 90, 79);
   --atlas-rim: rgba(58, 49, 38, 0.15);
   --atlas-rim-accent: color-mix(in srgb, var(--accent) 44%, rgba(58, 49, 38, 0.24));
   --atlas-glow: color-mix(in srgb, var(--accent) 12%, transparent);
@@ -2190,15 +2191,32 @@ body:has(.atlas-root) .toast,
 }
 
 /* ---------- 典藏级「纪念明信片生成器」弹窗 ---------- */
+@keyframes atlasBackdropIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes atlasModalIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 .atlas-postcard-overlay {
-  position: absolute;
+  position: fixed;
   inset: 0;
-  z-index: 22;
+  z-index: var(--z-atlas-modal, 92);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 18px;
   background: rgba(4, 6, 14, 0.62);
+  animation: atlasBackdropIn 0.18s var(--ease-out) both;
 }
 
 .atlas-postcard-card {
@@ -2213,6 +2231,7 @@ body:has(.atlas-root) .toast,
   display: flex;
   flex-direction: column;
   gap: 14px;
+  animation: atlasModalIn 0.18s var(--ease-out) both;
 }
 
 .atlas-postcard-body {
@@ -2434,14 +2453,15 @@ body:has(.atlas-root) .toast,
 
 /* ---------- 快捷键速查卡片（? 键） ---------- */
 .atlas-shortcuts-overlay {
-  position: absolute;
+  position: fixed;
   inset: 0;
-  z-index: 20;
+  z-index: var(--z-atlas-modal, 92);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 20px;
   background: rgba(4, 6, 14, 0.56);
+  animation: atlasBackdropIn 0.18s var(--ease-out) both;
 }
 
 .atlas-shortcuts-card {
@@ -2456,6 +2476,7 @@ body:has(.atlas-root) .toast,
   display: flex;
   flex-direction: column;
   gap: 12px;
+  animation: atlasModalIn 0.18s var(--ease-out) both;
 }
 
 .atlas-shortcuts-grid {
@@ -2489,7 +2510,11 @@ body:has(.atlas-root) .toast,
 .atlas-root.is-immersive .atlas-banner,
 .atlas-root.is-immersive .atlas-filters,
 .atlas-root.is-immersive .atlas-view-popover,
-.atlas-root.is-immersive .atlas-index-panel {
+.atlas-root.is-immersive .atlas-index-panel,
+.atlas-root.is-immersive .atlas-probe-panel,
+.atlas-root.is-immersive .atlas-geo-spot-pill,
+.atlas-root.is-immersive .atlas-bottom-popover,
+body:has(.atlas-root.is-immersive) #drawer.is-atlas-peek {
   opacity: 0;
   pointer-events: none;
 }
@@ -2510,6 +2535,17 @@ body:has(.atlas-root) .toast,
 .drawer.is-atlas-peek {
   box-shadow: var(--shadow);
   border-left: 1px solid var(--accent-line);
+  transition: transform 0.36s var(--ease-out), opacity 0.18s var(--ease), visibility 0s linear 0.28s;
+}
+
+.drawer.is-atlas-peek.is-open {
+  transition: transform 0.36s var(--ease-out), opacity 0.22s var(--ease-out), visibility 0s linear 0s;
+}
+
+.atlas-sheet-grabber,
+.atlas-sheet-scrim,
+.atlas-popover-grabber {
+  display: none;
 }
 
 .drawer.is-atlas-inspector,
@@ -2905,7 +2941,7 @@ body:has(.atlas-root) .toast,
 
 .atlas-mini-svg {
   width: 100%;
-  height: 158px;
+  height: 186px;
   display: block;
   overflow: visible;
 }
@@ -3237,8 +3273,10 @@ body:has(.atlas-root) .toast,
   display: none;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   padding: 0;
   border-radius: var(--mc-radius-sm, 8px);
   border: 1px solid var(--atlas-rim);
@@ -3263,7 +3301,7 @@ body:has(.atlas-root) .toast,
 }
 
 .atlas-mobile-sheet-quick .atlas-pill-btn {
-  min-height: 38px;
+  min-height: 44px;
   width: 100%;
   box-shadow: none;
 }
@@ -3337,14 +3375,14 @@ body:has(.atlas-root) .toast,
     bottom: calc(104px + env(safe-area-inset-bottom));
   }
 
-  /* 手机端顶部仅保留单行 ~42px 极简悬浮条，释放 >=84% 纯净深空星海 */
+  /* 手机端顶部仅保留单行紧凑悬浮条，保障 >=44px 触控热区并释放纯净深空星海 */
   .atlas-hud-top {
     top: 8px;
     left: 8px;
     right: 8px;
     flex-wrap: nowrap;
     gap: 6px;
-    min-height: 40px;
+    min-height: 44px;
   }
 
   .atlas-lbl-full,
@@ -3372,8 +3410,9 @@ body:has(.atlas-root) .toast,
   }
 
   .atlas-seg-btn {
-    padding: 5px 9px;
-    min-height: 32px;
+    padding: 6px 9px;
+    min-width: 44px;
+    min-height: 44px;
     font-size: 12px;
   }
 
@@ -3381,7 +3420,7 @@ body:has(.atlas-root) .toast,
   .atlas-search-wrap {
     display: none;
     position: absolute;
-    top: 46px;
+    top: 56px;
     left: 0;
     right: 0;
     width: 100%;
@@ -3391,19 +3430,38 @@ body:has(.atlas-root) .toast,
     padding: 4px 6px 4px 12px;
   }
 
+  .atlas-search-wrap input {
+    min-height: 44px;
+    font-size: max(16px, 1rem);
+  }
+
+  .atlas-search-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .atlas-search-clear {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
   .atlas-root.is-mobile-search-open .atlas-search-wrap {
     display: inline-flex;
   }
 
   .atlas-hud-top .atlas-pill-btn#atlasViewMenuToggle {
-    min-width: 36px;
-    min-height: 36px;
+    min-width: 44px;
+    min-height: 44px;
     padding: 0 9px;
+  }
+
+  .atlas-immersive-exit {
+    min-height: 44px;
   }
 
   .atlas-banner,
   .atlas-graph-banner {
-    top: 54px;
+    top: 62px;
     left: 10px;
     right: 10px;
     transform: none;
@@ -3418,10 +3476,10 @@ body:has(.atlas-root) .toast,
 
   .atlas-root.is-mobile-search-open .atlas-banner,
   .atlas-root.is-mobile-search-open .atlas-graph-banner {
-    top: 100px;
+    top: 116px;
   }
 
-  /* 手机端「视图/设置」升级为 iOS 磨砂底部抽屉（含顶部手势条与 >=38px 触控项） */
+  /* 手机端「视图/设置」升级为可下拉关闭底抽屉（真实抓手按钮 + >=44px 触控项） */
   .atlas-view-popover {
     top: auto;
     left: 8px;
@@ -3430,18 +3488,43 @@ body:has(.atlas-root) .toast,
     width: auto;
     max-height: 70%;
     border-radius: var(--mc-radius-xl, 20px);
-    padding: 10px 14px calc(14px + env(safe-area-inset-bottom));
+    padding: 4px 14px calc(14px + env(safe-area-inset-bottom));
     z-index: 20;
+    transform: translate3d(0, var(--atlas-popover-y, 0px), 0);
+    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s var(--ease);
   }
 
-  .atlas-view-popover::before {
-    content: "";
+  .atlas-view-popover.is-dragging {
+    transition: none;
+  }
+
+  .atlas-popover-grabber {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    min-height: 28px;
+    padding: 6px 0 4px;
+    border: 0;
+    background: transparent;
+    cursor: grab;
+    touch-action: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .atlas-popover-grabber-pill {
     display: block;
-    width: 34px;
-    height: 3px;
+    width: 36px;
+    height: 4px;
     border-radius: var(--mc-radius-micro, 4px);
     background: var(--atlas-rim);
-    margin: 0 auto 4px;
+    transition: transform 0.15s var(--ease), opacity 0.15s var(--ease);
+  }
+
+  .atlas-popover-grabber:active .atlas-popover-grabber-pill,
+  .atlas-view-popover.is-dragging .atlas-popover-grabber-pill {
+    transform: scaleX(1.16);
+    opacity: 1;
   }
 
   .atlas-mobile-sheet-quick {
@@ -3453,8 +3536,9 @@ body:has(.atlas-root) .toast,
     min-height: 44px;
   }
 
-  .atlas-pop-grid .atlas-pill-btn {
-    min-height: 38px;
+  .atlas-pop-grid .atlas-pill-btn,
+  .atlas-edge-seg-btn {
+    min-height: 44px;
   }
 
   .atlas-filters {
@@ -3483,7 +3567,7 @@ body:has(.atlas-root) .toast,
     top: auto;
     left: 8px;
     right: 8px;
-    bottom: 56px;
+    bottom: 64px;
     width: auto;
     max-height: 52dvh;
     border-radius: var(--mc-radius-xl, 20px);
@@ -3500,8 +3584,15 @@ body:has(.atlas-root) .toast,
   }
 
   .atlas-probe-tool-btn {
-    min-height: 34px;
-    padding: 5px 9px;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 6px 10px;
+  }
+
+  .atlas-probe-panel-close,
+  #atlasProbePanelClose {
+    min-width: 44px;
+    min-height: 44px;
   }
 
   /* 手机端底部紧凑不裁切微控条 */
@@ -3532,7 +3623,9 @@ body:has(.atlas-root) .toast,
   }
 
   .atlas-bottom-left .atlas-pill-btn.atlas-mobile-only {
-    height: 36px;
+    height: auto;
+    min-width: 44px;
+    min-height: 44px;
     padding: 0 12px;
     border-radius: var(--mc-radius-sm, 8px);
   }
@@ -3541,7 +3634,7 @@ body:has(.atlas-root) .toast,
   .atlas-legend-popover {
     left: 0;
     right: 0;
-    bottom: 44px;
+    bottom: 54px;
     width: auto;
     max-width: none;
   }
@@ -3565,14 +3658,17 @@ body:has(.atlas-root) .toast,
 
   .atlas-hud-bottom .atlas-glass-bar {
     flex: 0 0 auto;
-    height: 36px;
+    height: auto;
+    min-height: 48px;
     padding: 2px;
     gap: 2px;
     border-radius: var(--mc-radius-sm, 8px);
   }
 
   .atlas-hud-bottom .atlas-glass-bar .atlas-pill-btn {
-    height: 30px;
+    height: auto;
+    min-width: 44px;
+    min-height: 44px;
     padding: 0 9px;
     border-radius: var(--mc-radius-xs, 6px);
     font-size: 11.5px;
@@ -3591,8 +3687,9 @@ body:has(.atlas-root) .toast,
 
   .atlas-tl-speed-pill,
   .atlas-tl-jump-btn {
-    min-height: 30px;
-    padding: 4px 8px;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 6px 8px;
   }
 
   /* 明信片工坊手机端单列无横向溢出，并抬升至固定顶层避免被 52dvh 底部抽屉遮盖 */
@@ -3625,38 +3722,130 @@ body:has(.atlas-root) .toast,
 
   .atlas-pc-ratio-btn,
   .atlas-pc-primary {
-    min-height: 38px;
+    min-height: 44px;
   }
 
   .atlas-shortcuts-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  /* 手机端节点详情采用 52dvh 底部抽屉，上半屏始终保留点亮的聚焦星群 */
-  .drawer.is-atlas-peek {
+  /* 手机端节点详情采用 Apple-Maps 双档上拉底抽屉（默认 56dvh 预览，可拖拽/点按上拉至 88dvh 全览，纯竖直零闪退场） */
+  .atlas-sheet-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 49;
+    background: rgba(6, 9, 16, 0.36);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.26s var(--ease);
+  }
+
+  .atlas-sheet-scrim.is-visible {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  body.is-atlas-modal-open .atlas-sheet-scrim {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .drawer.is-atlas-peek,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-stage],
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-stage][data-atlas-star-colorway] {
     top: auto;
     left: 0;
     right: 0;
     bottom: 0;
     width: 100%;
     max-width: 100%;
-    height: auto;
-    max-height: 52dvh;
+    height: 88dvh;
+    max-height: 88dvh;
     border-left: 0;
-    border-top: 1px solid var(--accent-line);
+    border-top: 1px solid var(--ins-border-accent, var(--accent-line));
     border-radius: var(--mc-radius-xl, 20px) var(--mc-radius-xl, 20px) 0 0;
-    padding-bottom: calc(12px + env(safe-area-inset-bottom));
+    box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.32);
+    padding-bottom: 0;
+    transform: translate3d(0, 100%, 0);
+    will-change: transform, opacity;
+    transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s var(--ease), visibility 0s linear 0.28s;
   }
 
-  .drawer.is-atlas-peek::before {
-    content: "";
-    display: block;
-    width: 34px;
-    height: 3px;
-    border-radius: var(--mc-radius-micro, 4px);
-    background: var(--border-strong);
-    margin: 8px auto 2px;
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-stage="light"],
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-star-colorway="archival_ivory"] {
+    box-shadow: 0 -8px 26px rgba(24, 34, 52, 0.14);
+  }
+
+  .drawer.is-atlas-peek.is-open,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector.is-open,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-stage].is-open,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-stage][data-atlas-star-colorway].is-open {
+    transform: translate3d(0, var(--atlas-sheet-y, 32dvh), 0);
+    transition: transform 0.3s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s var(--ease-out), visibility 0s linear 0s;
+  }
+
+  .drawer.is-atlas-peek.is-dragging,
+  .drawer.is-atlas-peek.is-open.is-dragging,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector.is-dragging,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector.is-open.is-dragging,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-stage].is-dragging,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-stage].is-open.is-dragging,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-stage][data-atlas-star-colorway].is-dragging,
+  [data-theme] .drawer.is-atlas-peek.is-atlas-inspector[data-atlas-stage][data-atlas-star-colorway].is-open.is-dragging {
+    transition: none;
+  }
+
+  .drawer.is-atlas-peek .atlas-sheet-grabber {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    min-height: 28px;
+    padding: 8px 0 4px;
+    border: 0;
+    background: transparent;
+    cursor: grab;
+    touch-action: none;
     flex: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .drawer.is-atlas-peek .atlas-sheet-grabber:active {
+    cursor: grabbing;
+  }
+
+  .drawer.is-atlas-peek .atlas-sheet-grabber-pill {
+    display: block;
+    width: 36px;
+    height: 4px;
+    border-radius: var(--mc-radius-micro, 4px);
+    background: var(--ins-border-accent, var(--border-strong));
+    opacity: 0.88;
+    transition: opacity 0.15s var(--ease), transform 0.15s var(--ease);
+  }
+
+  .drawer.is-atlas-peek .atlas-sheet-grabber:active .atlas-sheet-grabber-pill,
+  .drawer.is-atlas-peek.is-dragging .atlas-sheet-grabber-pill {
+    opacity: 1;
+    transform: scaleX(1.16);
+  }
+
+  .drawer.is-atlas-peek .drawer-head {
+    padding: 6px 16px 12px;
+    touch-action: none;
+    user-select: none;
+  }
+
+  .drawer.is-atlas-peek .drawer-body {
+    padding: 14px 16px calc(24px + env(safe-area-inset-bottom, 0px) + var(--atlas-sheet-pad, 32dvh));
+    overscroll-behavior-y: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .drawer.is-atlas-peek[data-atlas-detent="expanded"] .drawer-body {
+    --atlas-sheet-pad: 0px;
   }
 }
 
@@ -3760,15 +3949,16 @@ body:has(.atlas-root) .toast,
 
 /* ---------- 启动默认显示设置弹窗（零 #hex、零 backdrop-filter、token 派生） ---------- */
 .atlas-defaults-overlay {
-  position: absolute;
+  position: fixed;
   inset: 0;
-  z-index: 23;
+  z-index: var(--z-atlas-modal, 92);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 16px;
   box-sizing: border-box;
   background: rgba(4, 6, 14, 0.62);
+  animation: atlasBackdropIn 0.18s var(--ease-out) both;
 }
 
 .atlas-defaults-overlay[hidden] {
@@ -3790,6 +3980,7 @@ body:has(.atlas-root) .toast,
   gap: 12px;
   color: var(--atlas-ink);
   box-sizing: border-box;
+  animation: atlasModalIn 0.18s var(--ease-out) both;
 }
 
 .atlas-defaults-header {
@@ -3933,17 +4124,25 @@ body:has(.atlas-root) .toast,
   outline-offset: -3px;
 }
 
+/* 桌面端与移动端统一：星图弹窗打开时抬升星图根栈并平滑淡出抽屉，彻底杜绝 #drawer (z-index: 50) 遮挡 */
+body.is-atlas-modal-open .atlas-root {
+  z-index: 92;
+}
+body.is-atlas-modal-open #drawer.is-atlas-peek,
+body.is-atlas-modal-open #drawer.is-open {
+  z-index: 15;
+  pointer-events: none;
+}
+body.is-atlas-modal-open #drawer.is-atlas-peek {
+  opacity: 0;
+}
+
 @media (max-width: 768px) {
   .atlas-defaults-overlay {
     position: fixed;
     inset: 0;
     z-index: 92;
     padding: 10px;
-  }
-  body.is-atlas-modal-open #drawer.is-atlas-peek {
-    z-index: 15;
-    pointer-events: none;
-    visibility: hidden;
   }
   .atlas-defaults-card {
     padding: 14px 14px;
@@ -4080,12 +4279,6 @@ body:has(.atlas-root) .toast,
   .atlas-root.is-drawer-open .atlas-compass-3d {
     top: calc(var(--atlas-hud-top-h, 88px) + 24px);
     right: calc(var(--atlas-drawer-width, min(480px, 92vw)) + 16px);
-  }
-
-  body:has(#drawer.is-open) .atlas-defaults-overlay,
-  body.is-drawer-open .atlas-defaults-overlay,
-  .atlas-root.is-drawer-open .atlas-defaults-overlay {
-    right: var(--atlas-drawer-width, min(480px, 92vw));
   }
 }
 
@@ -4246,9 +4439,21 @@ body:has(.atlas-root) .toast,
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .atlas-orbit-spinner {
+  .atlas-orbit-spinner,
+  #atlasPostcardModal,
+  #atlasPostcardModal > *,
+  #atlasShortcuts,
+  #atlasShortcuts > *,
+  #atlasDefaultsModal,
+  #atlasDefaultsModal > * {
     animation: none;
   }
+  .drawer.is-atlas-peek,
+  .drawer.is-atlas-peek.is-open,
+  .atlas-sheet-scrim,
+  .atlas-sheet-grabber-pill,
+  .atlas-view-popover,
+  .atlas-popover-grabber-pill,
   .atlas-hud-top,
   .atlas-hud-bottom,
   body.is-atlas-active .topbar,
