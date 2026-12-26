@@ -1795,10 +1795,10 @@ class InjectionComposer:
             elif any(kw in mood_lower for kw in ("开心", "愉快", "兴奋", "高涨", "好心情")):
                 hints.append("你此刻心情不错；记忆可以更活泼地融入，用轻松的方式提起共同经历。")
             elif any(kw in mood_lower for kw in ("难过", "伤心", "低气压", "emo", "郁")):
-                hints.append("你此刻情绪偏低；如果记忆中有温暖、被关心的经历，可以自然用它来安惑自己，但不要强行翻沉重旧事。")
+                hints.append("你此刻情绪偏低；如果记忆中有温暖、被关心的经历，可以自然用它来安慰自己，但不要强行翻沉重旧事。")
             elif any(kw in mood_lower for kw in ("生气", "愤怒", "不爽", "烦")):
                 hints.append("你此刻情绪不太稳定；记忆只用来理解关系脉络，不要在情绪上头时翻敏感旧事。")
-            elif any(kw in mood_lower for kw in ("平静", "平稳", " neutral", "淡定")):
+            elif any(kw in mood_lower for kw in ("平静", "平稳", "neutral", "淡定")):
                 pass  # 平稳状态不需要额外提示
         if companion_bot_energy > 0 and companion_bot_energy < 30:
             hints.append("你此刻心理能量很低；记忆注入以最少必要为主，优先用语气底色而非明说来减轻认知负担。")

@@ -642,25 +642,36 @@ class CredentialRedactorAndPortraitAutonomyTests(unittest.IsolatedAsyncioTestCas
                     scope="private",
                     purpose="adapt_for_subject",
                 )
-                # Private owner with override ON recalls low/sensitive facts and locks explicit high.
+                # Private owner with override ON recalls low/sensitive/high non-redline facts
+                # (fixing the historical double-lock where sensitivity="high" stayed permanently hidden).
                 res_opt_in = await opt_in_svc.read_summary(read_req)
                 self.assertTrue(res_opt_in["ok"], res_opt_in)
-                self.assertEqual("sensitive", res_opt_in["decision"]["max_sensitivity"])
+                self.assertEqual("high", res_opt_in["decision"]["max_sensitivity"])
                 recalled = {item["summary"] for item in res_opt_in["items"]}
                 self.assertTrue(any("青霉素" in s for s in recalled), recalled)
                 self.assertTrue(any("花生过敏" in s for s in recalled), recalled)
                 self.assertTrue(any("上海静安区" in s for s in recalled), recalled)
 
-                # Explicit sensitivity="high" (even without credential redline tokens) MUST be
-                # rejected uniformly across portrait_access_decision, cross_scene_whitelisted_fact,
-                # and store.portrait_summary while sensitivity="sensitive" is allowed for private owner.
-                self.assertFalse(
+                # Explicit sensitivity="high" non-redline personal facts are unlocked ONLY for the
+                # private owner (explicit private target_scope), while credentials/crisis stay blocked.
+                self.assertTrue(
                     cross_scene_whitelisted_fact(
                         dimension="medical",
                         claim_summary="不愿公开的深层个人隐私经历",
                         sensitivity="high",
                         source_scope="private",
                         target_scope="private",
+                        llm_cross_scene_safe=True,
+                        portrait_allow_owner_sensitivity_override=True,
+                    )
+                )
+                self.assertFalse(
+                    cross_scene_whitelisted_fact(
+                        dimension="medical",
+                        claim_summary="不愿公开的深层个人隐私经历",
+                        sensitivity="high",
+                        source_scope="private",
+                        target_scope="group:qq:999",
                         llm_cross_scene_safe=True,
                         portrait_allow_owner_sensitivity_override=True,
                     )
@@ -713,7 +724,7 @@ class CredentialRedactorAndPortraitAutonomyTests(unittest.IsolatedAsyncioTestCas
                 res_after_high = await opt_in_svc.read_summary(read_req)
                 recalled_after = {item["summary"] for item in res_after_high["items"]}
                 self.assertTrue(any("海鲜" in s for s in recalled_after), recalled_after)
-                self.assertFalse(any("创伤倾向" in s for s in recalled_after), recalled_after)
+                self.assertTrue(any("创伤倾向" in s for s in recalled_after), recalled_after)
 
                 # Turning override OFF (default_svc, low_only=True) stays fail-closed even for
                 # rows previously written under opt-in override.
