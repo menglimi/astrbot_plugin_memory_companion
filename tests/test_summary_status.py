@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
 import subprocess
 import unittest
@@ -216,8 +217,12 @@ process.stdout.write(JSON.stringify(vm.runInContext(`({
         people_css = (pages / "people.css").read_text(encoding="utf-8")
         people_js = (pages / "people.js").read_text(encoding="utf-8")
 
-        self.assertIn(f'href="./app.css?v={version}"', legacy_html)
-        self.assertIn(f'href="./people.css?v={version}"', people_html)
+        stylesheet = re.search(r'href="\./app\.css\?v=([^"]+)"', legacy_html)
+        self.assertIsNotNone(stylesheet)
+        asset_version = stylesheet.group(1)
+        self.assertRegex(asset_version, rf"^{re.escape(version)}(?:-r\d+)?$")
+        self.assertIn(f'src="./app.js?v={asset_version}"', legacy_html)
+        self.assertIn(f'href="./people.css?v={asset_version}"', people_html)
         self.assertIn('<details id="recovery" class="recovery" hidden></details>', people_html)
         self.assertIn(".recovery-card .pill-row", app_css)
         self.assertIn(".section-note {", app_css)

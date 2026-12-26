@@ -165,16 +165,17 @@ class AutoScrollFrontendBehaviorTests(unittest.TestCase):
         legacy_html = (PAGES / "legacy.html").read_text(encoding="utf-8")
         people_html = (PAGES / "people.html").read_text(encoding="utf-8")
         people_js = (PAGES / "people.js").read_text(encoding="utf-8")
-        self.assertIn(f'./auto-scroll.js?v={version}', legacy_html)
-        self.assertIn(f'./auto-scroll.js?v={version}', people_html)
-        self.assertLess(
-            legacy_html.index(f'src="./auto-scroll.js?v={version}"'),
-            legacy_html.index(f'src="./app.js?v={version}"'),
-        )
-        self.assertLess(
-            people_html.index(f'src="./auto-scroll.js?v={version}"'),
-            people_html.index(f'src="./people.js?v={version}"'),
-        )
+        # A cache revision may follow the plugin version. Both pages must load
+        # the same revision of the helper before their own entry script.
+        helper = re.search(r'src="\./auto-scroll\.js\?v=([^"]+)"', legacy_html)
+        self.assertIsNotNone(helper)
+        asset_version = helper.group(1)
+        self.assertRegex(asset_version, rf"^{re.escape(version)}(?:-r\d+)?$")
+        for html, entry in ((legacy_html, "app.js"), (people_html, "people.js")):
+            script = f'src="./{entry}?v={asset_version}"'
+            self.assertIn(helper.group(0), html)
+            self.assertIn(script, html)
+            self.assertLess(html.index(helper.group(0)), html.index(script))
         # Preserve sandbox storage contract for people.html / people.js.
         self.assertNotIn("localStorage", people_html)
         self.assertNotIn("localStorage", people_js)
