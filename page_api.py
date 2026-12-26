@@ -2437,7 +2437,34 @@ class PluginPageApi:
         if dotted in UI_PROTECTED_CONFIG_KEYS:
             return True
         lowered = key_name.lower()
-        if any(token in lowered for token in UI_PROTECTED_CONFIG_TOKENS):
+        for protected_token in UI_PROTECTED_CONFIG_TOKENS:
+            if protected_token not in lowered:
+                continue
+            if protected_token == "token" and (
+                lowered == "tokens"
+                or lowered == "max_tokens"
+                or lowered.endswith("_max_tokens")
+                or "max_tokens" in lowered
+                or (
+                    lowered.endswith("_tokens")
+                    and not any(
+                        sec in lowered
+                        for sec in (
+                            "auth",
+                            "access",
+                            "refresh",
+                            "csrf",
+                            "bearer",
+                            "session",
+                            "oauth",
+                            "api",
+                            "bot",
+                            "asset",
+                        )
+                    )
+                )
+            ):
+                continue
             return True
         if module_name in UI_PROTECTED_CONFIG_MODULES:
             # visibility 整块都在回答"谁能看到什么"，面板一律只读。
