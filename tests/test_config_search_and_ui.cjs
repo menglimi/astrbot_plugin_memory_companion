@@ -1682,12 +1682,13 @@ test("migrate view displays allowed server directories with one-click copy butto
   const loaded = await views.migrate.load();
   assert.deepEqual(loadedRoutes.sort(), [
     "/maintenance/db_health",
-    "/maintenance/health-clinic/scan",
     "/maintenance/livingmemory-orphans/status",
     "/maintenance/mutation-ledger?limit=50",
     "/operations/preset",
   ]);
+  assert.equal(loaded.healthClinic && loaded.healthClinic.loading, true, "migrate.load must not block on slow health-clinic scan");
   const html = views.migrate.render(loaded);
+  assert.ok(html.includes("正在只读体检数据库"), "initial migrate render must show non-blocking health-clinic loading state");
   assert.ok(html.includes("主库总占用"));
   assert.ok(html.includes("/AstrBot/data/plugin_data/astrbot_plugin_memory_companion/exports"));
   assert.ok(html.includes("/AstrBot/data/plugin_data"));

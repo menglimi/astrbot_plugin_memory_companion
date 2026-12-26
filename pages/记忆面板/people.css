@@ -614,6 +614,7 @@ main { padding: 8px clamp(18px, 2.5vw, 36px) 64px; }
   font: inherit;
 }
 .card:hover { transform: translateY(-2px); border-color: var(--accent-line); box-shadow: var(--card-hover-shadow); }
+.card:active { transform: translateY(0) scale(0.992); }
 .card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .card.is-imprint {
   background: linear-gradient(180deg, var(--card-imprint-bg), var(--card) 52%);
@@ -2134,6 +2135,7 @@ html, body {
 
 @media (max-width: 768px) {
   .top { padding: 12px 14px 8px; gap: 8px; }
+  .heart { width: 44px; height: 44px; }
   main { padding: 6px 14px calc(48px + env(safe-area-inset-bottom)); }
   .tools { width: 100%; gap: 6px; }
   .tools-tray {
@@ -2157,7 +2159,7 @@ html, body {
     width: 100%;
   }
   .tools input {
-    min-height: 38px;
+    min-height: 44px;
     height: auto;
     flex: 1 1 100%;
     min-width: 0;
@@ -2172,7 +2174,7 @@ html, body {
     max-width: 100%;
   }
   .tools select, .tools button, .ghost {
-    min-height: 36px;
+    min-height: 44px;
     height: auto;
     padding: 0 10px;
     font-size: 12.5px;
@@ -2193,10 +2195,18 @@ html, body {
     background: var(--control-bg);
     color: var(--accent-text);
   }
+  .recovery summary { min-height: 44px; display: inline-flex; align-items: center; }
+  .atlas-link { min-height: 44px; padding: 8px 12px; }
+  .atlas-card-jump { min-width: 44px; min-height: 44px; padding: 6px 10px; display: inline-flex; align-items: center; justify-content: center; }
   .cfg-search-overlay { padding: 12px 10px 18px; }
   .cfg-search-dialog { width: 100%; max-height: 86vh; max-height: 86dvh; }
-  .cfg-search-head { padding: 11px 13px; gap: 8px; }
-  .cfg-search-esc { min-height: 28px; height: 28px; padding: 0 9px; }
+  .cfg-search-head { padding: 11px 13px; gap: 6px 8px; flex-wrap: wrap; }
+  .cfg-search-icon { order: 1; }
+  .cfg-search-input { order: 2; flex: 1 1 0; min-width: 0; min-height: 44px; }
+  .cfg-search-clear { order: 3; min-width: 44px; min-height: 44px; }
+  .cfg-search-esc { order: 4; min-width: 44px; min-height: 44px; height: auto; padding: 0 9px; }
+  .cfg-search-count { order: 5; flex: 1 0 100%; padding-left: 26px; font-size: 11px; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; }
+  .cfg-search-count:empty { display: none; }
   .cfg-search-scopes {
     flex-wrap: nowrap;
     overflow-x: auto;
@@ -2204,6 +2214,7 @@ html, body {
     gap: 4px;
     scrollbar-width: none;
   }
+  .cfg-search-scope-pill { min-width: 44px; min-height: 44px; }
   .cfg-search-scopes::-webkit-scrollbar { display: none; }
   .cfg-search-prefix-hint { display: none; }
   .cfg-search-body { min-height: 0; padding: 8px; }
@@ -2222,7 +2233,7 @@ html, body {
   .row { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .row input[type="text"], .row input[type="number"] { min-height: 44px; height: auto; }
   .weight-row { flex-wrap: wrap; gap: 6px 10px; }
-  .weight-row input[type="range"] { flex: 1 1 180px; min-height: 36px; }
+  .weight-row input[type="range"] { flex: 1 1 180px; min-height: 44px; }
   .weight-value { min-width: auto; text-align: left; }
   .drawer {
     padding: 0 16px calc(32px + env(safe-area-inset-bottom));
@@ -2325,6 +2336,11 @@ html:has(dialog[open]) {
     background: var(--control-bg);
     color: var(--accent-text);
   }
+  .atlas-link,
+  .recovery summary,
+  .atlas-card-jump {
+    min-height: 44px;
+  }
   .cfg-search-input {
     font-size: max(16px, 1rem);
   }
@@ -2333,8 +2349,8 @@ html:has(dialog[open]) {
   }
   .cfg-search-esc,
   .cfg-search-clear {
-    min-width: 36px;
-    min-height: 36px;
+    min-width: 44px;
+    min-height: 44px;
   }
   .cfg-search-item {
     min-height: 44px;
@@ -2376,7 +2392,7 @@ html:has(dialog[open]) {
     animation-duration: 0.001ms !important;
   }
   .mc-as-dots i { animation: none; opacity: 0.7; }
-  html, body, .card, .card:hover, .avatar, .memories, .summary-fold, .scrim, .capture-mode-notice, .recovery, .drawer, .drawer > .close, .detail-list li, .block.danger,
+  html, body, .card, .card:hover, .card:active, .avatar, .memories, .summary-fold, .scrim, .capture-mode-notice, .recovery, .drawer, .drawer > .close, .detail-list li, .block.danger,
   .legacy-bot-btn, .capture-mode-link, .mem-filter-pill, .band-filter-chip, .empty-action-btn, .atlas-link, .atlas-card-jump, .mc-as-bar, .mc-as-btn, .mc-as-toggle, .mc-as-switch, .mc-as-knob,
   .tools input, .tools select, .tools button, .ghost, .row input, .actions button, button.danger,
   .cfg-search-overlay, .cfg-search-dialog, .cfg-search-chip, .cfg-search-modcard, .cfg-search-item,

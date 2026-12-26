@@ -643,7 +643,7 @@ class PeoplePanelAssetsTests(unittest.TestCase):
             "--surface: #ffffff",
             "--text: #101319",
             "--accent: #6a58e8",
-            "--danger: #dc2626",
+            "--danger: #b91c1c",
         ):
             self.assertIn(expected_token, light_block)
 
