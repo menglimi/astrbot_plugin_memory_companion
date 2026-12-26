@@ -247,7 +247,7 @@
       const errored = isCircuitBroken();
       const showTop = count >= topThreshold || getActiveScrollTop() > 420;
 
-      if (count === 0 && !loadingNow && !more && !errored) {
+      if (count === 0 && !more && !errored) {
         wrap.hidden = true;
         return;
       }
