@@ -867,6 +867,7 @@ function unwrap(payload) {
 // P13/P9：写操作统一补 CSRF 令牌与一次性确认 nonce。
 // rawRequest 是底层通道，取令牌/取 nonce 时不能再次触发注入逻辑。
 const WRITE_CONFIRM_ROUTES = new Set([
+  "person/card-link",
   "person/weight",
   "person/erase",
   "people/merge-legacy-bots",
@@ -2060,6 +2061,61 @@ function renderDrawerMemoryList(data) {
   return filtered.map(drawerMemoryItemHtml).join("");
 }
 
+function privateCardOptions(data) {
+  const options = data.private_card_options;
+  if (!Array.isArray(options) || !options.length) return "";
+  const rows = options.map((option, index) => {
+    const status = option.active ? "共用中" : option.created_at ? "映射已停用" : "可共用";
+    const target = option.display_name || option.target_user;
+    const label = option.created_at ? "解除共用" : "共用私聊主卡";
+    const fields = [
+      option.address && "称呼 " + option.address,
+      option.relation && "关系 " + option.relation,
+      option.weight != null && "分量 " + option.weight,
+    ].filter(Boolean).join(" · ");
+    return `<div class="block">
+      <h3>私聊主卡 · ${esc(status)}</h3>
+      <p class="tip">${esc(option.source_platform || "旧平台")} → ${esc(target)}（${esc(option.target_platform || "旧平台")} / ${esc(option.target_user)}）</p>
+      <p class="tip">Bot ${esc(option.bot_id)} · ${esc(fields)}</p>
+      <div class="actions"><button type="button" class="quiet" data-card-link="${index}">${label}</button></div>
+    </div>`;
+  });
+  return rows.join("");
+}
+
+async function changePrivateCard(data, button) {
+  const item = data.private_card_options[Number(button.dataset.cardLink)];
+  if (!item || state.selected !== data || button.disabled) return;
+  const unlink = Boolean(item.created_at);
+  const label = unlink ? "解除共用" : "确认共用";
+  const detail = unlink
+    ? "下次私聊将使用原账号的档案和分量。"
+    : "系统将先备份数据库。此后旧账号的私聊使用主卡的称呼、关系和分量。群聊、记忆正文与读取权限沿用各自设置。";
+  const summary = `${item.source_platform || "旧平台"} / ${data.user_id} → ${item.target_platform || "旧平台"} / ${item.target_user}（Bot ${item.bot_id}）。`;
+  const confirmed = await confirmPersonAction("私聊人物卡", summary + detail, label);
+  if (!confirmed || state.selected !== data) return;
+  button.disabled = true;
+  try {
+    await request("POST", "person/card-link", null, {
+      user_id: data.user_id,
+      source_id: item.source_id,
+      target_id: item.target_id,
+      bot_id: item.bot_id,
+      action: unlink ? "unlink" : "link",
+      confirm: "CONFIRM:/person/card-link",
+    });
+    toast(unlink ? "已解除私聊主卡共用" : "已共用私聊主卡");
+    if (state.selected === data && !drawer.hidden && !state.drawerClosing) {
+      const scope = personScope();
+      await openPerson(data.user_id, scope.platform, scope.bot_id, { silent: true });
+    }
+  } catch (error) {
+    toast(error.message || "未能更改私聊主卡");
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function renderDrawer(data) {
   const profile = data.profile && typeof data.profile === "object" ? data.profile : {};
   const weight = data.weight && typeof data.weight === "object" ? data.weight : {};
@@ -2092,6 +2148,7 @@ function renderDrawer(data) {
       <div><h2>${esc(name)}</h2><div class="sub">${esc(data.user_id)}${data.platform ? ` · ${esc(data.platform)}` : ""}</div></div>
     </div>
     <div class="chips">${chips.join("")}<a class="atlas-link" id="openAtlasPersonLink" data-atlas-link="1" data-atlas-person="${esc(data.user_id)}" data-atlas-bot="${esc(personScope().bot_id || "")}" href="${esc(atlasUrl)}" title="在记忆星图中查看 TA 的关系脉络">在记忆星图中查看脉络 ↗</a></div>
+    ${privateCardOptions(data)}
     <div class="block">
       <h3>她心里的分量</h3>
       <div class="weight-row">
@@ -2136,6 +2193,9 @@ function renderDrawer(data) {
   const weightValue = el("weightValue");
   weightInput.addEventListener("input", () => {
     weightValue.textContent = `${weightInput.value} · ${weightText(weightInput.value)}`;
+  });
+  drawerBody.querySelectorAll("[data-card-link]").forEach((button) => {
+    button.addEventListener("click", () => changePrivateCard(data, button));
   });
   el("saveBtn").addEventListener("click", savePerson);
   el("resetWeightBtn").addEventListener("click", resetWeight);

@@ -6747,12 +6747,52 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             self._schedule_source_semantic_maintenance(scope_ctx, event_id)
         return event_id
 
+    def _apply_companion_bot_alias(self, record: MemoryRecord) -> None:
+        """Resolve an explicitly configured V2 owner before writing either copy."""
+        if record.source_plugin != "astrbot_plugin_private_companion":
+            return
+        aliases = json_loads(self.config.str("identity.companion_bot_aliases", "{}"), {})
+        instance = record.session_id.partition(":")[0] if ":" in record.session_id else record.platform
+        mapping = aliases.get(instance) if instance and isinstance(aliases, dict) else None
+        if not isinstance(mapping, dict) or not mapping:
+            return
+
+        metadata = record.metadata
+        owners = {
+            clean_text(record.owner_bot_id, 120),
+            clean_text(record.subject.id, 120) if record.subject.kind == "bot" else "",
+            clean_text(metadata.get("bot_id"), 120),
+            clean_text(metadata.get("owner_bot_id"), 120),
+        }
+        sources = [key for key in owners if key.startswith("bot-") and key in mapping]
+        if len(sources) != 1:
+            return
+        source = sources[0]
+        target = mapping[source]
+        if not isinstance(target, str) or not target.strip() or len(target) > 120:
+            return
+        target = target.strip()
+        placeholders = {"", "self", "unknown", "bot", "bot_self", "none", "null", "astrbot"}
+        if target.casefold() in placeholders or target == source:
+            return
+        # A V2 push may also carry the instance name as its account ID.
+        recognized = {source, target, instance}
+        if any(owner not in recognized and owner.casefold() not in placeholders for owner in owners):
+            return
+        metadata["companion_original_bot_id"] = source
+        metadata["owner_bot_id"] = target
+        metadata["bot_id"] = target
+        record.owner_bot_id = target
+        if record.subject.kind == "bot":
+            record.subject = replace(record.subject, id=target)
+
     async def record_external_event(self, **kwargs: Any) -> str:
         if not self.config.bool("private_companion_bridge.accept_external_records", True):
             raise RuntimeError("外部记忆写入已关闭")
 
         explicit_id = clean_text(kwargs.pop("memory_id", "") or kwargs.pop("id", ""), 120)
         record = self.classifier.external_record(**kwargs)
+        self._apply_companion_bot_alias(record)
         if explicit_id:
             record.id = explicit_id
         elif not record.id:
@@ -16256,11 +16296,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             session_id=ctx.session_id,
             platform=ctx.platform,
             group_id=ctx.group_id,
-            visibility=(
-                "shareable"
-                if cross_scene and ctx.scope != "group"
-                else ("private_pair" if ctx.scope != "group" else "group_public")
-            ),
+            # A model's cross-scene label is a recall hint, not a visibility grant.
+            visibility="group_public" if ctx.scope == "group" else "private_pair",
             sayability="direct",
             reality_level="llm_assertion",
             lifecycle="stable_memory" if promotable else "short_term_candidate",
@@ -22078,16 +22115,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._reconstruction_states.clear()
 
     async def _background_recall_repair(self) -> None:
-        """One-time repair for legacy pending summaries and birthday visibility."""
+        """Release summaries whose optional facts were already removed."""
         try:
             released = await self.store.auto_release_pending_summaries(limit=2000)
-            backfilled = await self.store.backfill_shareable_birthday_assertions(limit=2000)
-            if released or backfilled:
-                logger.info(
-                    "[MemoryCompanion] 启动召回修复完成: pending_released=%s shareable_backfilled=%s",
-                    released,
-                    backfilled,
-                )
+            if released:
+                logger.info("[MemoryCompanion] 已恢复仅含可选事实清理提示的摘要 %s 条", released)
         except Exception as exc:
             logger.warning("[MemoryCompanion] 启动召回修复失败: %s", self._describe_exception(exc))
 
@@ -22599,9 +22631,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         # A pending candidate is excluded from recall and, without this, from the
         # decay pool too, so it used to stay pending forever.
         pending_released = await self.store.auto_release_pending_summaries(limit=cleanup_limit)
-        shareable_backfilled = await self.store.backfill_shareable_birthday_assertions(
-            limit=cleanup_limit
-        )
         pending_archived = 0
         if pending_days > 0:
             pending_archived = await self.store.archive_stale_pending_memories(
@@ -22668,7 +22697,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "pending_candidate_retention_days": pending_days,
             "pending_candidates_released": pending_released,
             "pending_candidates_archived": pending_archived,
-            "shareable_assertions_backfilled": shareable_backfilled,
             "summarized_timeline_days": timeline_days,
             "unsummarized_timeline_days": unsummarized_days,
             "timeline_deleted": pruned.get("timeline", 0),
@@ -23840,7 +23868,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             clean_text(getattr(ctx, "scope", ""), 40),
             clean_text(getattr(ctx, "group_id", ""), 120),
             "1" if strict else "0",
-            clean_text(getattr(ctx, "session_id", ""), 200) if strict else "",
+            clean_text(getattr(ctx, "session_id", ""), 200),
             budget,
             items,
             rel_score,
@@ -23958,16 +23986,22 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             identity_profile = json_loads(identity_profile, {})
         if not isinstance(identity_profile, dict):
             identity_profile = {}
+        # The link changes just the private card. The snapshot's memory query
+        # and the active conversation keep their original visibility scope.
+        card_user, card_platform = user_id, platform
+        if snapshot.get("uses_private_card") and envelope.is_private:
+            card_user = raw_identity["entity_id"]
+            card_platform = raw_identity["platform"]
         entity = EntityRef(
             kind="user",
-            id=user_id,
+            id=card_user,
             name=clean_text(getattr(ctx, "user_name", ""), 80),
         )
         scoped_relation: dict[str, Any] = {}
         if hasattr(self.store, "identity_relation"):
             try:
                 scoped_relation = await self.store.identity_relation(
-                    platform=platform, entity=entity, envelope=envelope
+                    platform=card_platform, entity=entity, envelope=envelope
                 )
             except Exception:
                 scoped_relation = {}
@@ -23977,7 +24011,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if self.config.bool("persona_memory.weight_enabled", True):
             try:
                 local_weight = await self.store.person_weight(
-                    user_id=user_id, platform=platform, bot_id=bot_id
+                    user_id=card_user, platform=card_platform, bot_id=bot_id
                 )
             except Exception as exc:  # 算不出来就按普通处理，别把注入拖死
                 logger.info("[MemoryCompanion] 分量计算失败（先按普通处理）: %s", exc)
@@ -26733,29 +26767,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return ""
 
         envelope = ScopeEnvelope.from_context(ctx, owner_bot_id=current_bot_id)
-        excluded_groups = self._cross_window_excluded_groups(ctx)
-        denied_groups: set[str] = set()
-        if self.config.bool("visibility.enable_acl_rules", True):
-            try:
-                acl_rules = await self.store.list_acl_rules(
-                    reader_scope="private",
-                    reader_id=current_user_id,
-                    enabled_only=True,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[memory_companion] cross-window completion ACL lookup failed (%s); failing closed for private:%s",
-                    exc,
-                    current_user_id,
-                )
-                return ""
-            for rule in acl_rules or []:
-                if clean_text(rule.get("effect"), 20).lower() != "deny":
-                    continue
-                if clean_text(rule.get("owner_scope"), 40).lower() == "group":
-                    o_id = clean_text(rule.get("owner_id"), 160)
-                    if o_id:
-                        denied_groups.add(o_id)
+        try:
+            group_policy = await self._authorized_private_group_read_policy(ctx)
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] 读取群聊权限失败，跳过完成信息衔接: %s", type(exc).__name__)
+            return ""
+        denied_groups = group_policy["denied_groups"]
 
         cutoff = datetime.now(timezone.utc) - timedelta(hours=CROSS_WINDOW_COMPLETION_HOURS)
         cutoff_iso = cutoff.isoformat(timespec="seconds")
@@ -26770,7 +26787,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             bot_id=ctx.bot_id,
             subject_id=current_user_id,
             include_bot_responses=False,
-            excluded_group_ids=tuple(excluded_groups),
+            excluded_group_ids=tuple(denied_groups),
         )
         for row in rows or []:
             raw_metadata = row.get("metadata")
@@ -26787,7 +26804,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 clean_text(row.get("object_id"), 120)
                 or session_target_id(clean_text(row.get("session_id"), 200), "group")
             )
-            if source_group_id and (source_group_id in excluded_groups or source_group_id in denied_groups):
+            if not source_group_id or source_group_id in denied_groups:
                 continue
             if clean_text(row.get("event_type"), 40) != "user_message":
                 continue
@@ -26816,18 +26833,20 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if len(selected) >= CROSS_WINDOW_COMPLETION_MAX_ITEMS * 2:
                 break
 
-        if len(selected) < CROSS_WINDOW_COMPLETION_MAX_ITEMS:
+        if group_policy["enabled"] and len(selected) < CROSS_WINDOW_COMPLETION_MAX_ITEMS:
             mem_entries = await self.store.list_recent_group_completion_memories(
                 owner_bot_id=current_bot_id,
                 platform=ctx.platform,
                 subject_id=current_user_id,
                 since_at=cutoff_iso,
                 persona_id=normalize_persona_id(getattr(ctx, "persona_id", "")),
-                excluded_group_ids=tuple(excluded_groups),
+                excluded_group_ids=(),
                 denied_group_ids=denied_groups,
                 limit=24,
             )
             for item in mem_entries or []:
+                if not group_policy["allow_all_groups"] and item["group_id"] not in group_policy["allowed_groups"]:
+                    continue
                 occurred_at = item.get("occurred_at")
                 source_reset_at = self.get_window_reset_at(clean_text(item.get("session_id"), 200))
                 reset_at = max(

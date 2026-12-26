@@ -118,6 +118,7 @@ from .backup_manager import (
     _open_readonly_backup_source,
     validate_custom_backup_dir,
 )
+from .storage.private_cards import private_card_identity, private_card_options
 from .storage.retrieval_queries import (
     FTS_MATCH_MAX_CLAUSES,
     FTS_MATCH_MAX_TOKENS,
@@ -2518,6 +2519,15 @@ class MemoryStore(SummaryBatchStore):
                     created_at TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL DEFAULT '',
                     UNIQUE(platform, entity_kind, entity_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS private_card_links (
+                    source_id TEXT NOT NULL REFERENCES identities(id) ON DELETE CASCADE,
+                    target_id TEXT NOT NULL REFERENCES identities(id) ON DELETE CASCADE,
+                    bot_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    CHECK(source_id <> target_id),
+                    PRIMARY KEY(source_id, bot_id)
                 );
 
                 -- 她心里给这个人留多大位置：一个人一行，自动算，也能被一句话改口。
@@ -7915,6 +7925,7 @@ class MemoryStore(SummaryBatchStore):
         "memory_person_link_suppressions",
         "memory_person_links",
         "identity_relations",
+        "private_card_links",
         "identities",
         "memories",
         "timeline",
@@ -12612,7 +12623,10 @@ class MemoryStore(SummaryBatchStore):
                 identity_sql += " AND platform=?"
                 identity_params.append(platform)
             identity_sql += " ORDER BY confidence DESC, updated_at DESC LIMIT 1"
-            identity_row = conn.execute(identity_sql, identity_params).fetchone()
+            linked_identity = None
+            if not self._read_only or self._table_exists_sync("private_card_links", conn=conn):
+                linked_identity = private_card_identity(conn, env, user_id)
+            identity_row = linked_identity or conn.execute(identity_sql, identity_params).fetchone()
 
             if env.strict_session_only and not env.session_id:
                 return {
@@ -12830,6 +12844,7 @@ class MemoryStore(SummaryBatchStore):
         )
         return {
             "identity": dict(identity_row) if identity_row else None,
+            "uses_private_card": linked_identity is not None,
             "memories": memories,
             "total": total_count,
             "imprint_count": imprint_count,
@@ -15695,6 +15710,44 @@ class MemoryStore(SummaryBatchStore):
             "updated_person_links": updated_person_links,
         }
 
+    async def set_private_card_link(
+        self, *, user_id: str, source_id: str, target_id: str, bot_id: str, action: str,
+    ) -> dict[str, Any]:
+        result = await self._run_sync(
+            self._set_private_card_link_sync, user_id, source_id, target_id, bot_id, action
+        )
+        self.invalidate_registered_caches(reason="private_card_link")
+        return result
+
+    def _set_private_card_link_sync(
+        self, user_id: str, source_id: str, target_id: str, bot_id: str, action: str,
+    ) -> dict[str, Any]:
+        if not all((user_id, source_id, target_id, bot_id)) or action not in {"link", "unlink"}:
+            raise ValueError("请指定旧账号、主账号、机器人和操作")
+        with self._lock:
+            options = private_card_options(self._conn, user_id, bot_id)
+            option = next(
+                (row for row in options if row["source_id"] == source_id and row["target_id"] == target_id),
+                None,
+            )
+            if not option:
+                raise ValueError("人物卡或账号映射已变化，请刷新后重新确认")
+            if bool(option["created_at"]) == (action == "link"):
+                return {"changed": False}
+            backup = self.backup(f".before_card_link_{time.time_ns()}") if action == "link" else None
+            with self._transaction_sync():
+                if action == "link":
+                    self._conn.execute(
+                        "INSERT INTO private_card_links(source_id,target_id,bot_id,created_at) VALUES(?,?,?,?)",
+                        (source_id, target_id, bot_id, utc_now()),
+                    )
+                else:
+                    self._conn.execute(
+                        "DELETE FROM private_card_links WHERE source_id=? AND target_id=? AND bot_id=?",
+                        (source_id, target_id, bot_id),
+                    )
+        return {"changed": True, "backup": backup.name if backup else ""}
+
     async def person_panel_detail(
         self,
         *,
@@ -15721,6 +15774,9 @@ class MemoryStore(SummaryBatchStore):
         if not user_id:
             return {"user_id": "", "state": "empty", "memories": []}
         with self._lock:
+            links = []
+            if not self._read_only or self._table_exists_sync("private_card_links"):
+                links = private_card_options(self._conn, user_id, target_bot_id)
             identity_rows = self._person_identity_rows_sync(self._conn, [user_id])
             identity = self._person_panel_identity(identity_rows.get(user_id, []), platform)
             weight_sql = "SELECT * FROM person_weights WHERE user_id=?"
@@ -15850,6 +15906,7 @@ class MemoryStore(SummaryBatchStore):
             "total": int(total or 0),
             "direct_count": direct_count,
             "group_count": group_count,
+            "private_card_options": links,
             "link_role_counts": link_role_counts,
             "state": "ok" if (total or weight_item) else "empty",
             "type_counts": type_counts,
@@ -29628,52 +29685,6 @@ class MemoryStore(SummaryBatchStore):
                         pass
         return deleted
 
-    async def backfill_shareable_birthday_assertions(self, limit: int = 500) -> int:
-        """Mark old low-sensitivity birthday assertions as shareable self facts."""
-        return await self._run_sync(self._backfill_shareable_birthday_assertions_sync, limit)
-
-    def _backfill_shareable_birthday_assertions_sync(self, limit: int = 500) -> int:
-        safe_limit = max(1, int(limit or 1))
-        with self._lock:
-            with self._transaction_sync():
-                rows = self._conn.execute(
-                    """
-                    SELECT id, metadata
-                    FROM memories
-                    WHERE memory_type IN ('assertion', 'user_profile')
-                      AND scope='private'
-                      AND visibility='private_pair'
-                      AND review_status!='pending'
-                      AND lifecycle!='archived'
-                      AND COALESCE(sensitivity, '') IN ('', 'internal')
-                      AND json_extract(metadata, '$.profile_dimension') = 'birthday'
-                    LIMIT ?
-                    """,
-                    (safe_limit,),
-                ).fetchall()
-                now = utc_now()
-                changed = 0
-                for row in rows:
-                    metadata = json_loads(row["metadata"], {})
-                    metadata = metadata if isinstance(metadata, dict) else {}
-                    if metadata.get("llm_cross_scene_safe") is False:
-                        continue
-                    metadata["assertion_cross_scene"] = True
-                    metadata["shareable_backfilled_at"] = now
-                    cur = self._conn.execute(
-                        """
-                        UPDATE memories
-                        SET visibility='shareable', metadata=?, updated_at=?
-                        WHERE id=? AND visibility='private_pair'
-                        """,
-                        (json_dumps(metadata), now, row["id"]),
-                    )
-                    changed += int(cur.rowcount or 0)
-                if changed:
-                    self._embedding_candidate_cache.clear()
-                    self._embedding_candidate_cache_revision = ""
-        return changed
-
     async def auto_release_pending_summaries(self, limit: int = 500) -> int:
         """Promote pending summaries whose only warning is dropped optional facts.
 
@@ -29688,7 +29699,6 @@ class MemoryStore(SummaryBatchStore):
             "已剔除",
             "已从本批剔除",
             "已从本批事实中剔除",
-            "已保留本批",
         )
         unsafe_markers = (
             "摘要正文与所引用消息缺乏对应",
@@ -29744,7 +29754,12 @@ class MemoryStore(SummaryBatchStore):
                         continue
                     if any(marker in warning for warning in warnings for marker in unsafe_markers):
                         continue
-                    if not all(any(marker in warning for marker in safe_markers) for warning in warnings):
+                    if not all(
+                        ("事实" in warning or "断言" in warning)
+                        and "摘要正文" not in warning
+                        and any(marker in warning for marker in safe_markers)
+                        for warning in warnings
+                    ):
                         continue
                     metadata["pending_review_auto_released"] = {
                         "at": now,

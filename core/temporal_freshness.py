@@ -810,7 +810,9 @@ def list_recent_group_completion_memories_in_conn(
               AND validity_status='active'
               AND lifecycle!='archived'
               AND review_status!='pending'
-              AND COALESCE(sensitivity, 'internal') != 'restricted'
+              AND visibility IN ('group_public', 'shareable')
+              AND COALESCE(sensitivity, 'internal') NOT IN ('restricted', 'private', 'high')
+              AND (COALESCE(valid_to, '')='' OR julianday(valid_to)>julianday('now'))
               AND memory_type IN ('assertion', 'conversation_summary')
             ORDER BY COALESCE(NULLIF(occurred_at, ''), created_at) DESC
             LIMIT ?
@@ -820,7 +822,7 @@ def list_recent_group_completion_memories_in_conn(
     out: list[dict[str, Any]] = []
     for row in rows:
         gid = clean_text(row["group_id"], 120)
-        if gid and gid in blocked_groups:
+        if not gid or gid in blocked_groups:
             continue
         meta = json_loads(row["metadata"], {})
         if not isinstance(meta, dict):
@@ -836,7 +838,7 @@ def list_recent_group_completion_memories_in_conn(
                 continue
             text = clean_text(row["content"], 160)
             if is_completion_fact(text, metadata=meta):
-                out.append({"occurred_at": anchor, "speaker": "当前用户", "text": text, "session_id": clean_text(row["session_id"], 200)})
+                out.append({"occurred_at": anchor, "speaker": "当前用户", "text": text, "group_id": gid, "session_id": clean_text(row["session_id"], 200)})
             continue
         # For group conversation_summary, extract only facts explicitly attributed to subject_clean.
         key_facts_refs = meta.get("key_facts_with_refs")
@@ -846,16 +848,16 @@ def list_recent_group_completion_memories_in_conn(
                 if not isinstance(kf, dict):
                     continue
                 sids = {clean_text(s, 120) for s in (kf.get("subject_ids") or []) if clean_text(s, 120)}
-                if subject_clean not in sids:
+                if sids != {subject_clean}:
                     continue
                 fact_text = clean_text(kf.get("fact"), 160)
                 if fact_text and is_completion_fact(fact_text):
-                    out.append({"occurred_at": anchor, "speaker": "当前用户", "text": fact_text, "session_id": clean_text(row["session_id"], 200)})
+                    out.append({"occurred_at": anchor, "speaker": "当前用户", "text": fact_text, "group_id": gid, "session_id": clean_text(row["session_id"], 200)})
                     matched_fact = True
         if not matched_fact and clean_text(row["subject_kind"], 24).lower() == "user" and clean_text(row["subject_id"], 120) == subject_clean:
             summary_text = clean_text(meta.get("canonical_summary") or row["content"], 160)
             if summary_text and is_completion_fact(summary_text):
-                out.append({"occurred_at": anchor, "speaker": "当前用户", "text": summary_text, "session_id": clean_text(row["session_id"], 200)})
+                out.append({"occurred_at": anchor, "speaker": "当前用户", "text": summary_text, "group_id": gid, "session_id": clean_text(row["session_id"], 200)})
     return out
 
 

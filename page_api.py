@@ -1574,6 +1574,7 @@ UI_ENDPOINT_EXPOSURE = {
     "/people": {"exposure": "internal", "reason": "人物面板首屏「她记得的人」目录，由 people.html 调用"},
     "/people/merge-legacy-bots": {"exposure": "internal", "reason": "人物面板把历史空来源或旧版 self 归属合并到当前机器人，由 people.html 确认后调用"},
     "/person": {"exposure": "internal", "reason": "人物面板单人详情，由 people.html 点开卡片时调用"},
+    "/person/card-link": {"exposure": "internal", "reason": "人物面板预览后确认共用私聊主卡，或解除共用"},
     "/person/weight": {"exposure": "internal", "reason": "人物面板里改称呼/关系/分量，由 people.html 的编辑表单调用"},
     "/person/erase": {"exposure": "internal", "reason": "人物面板「擦掉这个人的一切」，由 people.html 二次确认后调用"},
     "/person/unlink": {"exposure": "internal", "reason": "人物面板对共享群聊记忆执行单人解绑并屏蔽，由 people.html 确认后调用，不影响其他群友"},
@@ -1611,6 +1612,7 @@ UI_DANGEROUS_ENDPOINTS = frozenset(
         "/maintenance/clear_scope",
         "/import/livingmemory/run",
         # 2.6.0 安全整改：改分量与擦除一个人都不可撤销，统一走确认与审计。
+        "/person/card-link",
         "/person/weight",
         "/person/erase",
         "/people/merge-legacy-bots",
@@ -1634,6 +1636,7 @@ UI_DANGEROUS_REASONS = {
     "/maintenance/clear_all": "清空全部记忆数据，不可撤销",
     "/maintenance/clear_scope": "按范围清空记忆数据，不可撤销",
     "/import/livingmemory/run": "执行 LivingMemory 迁移，会写入记忆库",
+    "/person/card-link": "更改指定机器人私聊使用的人物卡与分量",
     "/person/weight": "改一个人在她心里的分量与称呼，属于人工判断写入",
     "/person/erase": "擦掉一个人的全部分量、档案与相关记忆，不可撤销",
     "/people/merge-legacy-bots": "将历史空来源或旧版 self 的人物分量与记忆归属合并到指定机器人",
@@ -1848,6 +1851,7 @@ UI_CONFIRM_NONCE_MAX_ENTRIES = 1024
 # 由部署者自己承担；面板只保留非安全键的日常调整能力。
 UI_PROTECTED_CONFIG_KEYS = frozenset(
     {
+        "identity.companion_bot_aliases",
         "visibility.allow_self_timeline_everywhere",
         "visibility.allow_group_public_in_private",
         "visibility.enable_acl_rules",
@@ -1935,6 +1939,7 @@ class PluginPageApi:
                 "MemoryCompanion merge legacy person bot records",
             ),
             ("/person", self.person, ["GET"], "MemoryCompanion people panel person detail"),
+            ("/person/card-link", self.person_card_link, ["POST"], "MemoryCompanion link private person card"),
             ("/person/weight", self.person_weight_update, ["POST"], "MemoryCompanion people panel person weight update"),
             ("/person/erase", self.person_erase, ["POST"], "MemoryCompanion people panel erase one person"),
             ("/person/unlink", self.person_unlink, ["POST"], "MemoryCompanion people panel unlink one shared memory"),
@@ -2437,34 +2442,8 @@ class PluginPageApi:
         if dotted in UI_PROTECTED_CONFIG_KEYS:
             return True
         lowered = key_name.lower()
-        for protected_token in UI_PROTECTED_CONFIG_TOKENS:
-            if protected_token not in lowered:
-                continue
-            if protected_token == "token" and (
-                lowered == "tokens"
-                or lowered == "max_tokens"
-                or lowered.endswith("_max_tokens")
-                or "max_tokens" in lowered
-                or (
-                    lowered.endswith("_tokens")
-                    and not any(
-                        sec in lowered
-                        for sec in (
-                            "auth",
-                            "access",
-                            "refresh",
-                            "csrf",
-                            "bearer",
-                            "session",
-                            "oauth",
-                            "api",
-                            "bot",
-                            "asset",
-                        )
-                    )
-                )
-            ):
-                continue
+        quota_keys = {"daily_max_tokens", "max_tokens", "prompt_max_tokens", "budget_tokens"}
+        if lowered not in quota_keys and any(token in lowered for token in UI_PROTECTED_CONFIG_TOKENS):
             return True
         if module_name in UI_PROTECTED_CONFIG_MODULES:
             # visibility 整块都在回答"谁能看到什么"，面板一律只读。
@@ -3504,6 +3483,20 @@ class PluginPageApi:
             limit=limit,
         )
         return self._ok(detail)
+
+    async def person_card_link(self):
+        payload = await self._json()
+        try:
+            result = await self.plugin.service.store.set_private_card_link(
+                user_id=clean_text(payload.get("user_id"), 120),
+                source_id=clean_text(payload.get("source_id"), 240),
+                target_id=clean_text(payload.get("target_id"), 240),
+                bot_id=clean_text(payload.get("bot_id"), 120),
+                action=clean_text(payload.get("action"), 12),
+            )
+        except ValueError as exc:
+            return self._err(str(exc), 400)
+        return self._ok(result)
 
     async def person_weight_update(self):
         """人物面板：改称呼、关系，或者干脆纠正她心里的分量。"""

@@ -23,6 +23,9 @@ class DailyMaxTokensReadonlyTests(unittest.TestCase):
 
     def test_real_secret_and_credential_tokens_stay_protected(self) -> None:
         for module, key in (
+            ("external_api", "tokens"),
+            ("external_api", "access_max_tokens"),
+            ("external_api", "max_tokens_secret"),
             ("external_api", "access_token"),
             ("external_api", "access_tokens"),
             ("external_api", "auth_tokens"),

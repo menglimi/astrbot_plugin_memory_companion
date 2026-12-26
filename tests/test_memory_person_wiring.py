@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 try:
     from .package_bootstrap import bootstrap_package
@@ -276,6 +276,54 @@ class PersonMemoryWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({"ok": False, "code": "person_weight_disabled"}, result)
 
     # ---- 人卡：场合不同、说法不同 ----
+
+    async def test_private_card_confirmation_uses_main_identity_and_weight_without_moving_memory(self):
+        service = self.make_service()
+        await service.initialize_database()
+        store = service.store
+        source_id = await store.upsert_identity(platform="", entity=EntityRef(kind="user", id="old"))
+        target_id = await store.upsert_identity(
+            platform="telegram", entity=EntityRef(kind="user", id="main", name="主号昵称"),
+            profile={"relation_address": "小石头", "relation_label": "老朋友", "relation_source": "user"},
+        )
+        await store.set_person_weight(user_id="main", platform="telegram", bot_id="b1", weight=99)
+        await store.set_person_weight(user_id="old", platform="", bot_id="b1", weight=25)
+        ctx = self.private_context(session_id="qq:FriendMessage:old", user_id="main", user_name="")
+        link = dict(user_id="old", source_id=source_id, target_id=target_id, bot_id="b1")
+        with patch(
+            "astrbot_plugin_memory_companion.core.storage.private_cards.canonical_user_id",
+            side_effect=lambda uid: "main" if uid == "old" else uid,
+        ):
+            detail = await store.person_panel_detail(user_id="old")
+            option, = detail["private_card_options"]
+            self.assertEqual(("main", 99, False), (option["target_user"], option["weight"], option["active"]))
+            self.assertNotIn("小石头", await service._compose_person_card_block(ctx))
+            with self.assertRaises(ValueError):
+                await store.set_private_card_link(**{**link, "bot_id": "b2"}, action="link")
+            with patch.object(store, "backup", side_effect=OSError("unavailable")):
+                with self.assertRaises(OSError):
+                    await store.set_private_card_link(**link, action="link")
+            self.assertEqual(0, store._conn.execute("SELECT COUNT(*) FROM private_card_links").fetchone()[0])
+            result = await store.set_private_card_link(**link, action="link")
+            self.assertTrue(store.db_path.with_name(result["backup"]).is_file())
+            self.assertFalse((await store.set_private_card_link(**link, action="link"))["changed"])
+            with patch.object(store, "person_weight", wraps=store.person_weight) as get_weight:
+                card = await service._compose_person_card_block(ctx)
+                get_weight.assert_awaited_once_with(user_id="main", platform="telegram", bot_id="b1")
+            self.assertIn("小石头", card)
+            self.assertIn("老朋友", card)
+            for scope, bot, strict in (("private", "b2", False), ("private", "b1", True), ("group", "b1", False)):
+                snapshot = await store.person_snapshot(
+                    user_id="old", bot_id=bot, scope=scope, platform="qq",
+                    strict_session_only=strict, session_id=ctx.session_id if scope == "private" else "qq:GroupMessage:g",
+                )
+                self.assertFalse(snapshot.get("uses_private_card"))
+            self.assertFalse((await store.person_snapshot(
+                user_id="main", bot_id="b1", scope="private", platform="qq", session_id="qq:FriendMessage:main"
+            )).get("uses_private_card"))
+            await store.set_private_card_link(**link, action="unlink")
+            self.assertNotIn("小石头", await service._compose_person_card_block(ctx))
+            self.assertEqual(25, (await store.person_weight(user_id="old", platform="", bot_id="b1"))["weight"])
 
     async def test_private_card_keeps_the_whisper_out_of_the_group(self) -> None:
         service = self.make_service()

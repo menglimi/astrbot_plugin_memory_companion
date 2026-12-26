@@ -101,6 +101,8 @@ class PortraitService:
         """
         if ctx is None or ctx.scope not in {"private", "group"}:
             return None
+        if ctx.scope == "group" and not clean_text(ctx.group_id, 120):
+            return None
         platform = clean_text(ctx.platform, 40).lower()
         user_id = clean_text(ctx.user_id, 120)
         if not platform or not user_id:

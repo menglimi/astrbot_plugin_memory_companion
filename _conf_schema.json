@@ -1787,14 +1787,14 @@
       },
       "dimensions": {
         "description": "向量维度",
-        "hint": "填写所选 Embedding Provider 实际返回的维度；不匹配时本批不会提交。",
+        "hint": "按所选 Embedding Provider 实际返回的维度填写（1–65536，0 表示未设置）；不匹配时本批不会提交。",
         "type": "int",
         "default": 0,
         "min": 0,
-        "max": 10,
+        "max": 65536,
         "slider": {
           "min": 0,
-          "max": 10,
+          "max": 65536,
           "step": 1
         }
       },
@@ -3930,6 +3930,12 @@
     "description": "跨平台身份",
     "hint": "控制同一人物在不同聊天平台或账号下的身份识别与合并策略。",
     "items": {
+      "companion_bot_aliases": {
+        "type": "string",
+        "description": "陪伴插件 Bot 标识映射",
+        "default": "{}",
+        "hint": "按平台实例精确填写 JSON，例如 {\"我的电报\":{\"bot-完整派生标识\":\"适配器的 self_id\"}}。仅用于陪伴插件新写入的事件。"
+      },
       "merge_platform_accounts": {
         "type": "bool",
         "description": "把同一人在不同平台的账号算作同一个人",

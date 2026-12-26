@@ -599,4 +599,3 @@ def should_promote_referenced_webchat_window(
         ):
             return True
     return False
-

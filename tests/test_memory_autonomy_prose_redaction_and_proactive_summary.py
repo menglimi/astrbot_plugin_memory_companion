@@ -837,6 +837,59 @@ class CredentialRedactorAndPortraitAutonomyTests(unittest.IsolatedAsyncioTestCas
 
 
 class ProactiveMessageSummaryVisibilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_companion_bot_alias_scopes_new_memories_and_timeline_to_one_instance(self) -> None:
+        derived = "bot-" + "a" * 32
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ExitStack() as cleanup:
+            service = MemoryCompanionService(
+                context=None,
+                config={
+                    "identity": {"companion_bot_aliases": json.dumps({"电报一": {derived: "real_bot"}})},
+                    "retrieval": {"embedding_enabled": False},
+                    "source_semantic": {"enabled": False},
+                },
+                plugin_root=ROOT,
+                data_dir=Path(tmp),
+            )
+            cleanup.callback(service.close)
+            service._schedule_memory_embedding = lambda *a, **k: None
+            bridge = MemoryCompanionBridge(service)
+            source = "astrbot_plugin_private_companion"
+            for i, (instance, plugin, owner, expected) in enumerate((
+                ("电报一", source, derived, "real_bot"),
+                ("电报一", source, "电报一", "real_bot"),
+                ("电报二", source, derived, derived),
+                ("电报一", "another_plugin", derived, derived),
+                ("电报一", source, "other_bot", derived),
+            )):
+                session_id = f"{instance}:FriendMessage:u{i}"
+                mid = await bridge.record_event(
+                    content=f"第 {i} 条共同经历",
+                    memory_type="shared_experience",
+                    platform=instance,
+                    scope="private",
+                    session_id=session_id,
+                    subject={"kind": "bot", "id": derived},
+                    metadata={"owner_bot_id": owner, "bot_id": derived, "persona_id": "p"},
+                    source_plugin=plugin,
+                )
+                row = service.store._conn.execute(
+                    "SELECT owner_bot_id,subject_id,metadata FROM memories WHERE id=?", (mid,)
+                ).fetchone()
+                self.assertEqual((expected, expected), tuple(row)[:2])
+                timeline = service.store._conn.execute(
+                    "SELECT subject_id, metadata FROM timeline WHERE session_id=?", (session_id,)
+                ).fetchone()
+                self.assertEqual(expected, timeline["subject_id"])
+                self.assertEqual(expected, json.loads(timeline["metadata"])["bot_id"])
+                if expected == "real_bot":
+                    self.assertEqual(derived, json.loads(row["metadata"])["companion_original_bot_id"])
+
+    def test_source_semantic_dimension_slider_matches_backend(self) -> None:
+        schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+        dimensions = schema["source_semantic"]["items"]["dimensions"]
+        self.assertEqual(65536, dimensions["max"])
+        self.assertEqual(dimensions["max"], dimensions["slider"]["max"])
+
     async def test_verified_chat_window_proactive_message_joins_summary_batch_idempotently(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ExitStack() as cleanup:
             service = MemoryCompanionService(

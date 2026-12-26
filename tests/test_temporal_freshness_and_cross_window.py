@@ -295,6 +295,34 @@ class SituationalTiersAndCompletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("active", priv_multiday_after.validity_status)
         self.assertEqual("active", priv_stable_after.validity_status)
 
+    async def test_group_completion_memory_needs_visibility_and_reader_access(self) -> None:
+        service = self._make_service()
+        await service.initialize_database()
+        ctx = SessionContext(
+            platform="qq", user_id="u1", bot_id="b1", persona_id="p1",
+            scope="private", session_id="qq:FriendMessage:u1",
+        )
+        for mid, group, visibility in (
+            ("allowed", "g1", "group_public"),
+            ("hidden", "g1", "internal"),
+            ("denied", "g2", "group_public"),
+        ):
+            await service.store.insert_memory(MemoryRecord(
+                id=mid, memory_type="assertion", subject=EntityRef(kind="user", id="u1"),
+                session_id=f"qq:GroupMessage:{group}", platform="qq", owner_bot_id="b1",
+                scope="group", group_id=group, visibility=visibility, lifecycle="stable_memory",
+                content=f"{mid} 办完手续已经回到家了", metadata={"persona_id": "p1"},
+                occurred_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            ))
+        self.assertEqual("", await service._recent_cross_window_completion_context(ctx))
+        await service.store.upsert_acl_rule(
+            owner_scope="group", owner_id="g1", reader_scope="private", reader_id="u1", effect="allow",
+        )
+        context = await service._recent_cross_window_completion_context(ctx)
+        self.assertIn("allowed", context)
+        self.assertNotIn("denied", context)
+        self.assertNotIn("hidden", context)
+
     async def test_private_arrival_home_supersedes_group_transit_and_respects_isolation(self) -> None:
         service = self._make_service()
         await service.initialize_database()

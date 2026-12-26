@@ -147,8 +147,8 @@ class GroupRecallFloorTests(_StoreCase):
         self.assertEqual("birthday-1", slots["user_profile"][0].memory.id)
 
 
-class ShareableWriteAndBackfillTests(_StoreCase):
-    async def test_birthday_assertion_is_written_as_shareable(self) -> None:
+class PrivateAssertionVisibilityTests(_StoreCase):
+    async def test_cross_scene_classification_does_not_grant_visibility(self) -> None:
         service = MemoryCompanionService(
             context=None,
             config={"retrieval": {"embedding_enabled": False}, "source_semantic": {"enabled": False}},
@@ -183,10 +183,10 @@ class ShareableWriteAndBackfillTests(_StoreCase):
             evidence=["我生日是农历九月十八"],
             promotable=True,
         )
-        self.assertEqual("shareable", record.visibility)
+        self.assertEqual("private_pair", record.visibility)
         self.assertTrue(record.metadata.get("assertion_cross_scene"))
 
-    async def test_shareable_backfill_is_idempotent(self) -> None:
+    async def test_recall_repair_preserves_private_birthday(self) -> None:
         await self.store.insert_memory(
             _record(
                 id="birthday-assertion",
@@ -205,13 +205,14 @@ class ShareableWriteAndBackfillTests(_StoreCase):
                 },
             )
         )
-        self.assertEqual(1, await self.store.backfill_shareable_birthday_assertions())
-        self.assertEqual(0, await self.store.backfill_shareable_birthday_assertions())
+        from types import SimpleNamespace
+
+        await MemoryCompanionService._background_recall_repair(SimpleNamespace(store=self.store))
         row = self.store._conn.execute(
             "SELECT visibility, metadata FROM memories WHERE id=?", ("birthday-assertion",)
         ).fetchone()
-        self.assertEqual("shareable", row["visibility"])
-        self.assertIn('"assertion_cross_scene":true', row["metadata"])
+        self.assertEqual("private_pair", row["visibility"])
+        self.assertIn('"assertion_cross_scene":false', row["metadata"])
 
 
 class PendingReleaseTests(_StoreCase):
@@ -232,8 +233,14 @@ class PendingReleaseTests(_StoreCase):
             content="群里讨论了晚上吃什么。",
             metadata={"quality_warnings": ["摘要正文与所引用消息缺乏对应"]},
         )
+        weak_body = _record(
+            id="pending-weak-body", lifecycle="short_term_candidate", review_status="pending",
+            content="仍需审核的正文。",
+            metadata={"quality_warnings": ["摘要正文与本批原文的词面对应较弱，已保留本批"]},
+        )
         await self.store.insert_memory(safe)
         await self.store.insert_memory(unsafe)
+        await self.store.insert_memory(weak_body)
         self.assertEqual(1, await self.store.auto_release_pending_summaries())
         rows = {
             row["id"]: row
@@ -243,6 +250,7 @@ class PendingReleaseTests(_StoreCase):
         }
         self.assertEqual("auto", rows["pending-safe"]["review_status"])
         self.assertEqual("stable_memory", rows["pending-safe"]["lifecycle"])
+        self.assertEqual("pending", rows["pending-weak-body"]["review_status"])
         self.assertEqual("pending", rows["pending-unsafe"]["review_status"])
         self.assertEqual("short_term_candidate", rows["pending-unsafe"]["lifecycle"])
 
