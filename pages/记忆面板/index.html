@@ -3,12 +3,51 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#e8e5e1" />
+  <meta name="theme-color" content="#0b0d12" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <title>Memory OS · 拓展页</title>
+  <style>
+    html, body { margin: 0; min-height: 100%; background: #0b0d12; color: #98a3b8; color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; }
+    @media (prefers-color-scheme: light) {
+      html:not([data-theme="dark"]), html:not([data-theme="dark"]) body { background: #f6f7fa; color: #55607a; color-scheme: light; }
+    }
+    html[data-theme="dark"], html[data-theme="dark"] body { background: #0b0d12; color: #98a3b8; color-scheme: dark; }
+    html[data-theme="light"], html[data-theme="light"] body { background: #f6f7fa; color: #55607a; color-scheme: light; }
+    main { padding: 32px; font-size: 14px; }
+  </style>
   <!-- Load the AstrBot page bridge before the selector runs.  The bridge is
        required in mobile WebViews where dashboard cookies are unavailable. -->
   <script src="/api/plugin/page/bridge-sdk.js"></script>
   <script>
+    (() => {
+      let theme = "";
+      try {
+        const param = new URLSearchParams(location.search).get("theme");
+        if (param === "dark" || param === "light") theme = param;
+      } catch (_) {}
+      if (!theme) {
+        try {
+          const store = typeof window !== "undefined" && window ? window.localStorage : null;
+          const saved = store && typeof store.getItem === "function" ? store.getItem("memory_companion_theme") : null;
+          if (saved === "dark" || saved === "light") theme = saved;
+        } catch (_) {}
+      }
+      if (!theme) {
+        try {
+          if (typeof window !== "undefined" && window && typeof window.matchMedia === "function" && window.matchMedia("(prefers-color-scheme: light)").matches) {
+            theme = "light";
+          }
+        } catch (_) {}
+      }
+      if (theme !== "dark" && theme !== "light") theme = "dark";
+      if (typeof document !== "undefined" && document.documentElement) {
+        if (document.documentElement.dataset) document.documentElement.dataset.theme = theme;
+        if (document.documentElement.style) document.documentElement.style.colorScheme = theme;
+        const meta = typeof document.querySelector === "function" ? document.querySelector('meta[name="theme-color"]') : null;
+        if (meta && typeof meta.setAttribute === "function") meta.setAttribute("content", theme === "light" ? "#f6f7fa" : "#0b0d12");
+      }
+    })();
+
     const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
     function isOpaqueOrigin() {
@@ -55,7 +94,23 @@
       return null;
     }
 
-    function hasConsoleDeepLinkInUrl() {
+    function extractBridgeQuery(readyCtx) {
+      if (!readyCtx || typeof readyCtx !== "object") return null;
+      const q = readyCtx.query && typeof readyCtx.query === "object" ? readyCtx.query : null;
+      return q;
+    }
+
+    function hasConsoleDeepLinkInUrl(readyCtx) {
+      const deepKeys = ["config_path", "view", "geo_place_id", "geoPlaceId", "place_name", "placeName", "memory_id", "focus_memory", "focus_person", "focus_node", "probe"];
+      try {
+        const bridgeQuery = extractBridgeQuery(readyCtx);
+        if (bridgeQuery) {
+          for (const k of deepKeys) {
+            const v = String(bridgeQuery[k] == null ? "" : bridgeQuery[k]).trim();
+            if (v) return true;
+          }
+        }
+      } catch (_) {}
       try {
         const params = [];
         if (location.search) params.push(new URLSearchParams(location.search));
@@ -66,7 +121,6 @@
         if (headView === "atlas" || headView === "inspect" || headView === "microscope" || headView === "config") {
           return true;
         }
-        const deepKeys = ["view", "geo_place_id", "geoPlaceId", "place_name", "placeName", "memory_id", "focus_memory", "focus_person", "focus_node", "probe"];
         for (const sp of params) {
           for (const k of deepKeys) {
             const v = String(sp.get(k) || "").trim();
@@ -121,10 +175,60 @@
       return "people";
     }
 
+    const resolvedPrefs = { palette: "", theme: "", density: "", persisted: false };
+
+    function safeLsWrite(key, value) {
+      try {
+        const store = typeof window !== "undefined" && window ? window.localStorage : null;
+        if (!store) return false;
+        if (value) {
+          if (typeof store.setItem === "function") {
+            store.setItem(key, value);
+            return true;
+          }
+        } else if (typeof store.removeItem === "function") {
+          store.removeItem(key);
+          return true;
+        }
+      } catch (_) {}
+      return false;
+    }
+
     function applyPalette(payload) {
-      const key = payload?.palette ?? payload?.data?.palette;
-      if (typeof key === "string" && /^[a-z]{2,16}$/.test(key)) {
+      const body = payload && payload.data && typeof payload.data === "object" ? payload.data : payload;
+      const key = typeof (body?.palette ?? payload?.palette) === "string"
+        ? String(body?.palette ?? payload?.palette).trim().toLowerCase()
+        : "";
+      if (/^[a-z]{2,16}$/.test(key)) {
         document.documentElement.dataset.palette = key;
+        resolvedPrefs.palette = key;
+        if (safeLsWrite("memory_companion_palette", key)) {
+          resolvedPrefs.persisted = true;
+        }
+      }
+      const dm = body && typeof body.dark_mode === "boolean"
+        ? body.dark_mode
+        : (payload && typeof payload.dark_mode === "boolean" ? payload.dark_mode : null);
+      const dmSaved = body && body.dark_mode_saved !== undefined
+        ? body.dark_mode_saved
+        : (payload ? payload.dark_mode_saved : undefined);
+      if (dm !== null && dmSaved !== false) {
+        const theme = dm ? "dark" : "light";
+        document.documentElement.dataset.theme = theme;
+        resolvedPrefs.theme = theme;
+        const meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute("content", theme === "light" ? "#f6f7fa" : "#0b0d12");
+        if (safeLsWrite("memory_companion_theme", theme)) {
+          resolvedPrefs.persisted = true;
+        }
+      }
+      const density = typeof (body?.density ?? payload?.density) === "string"
+        ? String(body?.density ?? payload?.density).trim().toLowerCase()
+        : "";
+      if (density === "compact" || density === "comfortable") {
+        document.documentElement.dataset.density = density;
+        resolvedPrefs.density = density;
+        safeLsWrite("memory_companion_density", density);
       }
     }
 
@@ -163,10 +267,11 @@
 
     (async () => {
       const bridge = getBridge();
+      let readyCtx = null;
       if (bridge && typeof bridge.ready === "function") {
-        await Promise.race([bridge.ready(), wait(800)]).catch(() => {});
+        readyCtx = await Promise.race([bridge.ready(), wait(800)]).catch(() => null);
       }
-      const forceConsole = hasConsoleDeepLinkInUrl();
+      const forceConsole = hasConsoleDeepLinkInUrl(readyCtx);
       const [style, hasPendingAtlas] = await Promise.all([
         resolveStyle(bridge),
         forceConsole ? Promise.resolve(false) : peekPendingAtlasIntent(bridge),
@@ -185,9 +290,28 @@
       const target = new URL(page, location.href);
       target.search = location.search;
       target.hash = location.hash;
+      try {
+        const bridgeQuery = extractBridgeQuery(readyCtx);
+        if (bridgeQuery) {
+          for (const key of ["config_path", "view", "module", "field", "focus", "tab", "submode", "dim", "geo_place_id", "geoPlaceId", "place_name", "placeName", "memory_id", "focus_memory", "focus_person", "focus_node", "probe"]) {
+            const val = String(bridgeQuery[key] == null ? "" : bridgeQuery[key]).trim();
+            if (val && !target.searchParams.has(key)) {
+              target.searchParams.set(key, val);
+            }
+          }
+        }
+        if (!resolvedPrefs.persisted) {
+          if (resolvedPrefs.palette && !target.searchParams.has("palette")) {
+            target.searchParams.set("palette", resolvedPrefs.palette);
+          }
+          if (resolvedPrefs.theme && !target.searchParams.has("theme")) {
+            target.searchParams.set("theme", resolvedPrefs.theme);
+          }
+        }
+      } catch (_) {}
       location.replace(target.href);
     })();
   </script>
 </head>
-<body><main style="padding:32px;font-family:system-ui;color:#777">正在载入记忆终端…</main></body>
+<body><main>正在载入记忆终端…</main></body>
 </html>

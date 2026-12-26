@@ -247,6 +247,7 @@ class ModuleConfigAndGlobalSearchContractTests(unittest.TestCase):
         cls.schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
         cls.app_js = APP_JS.read_text(encoding="utf-8")
         cls.app_css = APP_CSS.read_text(encoding="utf-8")
+        cls.theme_tokens_css = (APP_CSS.parent / "theme-tokens.css").read_text(encoding="utf-8")
         cls.legacy_html = LEGACY_HTML.read_text(encoding="utf-8")
         cls.search_js = SEARCH_ENGINE_JS.read_text(encoding="utf-8")
 
@@ -341,11 +342,16 @@ class ModuleConfigAndGlobalSearchContractTests(unittest.TestCase):
         self.assertIn("--mc-sticky-clearance", self.app_js)
 
     def test_all_14_light_palettes_derive_accent_soft_and_line_from_light_accent_with_wcag_contrast(self) -> None:
+        self.assertIn("theme-tokens.css", self.legacy_html)
         for key in PALETTE_KEYS:
             with self.subTest(palette=key):
                 pattern = rf'\[data-palette="{re.escape(key)}"\]\[data-theme="light"\]\s*\{{([^}}]*)\}}'
-                match = re.search(pattern, self.app_css)
-                self.assertIsNotNone(match, f"缺少浅色主题块: {key}")
+                match = re.search(pattern, self.theme_tokens_css)
+                self.assertIsNotNone(match, f"theme-tokens.css 缺少浅色主题块: {key}")
+                self.assertIsNone(
+                    re.search(pattern, self.app_css),
+                    f"app.css 不应重复定义已在 theme-tokens.css 声明的浅色主题块: {key}",
+                )
                 body = match.group(1)
 
                 accent_m = re.search(r"--accent:\s*(#[0-9a-fA-F]{6})\s*;", body)
@@ -456,10 +462,11 @@ class ModuleConfigAndGlobalSearchContractTests(unittest.TestCase):
         self.assertIn("min-height: 360px;", body_rule.group(1))
         self.assertIn("@media (max-height: 620px)", self.app_css)
 
-        # cinema 终端模式弹窗底色/头部/页脚使用不透明档案纸底，避免 58% 半透明浑浊
+        # cinema 终端模式弹窗底色/头部/页脚使用语义化不透明主题底色（深/浅双态自适应，杜绝硬编码米白漏出）
         cinema_dialog = re.search(r'html\[data-ui-mode="cinema"\]\s+\.cfg-search-dialog\s*\{([^}]*)\}', self.app_css)
         self.assertIsNotNone(cinema_dialog)
-        self.assertIn("background: #f4f1ea;", cinema_dialog.group(1))
+        self.assertIn("background: var(--surface);", cinema_dialog.group(1))
+        self.assertNotIn("#f4f1ea", cinema_dialog.group(1))
         self.assertIn('html[data-ui-mode="cinema"] .cfg-search-head', self.app_css)
         self.assertIn('html[data-ui-mode="cinema"] .cfg-search-foot', self.app_css)
 

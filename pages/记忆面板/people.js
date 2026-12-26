@@ -411,7 +411,9 @@ function applyTheme(theme, options) {
   if (opts.persist === true) {
     state.manualThemeToggled = true;
     state.explicitTheme = next;
-    request("POST", "ui-preferences/save", null, { dark_mode: next === "dark" }).catch(() => {});
+    request("POST", "ui-preferences/save", null, { dark_mode: next === "dark" }).catch(() => {
+      toast("主题已切换，但保存偏好到服务端失败");
+    });
   }
 }
 

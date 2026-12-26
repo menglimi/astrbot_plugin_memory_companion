@@ -471,11 +471,11 @@ test("Real Chromium Playwright computed-style concentricity across legacy.html (
     assert.ok(comfy.railKbd < comfy.railSearch, "kbd must be strictly concentric inside search button");
     assert.equal(comfy.themeTrack, 999, "internal switch track stays pill");
 
-    // All 4 major modals unified at 20px, light confirm & toast at 12px
+    // All 4 major modals unified at 20px, inline confirm dialog at 16px, toast at 12px
     for (const m of ["searchDialog", "aclModal", "clinicModal", "biModal"]) {
       assert.equal(comfy[m], 20, `major modal ${m} must compute to 20px`);
     }
-    assert.equal(comfy.confirmDialog, 12);
+    assert.equal(comfy.confirmDialog, 16);
     assert.equal(comfy.toastEl, 12);
 
     // Exact Apple HIG concentric pairs (R_inner == max(4, R_outer - pad) & strict monotonicity)
@@ -485,7 +485,7 @@ test("Real Chromium Playwright computed-style concentricity across legacy.html (
     assert.ok(comfy.batchInput < comfy.batchTune && comfy.batchTune < comfy.batchBar, "batch nesting: 6 < 8 < 20");
     assert.ok(comfy.structBadge < comfy.structRow && comfy.structRow < comfy.structCard, "structured status nesting: 6 < 8 < 12");
     assert.ok(comfy.promptEditor < comfy.promptCard && comfy.promptNote < comfy.promptCard, "prompt card nesting: 8 < 16");
-    assert.ok(comfy.studioEditor < comfy.studioSection && comfy.studioSection < comfy.studioCard, "studio nesting: 8 < 12 < 16");
+    assert.ok(comfy.studioEditor < comfy.studioSection && comfy.studioSection < comfy.studioCard, "studio nesting: 6 < 8 < 16");
     assert.ok(comfy.clinicGuard < comfy.clinicModal, "clinic modal nesting: 8 < 20");
     assert.ok(comfy.biMockSquare < comfy.biPreviewCard && comfy.biPreviewCard < comfy.biModal, "brand-icon studio nesting: 8 < 12 < 20");
     assert.equal(comfy.aclTabs - comfy.aclTab, 4, "acl-tabs(12) - acl-tab(8) == 4px padding exact concentricity");
@@ -507,7 +507,7 @@ test("Real Chromium Playwright computed-style concentricity across legacy.html (
     assert.equal(compact.scopeIcon, 4);
     assert.ok(compact.scopeIcon < compact.innerRow && compact.innerRow < compact.mainCard, "compact mode must preserve scopeIcon(4) < row(6) < card(12)");
     assert.ok(compact.structBadge < compact.structRow && compact.structRow < compact.structCard, "compact structured status: 4 < 6 < 10");
-    assert.ok(compact.studioEditor < compact.studioSection && compact.studioSection < compact.studioCard, "compact studio nesting: 6 < 10 < 12");
+    assert.ok(compact.studioEditor < compact.studioSection && compact.studioSection < compact.studioCard, "compact studio nesting: 4 < 6 < 12");
     assert.ok(compact.biMockSquare < compact.biPreviewCard && compact.biPreviewCard < compact.biModal, "compact brand-icon nesting: 6 < 10 < 16");
     assert.equal(compact.aclTabs - compact.aclTab, 4, "compact acl-tabs(10) - acl-tab(6) == 4px");
     assert.equal(compact.aclSeg - compact.aclSegBtn, 2, "compact acl-seg(6) - acl-seg-btn(4) == 2px");

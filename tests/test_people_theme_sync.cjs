@@ -113,25 +113,26 @@ test("people.css has strictly 0 hardcoded hex/rgba colors and consumes shared th
   assert.ok(tokensMatch.index < peopleCssMatch.index, "theme-tokens.css 必须在 people.css 之前加载");
 });
 
-test("theme-tokens.css stays 100% in sync with app.css across default dark/light and all 14 Chinese palettes with WCAG AA contrast", () => {
+test("theme-tokens.css is the single source of truth for all 14 Chinese palettes (deduplicated from app.css) with WCAG AA contrast", () => {
   const appCss = fs.readFileSync(APP_CSS_PATH, "utf8");
   const tokCss = fs.readFileSync(THEME_TOKENS_CSS_PATH, "utf8");
+  const legacyHtml = fs.readFileSync(LEGACY_HTML_PATH, "utf8");
 
   const appPalettes = parsePaletteBlocks(appCss, false);
   const tokPalettes = parsePaletteBlocks(tokCss, true);
-  assert.equal(appPalettes.size, 28, "app.css 应含 14 套色盘 × 深浅双态共 28 块");
+  assert.equal(appPalettes.size, 0, "app.css 不应重复定义 14 套色盘块（单一真相源位于 theme-tokens.css）");
   assert.equal(tokPalettes.size, 28, "theme-tokens.css 应含 14 套色盘 × 深浅双态共 28 块");
 
-  // 1) All 14 palettes x dark/light exact parity + WCAG AA checks
+  const legacyTok = /href="\.\/theme-tokens\.css\?v=([^"]+)"/.exec(legacyHtml);
+  const legacyApp = /href="\.\/app\.css\?v=([^"]+)"/.exec(legacyHtml);
+  assert.ok(legacyTok && legacyApp && legacyTok.index < legacyApp.index, "legacy.html 必须在 app.css 之前加载 theme-tokens.css");
+
+  // 1) All 14 palettes x dark/light WCAG AA checks + bootApi.PALETTE_BG parity
   for (const key of PALETTES) {
     for (const mode of ["dark", "light"]) {
       const id = `${key}:${mode}`;
-      const appBlock = appPalettes.get(id);
       const tokBlock = tokPalettes.get(id);
-      assert.ok(appBlock && tokBlock, `缺少色盘块 ${id}`);
-      for (const [prop, val] of Object.entries(appBlock)) {
-        assert.equal(tokBlock[prop], val, `${id} 的 ${prop} 与 app.css 不一致`);
-      }
+      assert.ok(tokBlock, `theme-tokens.css 缺少色盘块 ${id}`);
       // Verify bootApi.PALETTE_BG matches CSS --bg
       assert.equal(bootApi.PALETTE_BG[key][mode], tokBlock["--bg"], `bootApi.PALETTE_BG[${key}][${mode}] 须与 --bg 一致`);
 
