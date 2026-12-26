@@ -1159,6 +1159,13 @@ class RetrievalEngine:
         rerank_ms = (time.perf_counter() - rerank_started) * 1000.0
         budget_started = time.perf_counter()
         ranked = await self._mmr_diversify_async(ranked, min(len(ranked), max(total * 6, 24)))
+        if target_filter is None:
+            association_candidates = await self._private_memory_association_candidates(query, ctx)
+            if association_candidates:
+                association_ids = {item.memory.id for item in association_candidates}
+                ranked = association_candidates + [
+                    item for item in ranked if item.memory.id not in association_ids
+                ]
         allow_profile_fallback = self._query_allows_profile_fallback(query)
         block_profile_retrieval = self._query_blocks_profile_retrieval(query)
         target_person_profile_fallback = bool(
@@ -1196,6 +1203,7 @@ class RetrievalEngine:
             "open_loop",
             "self_timeline",
             "user_profile",
+            "memory_association",
             "current_window",
             "conversation_summary",
             "stable_memory",
@@ -5563,9 +5571,94 @@ class RetrievalEngine:
             return "group_shareable_stable_fallback"
         return "group_current_speaker_profile_fallback"
 
+    async def _private_memory_association_candidates(
+        self,
+        query: str,
+        ctx: SessionContext,
+    ) -> list[SearchResult]:
+        """Find public memories about *other* people for private-chat association.
+
+        This is the private-chat half of the "closed world" fix: while talking
+        to one person, the bot may remember that someone else in a shared group
+        had a similar preference/experience.  It is deliberately narrow:
+        only ``group_public`` rows, never another person's private_pair rows,
+        and the caller still applies the normal visibility/persona/ACL check.
+        """
+        if clean_text(ctx.scope, 40).lower() != "private":
+            return []
+        if not bool(getattr(self.policy, "allow_group_public_in_private", False)):
+            return []
+        terms = self._terms(query)[:8]
+        if not terms:
+            return []
+        loader = getattr(self.store, "list_private_association_memories", None)
+        if not callable(loader):
+            return []
+        try:
+            records = await loader(
+                terms=terms,
+                exclude_user_id=clean_text(ctx.user_id, 160),
+                owner_bot_id=clean_text(ctx.bot_id, 160),
+                limit=40,
+            )
+        except Exception:
+            return []
+        acl_state = (
+            await self._acl_state()
+            if self.policy.enable_acl_rules
+            else self._empty_acl_state()
+        )
+        candidates: list[SearchResult] = []
+        for memory in records:
+            subject = getattr(memory, "subject", None)
+            if clean_text(getattr(subject, "kind", ""), 40).lower() != "user":
+                continue
+            subject_id = clean_text(getattr(subject, "id", ""), 160)
+            if not subject_id or subject_id == clean_text(ctx.user_id, 160):
+                continue
+            _reason, blocked = self._search_visibility_reason(memory, ctx, acl_state)
+            if blocked:
+                continue
+            metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
+            parts = [memory.content, memory.evidence, " ".join(memory.tags or [])]
+            for key in ("associations", "key_facts", "topics", "canonical_summary"):
+                if metadata.get(key):
+                    parts.append(str(metadata.get(key)))
+            haystack = " ".join(parts).lower()
+            hits = sum(1 for term in terms if term and term in haystack)
+            if hits <= 0:
+                continue
+            tags = list(memory.tags or [])
+            if "memory_association" not in tags:
+                tags.append("memory_association")
+            prefix = (
+                "记忆联想：这是另一个人的群公开记忆，不是当前说话人的事实；"
+                "只在能自然类比时提及，不要当成本人或当前对话的经历。"
+            )
+            clone = replace(
+                memory,
+                content=f"{prefix}{memory.content}",
+                tags=tags,
+            )
+            candidates.append(
+                SearchResult(
+                    memory=clone,
+                    score=min(0.7, 0.3 + 0.08 * hits),
+                    reason=(
+                        "memory_association_other_person;"
+                        f"hits={hits};expression=mention"
+                    ),
+                )
+            )
+            if len(candidates) >= 3:
+                break
+        return candidates
+
     def _slot_for_memory(self, memory: MemoryRecord, ctx: SessionContext) -> str:
         tags = {str(tag).lower() for tag in (memory.tags or [])}
         memory_type = (memory.memory_type or "").lower()
+        if "memory_association" in tags:
+            return "memory_association"
         reality = (memory.reality_level or "").lower()
         metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
         subject = getattr(memory, "subject", None)

@@ -8806,7 +8806,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
             return SlotSearchOutcome([], [], {}, path_info, {}, {}, {})
         slot_query = clean_text(query, 1000) or clean_text(ctx.message_text, 1000)
-        slot_limits = self._slot_limits(top_k, query=slot_query, time_intent=time_intent)
+        slot_limits = self._slot_limits(
+            top_k,
+            query=slot_query,
+            time_intent=time_intent,
+            scope=ctx.scope,
+        )
         capped_slots = self._slot_capped_slots(
             slot_query,
             time_intent=time_intent,
@@ -29801,7 +29806,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
         return max(MIN_INJECTION_CHARS, base)
 
-    def _slot_limits(self, top_k: int, *, query: str = "", time_intent: TimeIntent | None = None) -> dict[str, int]:
+    def _slot_limits(
+        self,
+        top_k: int,
+        *,
+        query: str = "",
+        time_intent: TimeIntent | None = None,
+        scope: str = "",
+    ) -> dict[str, int]:
         total = max(1, int(top_k or 1))
         conversation_limit = self.config.int("context_orchestration.conversation_summary_limit", 3)
         open_loop_limit = 1
@@ -29817,6 +29829,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "current_window": min(total, self.config.int("context_orchestration.current_window_limit", 3)),
             "conversation_summary": min(total, conversation_limit),
             "stable_memory": min(total, self.config.int("context_orchestration.stable_memory_limit", 4)),
+            **({"memory_association": 1} if clean_text(scope, 40).lower() == "private" else {}),
         }
 
     def _slot_capped_slots(
@@ -30262,12 +30275,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "open_loop": "open_loop",
             "self_timeline": "bot_self_timeline",
             "user_profile": "current_user_profile",
+            "memory_association": "memory_association",
             "current_window": "current_window_memory",
             "conversation_summary": "conversation_continuity",
             "stable_memory": "stable_memory",
         }
         sections: list[tuple[str, list[Any]]] = []
-        for key in ["time_window_timeline", "open_loop", "self_timeline", "user_profile", "current_window", "conversation_summary", "stable_memory"]:
+        for key in ["time_window_timeline", "open_loop", "self_timeline", "user_profile", "memory_association", "current_window", "conversation_summary", "stable_memory"]:
             items = slot_map.get(key) or []
             if items:
                 sections.append((labels[key], items))

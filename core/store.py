@@ -14805,6 +14805,77 @@ class MemoryStore(SummaryBatchStore):
             "has_more": (page_offset + len(page)) < total,
         }
 
+    async def list_private_association_memories(
+        self,
+        *,
+        terms: Sequence[str],
+        exclude_user_id: str,
+        owner_bot_id: str = "",
+        limit: int = 40,
+    ) -> list[MemoryRecord]:
+        """Load public memories about *other* people for private-chat association.
+
+        Only ``group_public`` rows are eligible: private_pair records of other
+        people must never become association material. The caller still runs
+        the normal visibility/persona/ACL check on every returned record.
+        """
+        return await self._run_sync(
+            self._list_private_association_memories_sync,
+            tuple(terms or ()),
+            exclude_user_id,
+            owner_bot_id,
+            limit,
+        )
+
+    def _list_private_association_memories_sync(
+        self,
+        terms: tuple[str, ...],
+        exclude_user_id: str,
+        owner_bot_id: str,
+        limit: int,
+    ) -> list[MemoryRecord]:
+        cleaned_terms = [
+            clean_text(term, 80).lower()
+            for term in terms
+            if len(clean_text(term, 80)) >= 2
+        ][:8]
+        if not cleaned_terms:
+            return []
+        current_user = clean_text(exclude_user_id, 160)
+        clean_bot = clean_text(owner_bot_id, 160)
+        safe_limit = max(1, min(80, int(limit or 40)))
+        where = [
+            "m.lifecycle != 'archived'",
+            "m.review_status != 'pending'",
+            "COALESCE(m.validity_status, 'active') = 'active'",
+            "COALESCE(m.visibility, '') = 'group_public'",
+            "COALESCE(m.scope, '') = 'group'",
+            "m.subject_kind = 'user'",
+            "m.subject_id != ''",
+            "m.subject_id != ?",
+        ]
+        params: list[Any] = [current_user]
+        if clean_bot:
+            where.append("COALESCE(m.owner_bot_id, '') IN (?, '')")
+            params.append(clean_bot)
+        term_clauses: list[str] = []
+        for term in cleaned_terms:
+            escaped = (
+                term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            )
+            pattern = f"%{escaped}%"
+            term_clauses.append("(m.content LIKE ? ESCAPE '\\' OR m.metadata LIKE ? ESCAPE '\\')")
+            params.extend([pattern, pattern])
+        where.append("(" + " OR ".join(term_clauses) + ")")
+        params.append(safe_limit)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT m.* FROM memories AS m WHERE {' AND '.join(where)} "
+                "ORDER BY m.importance DESC, m.updated_at DESC, m.id ASC LIMIT ?",
+                params,
+            ).fetchall()
+        return [MemoryRecord.from_row(row) for row in rows]
+
     async def get_group_person_memories(
         self,
         *,
