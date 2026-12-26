@@ -86,6 +86,7 @@ _CROSS_SCENE_ALLOWED_DIMENSIONS = frozenset({
     "communication_preference",
     "preference",
     "dietary_restriction",
+    "birthday",
 })
 
 

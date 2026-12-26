@@ -9021,6 +9021,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             ),
             knowledge_graph_enabled=self.config.bool("knowledge_graph.retrieval_expansion_enabled", True),
             knowledge_graph_expansion_limit=self.config.int("knowledge_graph.expansion_limit", 12),
+            group_person_expansion_enabled=self.config.bool("knowledge_graph.enabled", True),
             private_topology_enabled=self._scope_feature_enabled("private", "topology"),
             group_topology_enabled=self._scope_feature_enabled("group", "topology"),
             usage_recorder=self._record_token_usage,
@@ -13600,6 +13601,44 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         recover_unassigned: bool = False,
         allow_aged_backlog: bool = False,
     ) -> str:
+        if not force:
+            if (
+                self._summary_call_semaphore.locked()
+                and int(getattr(self, "_summary_round_waiters", 0) or 0) <= 0
+            ):
+                return ""
+            self._summary_round_waiters = int(
+                getattr(self, "_summary_round_waiters", 0) or 0
+            ) + 1
+            try:
+                return await self._maybe_summarize_session_impl(
+                    ctx,
+                    force=force,
+                    recovery_batch_id=recovery_batch_id,
+                    recover_unassigned=recover_unassigned,
+                    allow_aged_backlog=allow_aged_backlog,
+                )
+            finally:
+                self._summary_round_waiters = max(
+                    0, int(getattr(self, "_summary_round_waiters", 0) or 0) - 1
+                )
+        return await self._maybe_summarize_session_impl(
+            ctx,
+            force=force,
+            recovery_batch_id=recovery_batch_id,
+            recover_unassigned=recover_unassigned,
+            allow_aged_backlog=allow_aged_backlog,
+        )
+
+    async def _maybe_summarize_session_impl(
+        self,
+        ctx: SessionContext,
+        *,
+        force: bool = False,
+        recovery_batch_id: str = "",
+        recover_unassigned: bool = False,
+        allow_aged_backlog: bool = False,
+    ) -> str:
         if not self._summary_admission.allows(recovery_batch_id, force=force):
             return ""
         if not force and not self.config.bool("memory_summary.enabled", True):
@@ -13641,8 +13680,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if hourly_limit == 0:
                 await self.store.release_summary_budget_deferrals()
             if not force and (
-                self._summary_call_semaphore.locked()
-                or not await self.store.summary_budget_available(ctx.session_id, hourly_limit)
+                not await self.store.summary_budget_available(ctx.session_id, hourly_limit)
             ):
                 return ""
             recovery_id = clean_text(recovery_batch_id, 160)
@@ -16036,7 +16074,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             session_id=ctx.session_id,
             platform=ctx.platform,
             group_id=ctx.group_id,
-            visibility="private_pair" if ctx.scope != "group" else "group_public",
+            visibility=(
+                "shareable"
+                if cross_scene and ctx.scope != "group"
+                else ("private_pair" if ctx.scope != "group" else "group_public")
+            ),
             sayability="direct",
             reality_level="llm_assertion",
             lifecycle="stable_memory" if promotable else "short_term_candidate",
@@ -21573,6 +21615,20 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._retrieval_result_cache.clear()
         self._reconstruction_states.clear()
 
+    async def _background_recall_repair(self) -> None:
+        """One-time repair for legacy pending summaries and birthday visibility."""
+        try:
+            released = await self.store.auto_release_pending_summaries(limit=2000)
+            backfilled = await self.store.backfill_shareable_birthday_assertions(limit=2000)
+            if released or backfilled:
+                logger.info(
+                    "[MemoryCompanion] 启动召回修复完成: pending_released=%s shareable_backfilled=%s",
+                    released,
+                    backfilled,
+                )
+        except Exception as exc:
+            logger.warning("[MemoryCompanion] 启动召回修复失败: %s", self._describe_exception(exc))
+
     async def sleep_maintenance(self, *, reason: str = "manual") -> dict[str, Any]:
         self._sync_store_vector_precision()
         backup = ""
@@ -22078,6 +22134,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
         # A pending candidate is excluded from recall and, without this, from the
         # decay pool too, so it used to stay pending forever.
+        pending_released = await self.store.auto_release_pending_summaries(limit=cleanup_limit)
+        shareable_backfilled = await self.store.backfill_shareable_birthday_assertions(
+            limit=cleanup_limit
+        )
         pending_archived = 0
         if pending_days > 0:
             pending_archived = await self.store.archive_stale_pending_memories(
@@ -22142,7 +22202,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "archived": archived,
             "pending_review_max_age_days": pending_days,
             "pending_candidate_retention_days": pending_days,
+            "pending_candidates_released": pending_released,
             "pending_candidates_archived": pending_archived,
+            "shareable_assertions_backfilled": shareable_backfilled,
             "summarized_timeline_days": timeline_days,
             "unsummarized_timeline_days": unsummarized_days,
             "timeline_deleted": pruned.get("timeline", 0),
@@ -24613,6 +24675,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
         core_memory_max_chars = self.config.int("core_memory.max_chars", DEFAULT_CORE_MEMORY_CHARS)
         freeze_generation = getattr(self, "_frozen_core_generation", 0)
+        # Publish the daily-frozen group roster before any slow recall/embedding
+        # work, so a hook-budget timeout still preserves who this group knows.
+        _reg_pub, reg_prefix_chars = await self._publish_group_regulars_prefix(
+            ctx, req, freeze_generation=freeze_generation
+        )
         frozen_core_snapshot = self._get_frozen_core_memory_snapshot(
             ctx,
             max_chars=core_memory_max_chars,
@@ -24844,9 +24911,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     layer4_published=published, actual_injected_memory_ids=actual_injected_memory_ids,
                 )
                 published = True
-            _reg_pub, reg_prefix_chars = await self._publish_group_regulars_prefix(
-                ctx, req, freeze_generation=freeze_generation
-            )
             total_injected_chars = (
                 (len(injection) if injection and published else 0)
                 + (core_prefix_chars if core_published else 0)
@@ -25236,9 +25300,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 layer4_published=layer4_published, actual_injected_memory_ids=actual_injected_memory_ids,
             )
             published = True
-        _reg_pub, reg_prefix_chars = await self._publish_group_regulars_prefix(
-            ctx, req, freeze_generation=freeze_generation
-        )
         if stage_timer:
             stage_timer.mark("publish")
         if not published:
@@ -25250,6 +25311,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             + (core_prefix_chars if core_published else 0)
             + (reg_prefix_chars if _reg_pub else 0)
         )
+        # Observable cross-window/group-roster state so "0 条" can be diagnosed
+        # instead of guessed (the fields are small and never contain memory text).
+        retrieval_path_info["cross_window"] = {
+            "injected": bool(clean_text(recent_cross_window_context, 16)),
+            "chars": len(clean_text(recent_cross_window_context, 4000)),
+        }
+        retrieval_path_info["group_regulars"] = {
+            "published": bool(_reg_pub),
+            "chars": int(reg_prefix_chars or 0),
+        }
         log_kwargs: dict[str, Any] | None = None
         if self.config.bool("memory_injection.enable_injection_logs", True):
             log_kwargs = {
@@ -27599,7 +27670,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 )
                 memory_type = clean_text(getattr(memory, "memory_type", ""), 80).lower()
                 visibility = clean_text(getattr(memory, "visibility", ""), 80).lower()
-                is_private = clean_text(getattr(memory, "scope", ""), 40).lower() == "private" or visibility == "private_pair"
+                is_shareable = visibility == "shareable"
+                is_private = (
+                    (clean_text(getattr(memory, "scope", ""), 40).lower() == "private"
+                     or visibility == "private_pair")
+                    and not is_shareable
+                )
                 acl_authorized_for_sender = self._acl_authorized_private_group_result(
                     ctx,
                     memory,
@@ -27629,6 +27705,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         reason = "group_private_memory_sender_unknown"
                 elif is_user_profile and owner_id and current_user_id and owner_id != current_user_id and not actor_mentioned:
                     reason = "group_profile_actor_not_current_sender"
+                if not reason and is_shareable and clean_text(getattr(memory, "scope", ""), 40).lower() == "private":
+                    # Shareable stable facts may cross windows, but only for the
+                    # current speaker or a member explicitly named in this turn.
+                    if not owner_id:
+                        reason = "group_shareable_memory_actor_unknown"
+                    elif not current_user_id:
+                        reason = "group_shareable_memory_sender_unknown"
+                    elif owner_id != current_user_id and not actor_mentioned:
+                        reason = "group_shareable_memory_actor_not_current_sender"
 
                 if reason:
                     blocked.append({
@@ -29106,7 +29191,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         anchor = self._short_reply_chain_anchor(ctx, event)
         if not anchor:
             return "", slot_map
-        filtered = self._filter_short_reply_chain_slots(slot_map, anchor, blocked)
+        filtered = self._filter_short_reply_chain_slots(slot_map, anchor, blocked, ctx=ctx)
         retrieval_path_info["short_reply_chain"] = True
         retrieval_path_info["short_reply_selected"] = len(self._flatten_slot_map(filtered))
         return anchor, filtered
@@ -29123,6 +29208,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         slot_map: dict[str, list[Any]],
         anchor_text: str,
         blocked: list[dict[str, Any]],
+        *,
+        ctx: SessionContext | None = None,
     ) -> dict[str, list[Any]]:
         ignored_terms = {"给你", "让你", "这个", "那个", "怎么", "什么", "可以", "不是", "就是", "一下"}
         anchors = {term for term in message_terms(anchor_text, limit=60) if term not in ignored_terms}
@@ -29148,6 +29235,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 )
         filtered: dict[str, list[Any]] = {}
         total = 0
+        current_user = clean_text(getattr(ctx, "user_id", ""), 160) if ctx is not None else ""
         for slot in ("open_loop", "self_timeline", "conversation_summary", "current_window"):
             kept: list[Any] = []
             for item in slot_map.get(slot) or []:
@@ -29195,6 +29283,24 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 total += 1
             if kept:
                 filtered[slot] = kept
+        # Keep the short-reply 3-slot contract intact, then append one
+        # current-speaker profile/stable fact as an extra continuity anchor.
+        for slot in ("user_profile", "stable_memory"):
+            for item in slot_map.get(slot) or []:
+                memory = getattr(item, "memory", None)
+                if memory is None or not current_user:
+                    continue
+                subject = getattr(memory, "subject", None)
+                if clean_text(getattr(subject, "kind", ""), 40).lower() != "user":
+                    continue
+                if clean_text(getattr(subject, "id", ""), 160) != current_user:
+                    continue
+                if slot == "stable_memory" and clean_text(
+                    getattr(memory, "visibility", ""), 60
+                ).lower() != "shareable":
+                    continue
+                filtered.setdefault(slot, []).append(item)
+                break
         return filtered
 
     def _intent_context_for_injection(self, intent: RetrievalIntent, *, time_intent: TimeIntent | None = None) -> str:

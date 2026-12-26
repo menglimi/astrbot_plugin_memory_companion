@@ -618,6 +618,7 @@ class RetrievalEngine:
         fts_candidate_limit: int | None = None,
         knowledge_graph_enabled: bool = True,
         knowledge_graph_expansion_limit: int = 12,
+        group_person_expansion_enabled: bool = False,
         private_topology_enabled: bool = True,
         group_topology_enabled: bool = True,
         usage_recorder: Any | None = None,
@@ -696,6 +697,7 @@ class RetrievalEngine:
         )
         self.knowledge_graph_enabled = bool(knowledge_graph_enabled)
         self.knowledge_graph_expansion_limit = max(0, int(knowledge_graph_expansion_limit or 0))
+        self.group_person_expansion_enabled = bool(group_person_expansion_enabled)
         self.private_topology_enabled = bool(private_topology_enabled)
         self.group_topology_enabled = bool(group_topology_enabled)
         self.usage_recorder = usage_recorder if callable(usage_recorder) else None
@@ -1157,14 +1159,19 @@ class RetrievalEngine:
             memory_type = clean_text(
                 getattr(item.memory, "memory_type", ""), 80
             ).lower()
+            result_reason = clean_text(getattr(item, "reason", ""), 1600).lower()
+            if (
+                "group_current_speaker_profile_fallback" in result_reason
+                or "group_shareable_stable_fallback" in result_reason
+            ):
+                return True
             if memory_type in PROFILE_MEMORY_TYPES and block_profile_retrieval:
                 return False
             if allow_profile_fallback:
                 return True
             if (
                 target_person_profile_fallback
-                and "target_person_subpool_fallback"
-                in clean_text(getattr(item, "reason", ""), 1600).lower()
+                and "target_person_subpool_fallback" in result_reason
             ):
                 return True
             return (
@@ -2939,7 +2946,17 @@ class RetrievalEngine:
         ]:
             nonlocal graph_terms, graph_entity_labels, expanded_terms, graph_ms, ppr_result, ppr_seed_labels, relational_assessment, bundle_error_type, fts_ms
             graph_seed_terms = self._merge_terms(terms, window_search_terms) if window_search_terms else terms
-            if self.knowledge_graph_enabled and self.knowledge_graph_expansion_limit > 0:
+            group_person_expansion = bool(
+                not self.knowledge_graph_enabled
+                and self.group_person_expansion_enabled
+                and ctx.scope == "group"
+                and clean_text(getattr(ctx, "group_id", ""), 120)
+                and self.knowledge_graph_expansion_limit > 0
+            )
+            if (
+                (self.knowledge_graph_enabled and self.knowledge_graph_expansion_limit > 0)
+                or group_person_expansion
+            ):
                 from .scope_envelope import ScopeEnvelope
 
                 graph_started = time.perf_counter()
@@ -2956,6 +2973,11 @@ class RetrievalEngine:
                     allow_group_public_in_private=self.policy.allow_group_public_in_private,
                     envelope=graph_env,
                     limit=self.knowledge_graph_expansion_limit,
+                    node_types=(
+                        ("person",)
+                        if not self.knowledge_graph_enabled and group_person_expansion
+                        else None
+                    ),
                 )
                 graph_terms = self._knowledge_graph_anchor_terms(
                     graph_labels,
@@ -2966,7 +2988,7 @@ class RetrievalEngine:
                     graph_entity_labels.extend(
                         clean_text(lbl, 80) for lbl in graph_labels if clean_text(lbl, 80)
                     )
-                if self.graph_ppr_enabled and callable(
+                if self.knowledge_graph_enabled and self.graph_ppr_enabled and callable(
                     getattr(self.store, "fetch_scoped_knowledge_subgraph", None)
                 ):
                     try:
@@ -3407,6 +3429,7 @@ class RetrievalEngine:
             window_plan,
             tuple(dict.fromkeys(graph_entity_labels)),
             relational_assessment,
+            recent_turns,
         )
         self._rank_path_info.update(ranking_info)
         self._rank_path_info["ranking_cpu_ms"] = int((time.perf_counter() - ranking_started) * 1000)
@@ -3477,6 +3500,7 @@ class RetrievalEngine:
         window_plan: MultiTurnWindowPlan | None = None,
         window_entity_labels: Sequence[str] = (),
         relational_assessment: RelationalIntentAssessment | None = None,
+        recent_turns: Sequence[str] | None = None,
     ) -> tuple[list[SearchResult], list[dict[str, str]], dict[str, int]]:
         """Score a private candidate snapshot without touching the event loop."""
         person_strengths = person_strengths or {}
@@ -3542,16 +3566,35 @@ class RetrievalEngine:
                     )
                     continue
                 if memory_type in PROFILE_MEMORY_TYPES and block_profile_retrieval:
-                    reason = "profile_intent_not_requested"
-                    prefiltered[reason] = prefiltered.get(reason, 0) + 1
-                    self._record_blocked_index_entry(
-                        blocked_index,
-                        reason,
-                        memory_id,
-                        reason=reason,
-                        stage=self._prefilter_rule_stage(reason),
+                    # A group turn still needs the current speaker's own stable
+                    # profile as a continuity anchor even when the query has no
+                    # explicit "tell me about me" intent.  Keep the gate for
+                    # every other profile; only the current speaker is exempt.
+                    profile_subject = getattr(memory, "subject", None)
+                    profile_subject_kind = clean_text(
+                        getattr(profile_subject, "kind", ""), 40
+                    ).lower()
+                    profile_subject_id = clean_text(
+                        getattr(profile_subject, "id", ""), 120
                     )
-                    continue
+                    current_group_user = clean_text(getattr(ctx, "user_id", ""), 120)
+                    group_speaker_profile = bool(
+                        clean_text(getattr(ctx, "scope", ""), 40).lower() == "group"
+                        and current_group_user
+                        and profile_subject_kind == "user"
+                        and profile_subject_id == current_group_user
+                    )
+                    if not group_speaker_profile:
+                        reason = "profile_intent_not_requested"
+                        prefiltered[reason] = prefiltered.get(reason, 0) + 1
+                        self._record_blocked_index_entry(
+                            blocked_index,
+                            reason,
+                            memory_id,
+                            reason=reason,
+                            stage=self._prefilter_rule_stage(reason),
+                        )
+                        continue
                 if (
                     memory_type == "proactive_message"
                     and self.proactive_message_score_penalty <= 0.0
@@ -3758,6 +3801,7 @@ class RetrievalEngine:
         )
         multi_turn_promoted = 0
         multi_turn_lexical_anchor = False
+        group_fallback_promoted = 0
         for memory, visibility_reason, lifecycle in searchable:
             memory_id = clean_text(memory.id, 120)
             subject = getattr(memory, "subject", None)
@@ -3807,6 +3851,36 @@ class RetrievalEngine:
                     score = round(score + 0.16 * win_assoc.score, 6)
                 breakdown["multi_turn_window"] = win_assoc.as_dict()
                 breakdown["final_score"] = score
+            group_fallback = ""
+            if (
+                score <= 0
+                and not (recent_turns and not self.multi_turn_window_enabled)
+                and not (self.knowledge_graph_enabled and self.graph_ppr_enabled)
+                and (
+                    reason == "no_query_terms"
+                    or (
+                        reason.startswith("keyword_hit_too_weak")
+                        and len(re.sub(r"\s+", "", clean_text(query, 1000))) <= 6
+                    )
+                )
+            ):
+                group_fallback = self._group_recall_fallback_reason(memory, ctx)
+            if group_fallback:
+                importance = float(getattr(memory, "importance", 0.5) or 0.5)
+                if group_fallback == "group_summary_fallback":
+                    base = 0.34 + 0.12 * importance
+                elif group_fallback == "group_current_speaker_profile_fallback":
+                    base = 0.36 + 0.12 * importance
+                else:
+                    base = 0.33 + 0.12 * importance
+                score = round(apply_lifecycle_score(max(0.05, min(1.0, base)), lifecycle), 6)
+                reason = f"{group_fallback};importance={importance:.2f}"
+                breakdown["group_fallback"] = {
+                    "reason": group_fallback,
+                    "base_score": round(base, 6),
+                }
+                breakdown["final_score"] = score
+                group_fallback_promoted += 1
             if score <= 0:
                 rule_code = self._blocked_rule_code(reason)
                 item_stage = (
@@ -4043,6 +4117,8 @@ class RetrievalEngine:
                 "matched_count": len(window_associations),
                 "promoted_count": multi_turn_promoted,
             }
+        if group_fallback_promoted:
+            stats["group_fallback"] = {"promoted_count": group_fallback_promoted}
         if relational_assessment is not None:
             stats["relational_intent"] = relational_assessment.as_dict()
         return results, blocked, stats
@@ -5425,6 +5501,38 @@ class RetrievalEngine:
         detail = ",".join(f"{reason}:{count}" for reason, count in top)
         return f"prefiltered_out_of_search_range:{total};{detail}"
 
+    def _group_recall_fallback_reason(self, memory: MemoryRecord, ctx: SessionContext) -> str:
+        """Allow a group turn to retain its own long-term context without query terms.
+
+        Only the current speaker's stable facts and this group's summaries are
+        eligible.  The normal lexical ranking still wins when it has evidence;
+        this is a floor for short, pronoun-heavy group messages.
+        """
+        if clean_text(getattr(ctx, "scope", ""), 40).lower() != "group":
+            return ""
+        slot = self._slot_for_memory(memory, ctx)
+        visibility = clean_text(getattr(memory, "visibility", ""), 60).lower()
+        scope = clean_text(getattr(memory, "scope", ""), 40).lower()
+        current_user = clean_text(getattr(ctx, "user_id", ""), 120)
+        current_group = clean_text(getattr(ctx, "group_id", ""), 120)
+        if slot == "conversation_summary":
+            memory_group = clean_text(getattr(memory, "group_id", ""), 120)
+            if scope == "group" and current_group and memory_group == current_group:
+                return "group_summary_fallback"
+            return ""
+        if slot not in {"user_profile", "stable_memory"}:
+            return ""
+        subject = getattr(memory, "subject", None)
+        subject_kind = clean_text(getattr(subject, "kind", ""), 40).lower()
+        subject_id = clean_text(getattr(subject, "id", ""), 120)
+        if subject_kind != "user" or not current_user or subject_id != current_user:
+            return ""
+        if slot == "stable_memory":
+            if visibility != "shareable":
+                return ""
+            return "group_shareable_stable_fallback"
+        return "group_current_speaker_profile_fallback"
+
     def _slot_for_memory(self, memory: MemoryRecord, ctx: SessionContext) -> str:
         tags = {str(tag).lower() for tag in (memory.tags or [])}
         memory_type = (memory.memory_type or "").lower()
@@ -5437,6 +5545,10 @@ class RetrievalEngine:
             clean_text(getattr(subject, "kind", ""), 40).lower() == "bot"
             and (not subject_id or subject_id in {"self", context_bot_id} or not context_bot_id)
         )
+        # conversation_summary 优先归 summary 槽：避免被 bot_subject/open_loop
+        # 吸进 self_timeline/open_loop，导致群聊与私聊 summary 槽空置。
+        if memory_type == "conversation_summary" or "summary" in tags:
+            return "conversation_summary"
         # Bot-owned records carry a stronger slot signal than generic promise
         # weights.  Calibrating a schedule often raises ``open_loop_weight``
         # because its text contains "tomorrow" or "remind"; that must not move
@@ -5460,11 +5572,7 @@ class RetrievalEngine:
             }
         ):
             return "self_timeline"
-        # conversation_summary 优先归 summary 槽：避免被 open_loop 权重判定
-        # 吸进 open_loop 槽（limit=1）导致 summary 槽空置。群聊总结已在
-        # _memory_is_open_loop 内排除该判定，私聊总结同样应优先归 summary 槽。
-        if memory_type == "conversation_summary" or "summary" in tags:
-            return "conversation_summary"
+        # conversation_summary 已在最前面优先归 summary 槽。
         if self._memory_is_open_loop(memory, metadata):
             return "open_loop"
         if (
@@ -5477,12 +5585,16 @@ class RetrievalEngine:
                 "explicit_memory",
                 "manual_memory",
             }
+            or (memory_type == "assertion" and metadata.get("profile_dimension"))
             or "stable_fact" in tags
             or "relationship_claim" in tags
         ):
             return "user_profile"
-        if memory_type == "conversation_summary" or "summary" in tags:
-            return "conversation_summary"
+        # Cross-window shareable stable facts belong to the long-term bucket,
+        # even though their source scope is private.  They are already filtered
+        # by subject/privacy checks before this point.
+        if memory.visibility == "shareable":
+            return "stable_memory"
         if (
             (ctx.scope == "private" and (memory.visibility == "private_pair" or memory.scope == "private"))
             or (ctx.scope == "group" and (memory.visibility == "group_public" or memory.scope == "group"))

@@ -100,6 +100,7 @@ class MessageCaptureGateTests(unittest.IsolatedAsyncioTestCase):
             return_value={"ok": False, "code": "test_stub", "facts": 0}
         )
         await service.handle_group_message(event)
+        await service.flush_observation_queues()
 
     @staticmethod
     def timeline_count(service: MemoryCompanionService, session_id: str) -> int:
@@ -216,6 +217,7 @@ class MessageCaptureGateTests(unittest.IsolatedAsyncioTestCase):
 
         event.get_messages = lambda: [At("b1"), Plain("你好")]
         await service.handle_group_message(event)
+        await service.flush_observation_queues()
         conversation_manager.get_conversation.assert_awaited_once_with(
             "qq:GroupMessage:g1", "conversation-1"
         )

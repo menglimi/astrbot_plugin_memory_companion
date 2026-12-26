@@ -1544,6 +1544,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
         receipt = await service.capture.incoming(ev_rev, ctx_rev)
         self.assertEqual("committed", receipt["status"])
         await service.handle_group_message(ev_rev)
+        await service.flush_observation_queues()
 
         rows = service.store._conn.execute(
             "SELECT id, metadata FROM timeline WHERE session_id=? AND message_id=?",

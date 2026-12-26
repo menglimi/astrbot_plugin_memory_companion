@@ -1294,6 +1294,10 @@ class InjectionComposer:
         current_group = clean_text(getattr(self, "_current_group_id", ""), 120)
         if current_scope != "group" or not current_group:
             return ""
+        if visibility == "shareable":
+            # Stable, explicitly shareable self facts are meant to be usable
+            # across windows; they must not be presented as private gossip.
+            return ""
         if scope == "private" or visibility in {"private_pair", "bot_self"}:
             return "这是私聊里的事：当着这些人要不要提、要不要细说，你自己判断"
         if group_id and group_id != current_group:
