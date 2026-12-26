@@ -6,6 +6,7 @@ import asyncio
 from copy import deepcopy
 from dataclasses import replace
 import hashlib
+import sqlite3
 import time
 import json
 from pathlib import Path
@@ -27,6 +28,7 @@ from astrbot_plugin_memory_companion.core.injection import (
     MEMORY_COMPANION_INJECTION_FOOTER,
     MEMORY_COMPANION_INJECTION_HEADER,
 )
+from astrbot_plugin_memory_companion.core.memory_revision import memory_ref
 from astrbot_plugin_memory_companion.core.models import (
     EntityRef,
     MemoryRecord,
@@ -803,6 +805,458 @@ class CoreMemorySessionFreezeAndCacheTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(service, "search_context_slots", new=_disable_core_mid_retrieve):
             await service.inject_memories(self.private_ctx("热关开关测试"), req_dis, event=SimpleNamespace())
         self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_dis.system_prompt)
+
+    async def _seed_manual_and_auto_core(
+        self,
+        service: MemoryCompanionService,
+        *,
+        source_id: str = "auto-src-1",
+        source_content: str = "长期偏好：喜欢手冲浅烘咖啡。",
+        manual_content: str = "手工核心设定：称呼对方为阿明。",
+    ) -> tuple[str, str, str]:
+        manual_saved = await service.save_core_memory_block(
+            {
+                "label": "手工称呼",
+                "content": manual_content,
+                "scope": "private",
+                "target_id": "u1",
+                "bot_id": "b1",
+                "platform": "qq",
+                "persona_id": "p1",
+                "session_id": "qq:FriendMessage:u1",
+                "priority": 95,
+            },
+            auto_distilled=False,
+        )
+        self.assertTrue(manual_saved["ok"])
+        src_rec = MemoryRecord(
+            id=source_id,
+            memory_type="user_preference",
+            subject=EntityRef(kind="user", id="u1", name="阿明"),
+            object=EntityRef.bot_self("b1"),
+            scope="private",
+            session_id="qq:FriendMessage:u1",
+            platform="qq",
+            visibility="private_pair",
+            sayability="direct",
+            reality_level="real_user_fact",
+            lifecycle="stable_memory",
+            content=source_content,
+            confidence=0.95,
+            importance=0.9,
+            salience=0.9,
+            owner_bot_id="b1",
+            metadata={"owner_bot_id": "b1", "persona_id": "p1"},
+        )
+        await service.store.insert_memory(src_rec)
+        stored_src = await service.store.get_memory(source_id)
+        assert stored_src is not None
+        auto_saved = await service.save_core_memory_block(
+            {
+                "label": "自动提炼习惯",
+                "content": service._core_distill_line(stored_src),
+                "scope": "private",
+                "target_id": "u1",
+                "bot_id": "b1",
+                "platform": "qq",
+                "persona_id": "p1",
+                "session_id": "qq:FriendMessage:u1",
+                "priority": 85,
+                "core_source_refs": [memory_ref(stored_src)],
+            },
+            auto_distilled=True,
+        )
+        self.assertTrue(auto_saved["ok"], auto_saved)
+        return str(manual_saved["id"]), str(auto_saved["id"]), source_id
+
+    async def test_unrelated_writes_after_auto_core_freeze_preserve_snapshot_and_kv_sha256(self) -> None:
+        service = self.make_service({"memory_injection": {"enable_injection_logs": True}})
+        _, _, source_id = await self._seed_manual_and_auto_core(service)
+
+        req1 = self.make_req(prompt="第一轮聊天")
+        await service.inject_memories(self.private_ctx("第一轮聊天"), req1, event=SimpleNamespace())
+        await service.flush_hook_persistence()
+        self.assertIn(CORE_MEMORY_PREFIX_HEADER, req1.system_prompt)
+        self.assertIn("手冲浅烘咖啡", req1.system_prompt)
+        self.assertIn("称呼对方为阿明", req1.system_prompt)
+        sha1 = _sha256(req1.system_prompt)
+        gen_before = service._frozen_core_generation
+        counter_before = service._memory_change_counter()
+        snaps = list(service._frozen_core_memory_cache.values())
+        self.assertEqual(1, len(snaps))
+        self.assertEqual((source_id,), snaps[0].source_ids)
+        self.assertEqual(1, len(snaps[0].source_fingerprints))
+
+        # Execute unrelated writes across multiple tables & another session.
+        await service.store.add_timeline_event(
+            event_type="user_message",
+            session_id="qq:FriendMessage:other_user",
+            scope="private",
+            subject_id="u2",
+            object_id="b1",
+            content="无关会话的时间线消息",
+            metadata={"owner_bot_id": "b1", "persona_id": "p1", "platform": "qq"},
+        )
+        await service.store.add_injection_log(
+            session_id="qq:FriendMessage:other_user",
+            scope="private",
+            query="其他查询",
+            selected_memory_ids=[],
+            blocked_reasons=[],
+            retrieval_info={},
+            injection_chars=0,
+            user_id="u2",
+            bot_id="b1",
+        )
+        other_mem = MemoryRecord(
+            id="other-session-mem-1",
+            memory_type="user_preference",
+            subject=EntityRef(kind="user", id="u2", name="路人"),
+            object=EntityRef.bot_self("b1"),
+            scope="private",
+            session_id="qq:FriendMessage:other_user",
+            platform="qq",
+            visibility="private_pair",
+            sayability="direct",
+            reality_level="real_user_fact",
+            lifecycle="stable_memory",
+            content="其他会话用户的普通记忆。",
+            owner_bot_id="b1",
+            metadata={"owner_bot_id": "b1", "persona_id": "p1"},
+        )
+        await service.store.insert_memory(other_mem)
+
+        self.assertNotEqual(counter_before, service._memory_change_counter())
+        self.assertEqual(gen_before, service._frozen_core_generation)
+        cached_after = service._get_frozen_core_memory_snapshot(
+            self.private_ctx("第二轮聊天"),
+            max_chars=service.config.int("core_memory.max_chars", 1200),
+            touch=False,
+        )
+        self.assertIsNotNone(cached_after)
+
+        req2 = self.make_req(prompt="第二轮聊天")
+        await service.inject_memories(self.private_ctx("第二轮聊天"), req2, event=SimpleNamespace())
+        await service.flush_hook_persistence()
+        self.assertEqual(sha1, _sha256(req2.system_prompt))
+        self.assertIn("手冲浅烘咖啡", req2.system_prompt)
+        self.assertEqual(gen_before, service._frozen_core_generation)
+
+    async def test_concurrent_unrelated_writes_mid_async_never_drop_core_memory(self) -> None:
+        service = self.make_service({"memory_injection": {"enable_injection_logs": True}})
+        await self._seed_manual_and_auto_core(service)
+
+        # Baseline SHA without concurrent writes
+        req_base = self.make_req(prompt="基线轮")
+        await service.inject_memories(self.private_ctx("基线轮"), req_base, event=SimpleNamespace())
+        await service.flush_hook_persistence()
+        baseline_sha = _sha256(req_base.system_prompt)
+        self.assertIn("手冲浅烘咖啡", req_base.system_prompt)
+
+        # Clear cache to force cold-start publish + full async I/O path.
+        service._invalidate_frozen_core_memory_cache()
+        write_seq = 0
+
+        async def _unrelated_write(tag: str) -> None:
+            nonlocal write_seq
+            write_seq += 1
+            await service.store.add_timeline_event(
+                event_type="user_message",
+                session_id="qq:FriendMessage:other_concurrent",
+                scope="private",
+                subject_id="u9",
+                object_id="b1",
+                content=f"并发无关写入 {tag}-{write_seq}",
+                metadata={"owner_bot_id": "b1", "persona_id": "p1", "platform": "qq"},
+            )
+            await service.store.insert_memory(
+                MemoryRecord(
+                    id=f"other-conc-mem-{write_seq}",
+                    memory_type="observation",
+                    subject=EntityRef(kind="user", id="u9", name="并发用户"),
+                    object=EntityRef.bot_self("b1"),
+                    scope="private",
+                    session_id="qq:FriendMessage:other_concurrent",
+                    platform="qq",
+                    visibility="private_pair",
+                    sayability="direct",
+                    reality_level="real_user_fact",
+                    lifecycle="stable_memory",
+                    content=f"并发无关记忆内容 {tag}-{write_seq}",
+                    owner_bot_id="b1",
+                    metadata={"owner_bot_id": "b1", "persona_id": "p1"},
+                )
+            )
+
+        orig_get_by_ids = service.store.get_memories_by_ids
+        get_by_ids_injected = False
+
+        async def _wrapped_get_by_ids(ids):
+            nonlocal get_by_ids_injected
+            result = await orig_get_by_ids(ids)
+            if not get_by_ids_injected and "auto-src-1" in ids:
+                get_by_ids_injected = True
+                await _unrelated_write("get_memories_by_ids")
+            return result
+
+        orig_validate = service._validate_reply_memory_refs
+        validate_injected = False
+
+        async def _wrapped_validate(*args, **kwargs):
+            nonlocal validate_injected
+            if not validate_injected:
+                validate_injected = True
+                await _unrelated_write("validate_before")
+            # Also inject right inside revision check window by wrapping _turn_memory_revision once
+            orig_rev = service._turn_memory_revision
+            rev_calls = 0
+
+            async def _wrapped_rev(*r_args, **r_kwargs):
+                nonlocal rev_calls
+                rev_calls += 1
+                res = await orig_rev(*r_args, **r_kwargs)
+                if rev_calls == 1:
+                    await _unrelated_write("validate_mid")
+                return res
+
+            with patch.object(service, "_turn_memory_revision", side_effect=_wrapped_rev):
+                return await orig_validate(*args, **kwargs)
+
+        async def _wrapped_search(*_args, **_kwargs):
+            await _unrelated_write("search_context_slots")
+            return ([], [], {})
+
+        req_conc = self.make_req(prompt="并发写入保护测试")
+        with (
+            patch.object(service.store, "get_memories_by_ids", side_effect=_wrapped_get_by_ids),
+            patch.object(service, "_validate_reply_memory_refs", side_effect=_wrapped_validate),
+            patch.object(service, "search_context_slots", side_effect=_wrapped_search),
+        ):
+            await service.inject_memories(self.private_ctx("并发写入保护测试"), req_conc, event=SimpleNamespace())
+            await service.flush_hook_persistence()
+
+        self.assertGreaterEqual(write_seq, 3)
+        self.assertIn(CORE_MEMORY_PREFIX_HEADER, req_conc.system_prompt)
+        self.assertIn("手冲浅烘咖啡", req_conc.system_prompt)
+        self.assertIn("称呼对方为阿明", req_conc.system_prompt)
+        self.assertEqual(baseline_sha, _sha256(req_conc.system_prompt))
+
+    async def test_mutating_referenced_non_core_source_evicts_auto_block_while_keeping_manual_core(self) -> None:
+        for mode in ("delete", "archive", "visibility", "edit", "mid_publish_delete", "mid_retrieval_delete"):
+            with self.subTest(mode=mode):
+                service = self.make_service()
+                _, _, source_id = await self._seed_manual_and_auto_core(
+                    service,
+                    source_id=f"src-{mode}",
+                    source_content=f"敏感自动源内容-{mode}",
+                    manual_content="常驻手工核心设定-保留",
+                )
+                if mode == "mid_publish_delete":
+                    orig_get_by_ids = service.store.get_memories_by_ids
+                    src_calls = 0
+                    mutated = False
+
+                    async def _delete_src_mid_publish(ids):
+                        nonlocal src_calls, mutated
+                        result = await orig_get_by_ids(ids)
+                        # Call 1 is core_memories_for_context; Call 2 is inside _publish_core_memory_prefix.
+                        if source_id in ids:
+                            src_calls += 1
+                            if src_calls == 2 and not mutated:
+                                mutated = True
+                                await service.store.delete_memory(source_id)
+                        return result
+
+                    req2 = self.make_req(prompt="发布期删源")
+                    with patch.object(service.store, "get_memories_by_ids", side_effect=_delete_src_mid_publish):
+                        await service.inject_memories(self.private_ctx("发布期删源"), req2, event=SimpleNamespace())
+                    self.assertTrue(mutated)
+                    self.assertNotIn(f"敏感自动源内容-{mode}", req2.system_prompt)
+                    self.assertIn("常驻手工核心设定-保留", req2.system_prompt)
+                    continue
+
+                req1 = self.make_req(prompt="热身冻结")
+                await service.inject_memories(self.private_ctx("热身冻结"), req1, event=SimpleNamespace())
+                self.assertIn(f"敏感自动源内容-{mode}", req1.system_prompt)
+                self.assertIn("常驻手工核心设定-保留", req1.system_prompt)
+
+                if mode == "delete":
+                    self.assertTrue(await service.store.delete_memory(source_id))
+                    req2 = self.make_req(prompt="变更后下一轮")
+                    await service.inject_memories(self.private_ctx("变更后下一轮"), req2, event=SimpleNamespace())
+                elif mode == "archive":
+                    self.assertTrue(await service.store.update_memory_lifecycle(source_id, "archived"))
+                    req2 = self.make_req(prompt="变更后下一轮")
+                    await service.inject_memories(self.private_ctx("变更后下一轮"), req2, event=SimpleNamespace())
+                elif mode == "visibility":
+                    self.assertTrue(await service.store.update_memory_visibility(source_id, "internal"))
+                    req2 = self.make_req(prompt="变更后下一轮")
+                    await service.inject_memories(self.private_ctx("变更后下一轮"), req2, event=SimpleNamespace())
+                elif mode == "edit":
+                    self.assertTrue(
+                        await service.store.update_memory_payload(source_id, content="已改写的源内容")
+                    )
+                    req2 = self.make_req(prompt="变更后下一轮")
+                    await service.inject_memories(self.private_ctx("变更后下一轮"), req2, event=SimpleNamespace())
+                elif mode == "mid_retrieval_delete":
+                    async def _delete_src_mid_search(*_args, **_kwargs):
+                        await service.store.delete_memory(source_id)
+                        return ([], [], {})
+
+                    req2 = self.make_req(prompt="检索中删源")
+                    with patch.object(service, "search_context_slots", side_effect=_delete_src_mid_search):
+                        await service.inject_memories(self.private_ctx("检索中删源"), req2, event=SimpleNamespace())
+
+                self.assertNotIn(f"敏感自动源内容-{mode}", req2.system_prompt)
+                self.assertIn("常驻手工核心设定-保留", req2.system_prompt)
+
+    async def test_transient_db_read_error_falls_back_to_prior_valid_snapshot(self) -> None:
+        service = self.make_service()
+        manual_id, _, _ = await self._seed_manual_and_auto_core(service)
+
+        # Warm and freeze valid snapshot on Turn 1.
+        req1 = self.make_req(prompt="首轮热身")
+        await service.inject_memories(self.private_ctx("首轮热身"), req1, event=SimpleNamespace())
+        self.assertIn("手冲浅烘咖啡", req1.system_prompt)
+        sha1 = _sha256(req1.system_prompt)
+
+        # Age snapshot past soft idle boundary so Turn 2 attempts DB refresh/verification.
+        for k, snap in list(service._frozen_core_memory_cache.items()):
+            service._frozen_core_memory_cache[k] = replace(
+                snap, last_active_at=snap.last_active_at - 1805.0
+            )
+
+        # 1) Transient sqlite3.OperationalError during core load -> falls back to prior_valid_snapshot.
+        req_load_err = self.make_req(prompt="加载期锁忙")
+        with (
+            patch.object(
+                service.store,
+                "list_core_memories",
+                new=AsyncMock(side_effect=sqlite3.OperationalError("database is locked")),
+            ),
+            patch.object(service, "search_context_slots", new=AsyncMock(return_value=([], [], {}))),
+        ):
+            await service.inject_memories(self.private_ctx("加载期锁忙"), req_load_err, event=SimpleNamespace())
+        self.assertEqual(sha1, _sha256(req_load_err.system_prompt))
+        self.assertIn("手冲浅烘咖啡", req_load_err.system_prompt)
+
+        # 2) Transient sqlite3.OperationalError inside _publish_core_memory_prefix verification
+        #    (get_memories_by_ids) -> falls back to prior_valid_snapshot.
+        req_pub_err = self.make_req(prompt="校验期锁忙")
+        orig_get_by_ids = service.store.get_memories_by_ids
+        call_count = 0
+
+        async def _fail_on_publish_get_by_ids(ids):
+            nonlocal call_count
+            call_count += 1
+            # First call is inside core_memories_for_context; fail on second call inside _publish_core_memory_prefix.
+            if call_count >= 2:
+                raise sqlite3.OperationalError("database is locked")
+            return await orig_get_by_ids(ids)
+
+        with (
+            patch.object(service.store, "get_memories_by_ids", side_effect=_fail_on_publish_get_by_ids),
+            patch.object(service, "search_context_slots", new=AsyncMock(return_value=([], [], {}))),
+        ):
+            await service.inject_memories(self.private_ctx("校验期锁忙"), req_pub_err, event=SimpleNamespace())
+        self.assertEqual(sha1, _sha256(req_pub_err.system_prompt))
+
+        # 3) Security boundary check: once hard-invalidated (e.g. deletion), transient error MUST NOT resurrect!
+        await service.delete_core_memory_block(manual_id)
+        req_deleted_err = self.make_req(prompt="删除后锁忙")
+        req_deleted_err.system_prompt = (
+            f"你是温柔的陪伴助手。\n\n{CORE_MEMORY_PREFIX_HEADER}\n旧缓存\n</MemoryCompanion-Core-Memory>"
+        )
+        with (
+            patch.object(
+                service.store,
+                "list_core_memories",
+                new=AsyncMock(side_effect=sqlite3.OperationalError("database is locked")),
+            ),
+            self.assertRaises(sqlite3.OperationalError),
+        ):
+            await service.inject_memories(self.private_ctx("删除后锁忙"), req_deleted_err, event=SimpleNamespace())
+        self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_deleted_err.system_prompt)
+
+    async def test_explicit_deny_empty_expiry_and_reset_strictly_clear_core_memory(self) -> None:
+        from astrbot_plugin_memory_companion.core.config import ConfigView
+
+        service = self.make_service()
+        manual_id, auto_id, _ = await self._seed_manual_and_auto_core(service)
+
+        def _req_with_stale_prefix(prompt: str) -> SimpleNamespace:
+            req = self.make_req(prompt=prompt)
+            req.system_prompt = (
+                f"你是温柔的陪伴助手。\n\n{CORE_MEMORY_PREFIX_HEADER}\n旧核心内容\n</MemoryCompanion-Core-Memory>"
+            )
+            return req
+
+        # Warm valid snapshot first
+        req_warm = self.make_req(prompt="热身")
+        await service.inject_memories(self.private_ctx("热身"), req_warm, event=SimpleNamespace())
+        self.assertIn(CORE_MEMORY_PREFIX_HEADER, req_warm.system_prompt)
+
+        # 1) memory_injection.enabled = False
+        orig_cfg = service.config
+        service.config = ConfigView({"memory_injection": {"enabled": False}, "core_memory": {"enabled": True}})
+        req_mi_off = _req_with_stale_prefix("关闭总开关")
+        await service.inject_memories(self.private_ctx("关闭总开关"), req_mi_off, event=SimpleNamespace())
+        self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_mi_off.system_prompt)
+
+        # 2) core_memory.enabled = False
+        service.config = ConfigView({"memory_injection": {"enabled": True}, "core_memory": {"enabled": False}})
+        req_cm_off = _req_with_stale_prefix("关闭核心记忆")
+        await service.inject_memories(self.private_ctx("关闭核心记忆"), req_cm_off, event=SimpleNamespace())
+        self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_cm_off.system_prompt)
+        service.config = orig_cfg
+
+        # 3) _scope_feature_enabled(ctx, "recall") == False
+        req_scope_off = _req_with_stale_prefix("关闭recall")
+        with patch.object(service, "_scope_feature_enabled", return_value=False):
+            await service.inject_memories(self.private_ctx("关闭recall"), req_scope_off, event=SimpleNamespace())
+        self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_scope_off.system_prompt)
+
+        # 4) P5 gate denial
+        req_p5 = _req_with_stale_prefix("P5拒绝")
+        with patch.object(
+            service,
+            "_p5_gate",
+            new=AsyncMock(return_value={"ok": False, "state": "denied", "error_code": "p5_blocked"}),
+        ):
+            await service.inject_memories(self.private_ctx("P5拒绝"), req_p5, event=SimpleNamespace())
+        self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_p5.system_prompt)
+
+        # 5) /reset invalidates and clears stale prefix when core is empty or refreshed
+        service.mark_window_reset("qq:FriendMessage:u1")
+        self.assertIsNone(
+            service._get_frozen_core_memory_snapshot(
+                self.private_ctx("reset后"),
+                max_chars=service.config.int("core_memory.max_chars", 1200),
+                allow_idle_stale=True,
+            )
+        )
+
+        # 6) Expiry hard-clears
+        req_warm2 = self.make_req(prompt="再次热身")
+        await service.inject_memories(self.private_ctx("再次热身"), req_warm2, event=SimpleNamespace())
+        self.assertIn(CORE_MEMORY_PREFIX_HEADER, req_warm2.system_prompt)
+        for k, snap in list(service._frozen_core_memory_cache.items()):
+            service._frozen_core_memory_cache[k] = replace(snap, expires_at=time.time() - 10.0)
+        self.assertIsNone(
+            service._get_frozen_core_memory_snapshot(
+                self.private_ctx("过期检查"),
+                max_chars=service.config.int("core_memory.max_chars", 1200),
+                allow_idle_stale=True,
+            )
+        )
+
+        # 7) Confirmed empty live core memories strictly clear stale prefix
+        await service.delete_core_memory_block(manual_id)
+        await service.delete_core_memory_block(auto_id)
+        req_empty = _req_with_stale_prefix("空核心记忆")
+        await service.inject_memories(self.private_ctx("空核心记忆"), req_empty, event=SimpleNamespace())
+        self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_empty.system_prompt)
+        self.assertNotIn("旧核心内容", req_empty.system_prompt)
 
 
 if __name__ == "__main__":
