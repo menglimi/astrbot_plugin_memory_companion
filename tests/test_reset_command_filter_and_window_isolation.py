@@ -428,6 +428,7 @@ class ResetCommandFilterAndWindowIsolationTests(unittest.IsolatedAsyncioTestCase
             )
             await service.handle_group_message(prose_ev)
 
+        await service.flush_observation_queues()
         captured_rows = await service.store.recent_timeline(limit=20, scope="private", session_id=session_id)
         captured_texts = {row["content"] for row in captured_rows}
         self.assertIn("我想 reset 一下心态", captured_texts)

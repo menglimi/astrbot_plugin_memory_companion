@@ -236,6 +236,9 @@ MULTI_VALUE_DIMENSIONS: frozenset[str] = frozenset({
 CROSS_SCENE_DIMENSIONS: frozenset[str] = frozenset({
     "preference",
     "dietary_restriction",
+    # Stable self facts that are safe to use in another conversation window
+    # (the subject is the speaker, and sensitivity/redline checks still apply).
+    "birthday",
 })
 
 ASSERTION_MEMORY_TYPE = "assertion"

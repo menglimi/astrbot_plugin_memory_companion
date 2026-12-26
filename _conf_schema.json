@@ -1592,10 +1592,10 @@
         }
       },
       "relax_keyword_min_hits": {
-        "description": "弱关键词也允许召回：查询词只命中 1 个时仍进入注入候选（默认开；关闭后要求命中 2 个以上，短句更容易注入为空）",
+        "description": "弱关键词也允许召回：查询词只命中 1 个时仍进入注入候选（默认关闭；开启后短句更容易注入，关闭时要求命中 2 个以上）",
         "hint": "默认关闭（行为与旧版一致）。开启后，语义候选的词法复核 min_hits 统一降到 1——语义相关但关键词不重叠的记忆更容易通过复核（配合调大向量合并数量效果明显），噪声由评分与注入条数兜底。",
         "type": "bool",
-        "default": true
+        "default": false
       },
       "proactive_message_score_penalty": {
         "description": "主动消息记忆降权",

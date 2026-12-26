@@ -4079,6 +4079,94 @@ html[data-ui-mode="cinema"] .cinema-marquee { margin: 0 -30px; padding-left: 30p
   animation: intro-grid 2s var(--ease) forwards;
 }
 .intro-inner { position: relative; text-align: center; padding: 0 24px; }
+.intro-field {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  transform: translateZ(0);
+}
+.intro-ring {
+  position: absolute;
+  left: 50%;
+  top: 44%;
+  border-radius: 50%;
+  opacity: 0;
+  transform: translate(-50%, -50%) scale(0.55);
+  will-change: transform, opacity;
+  animation: intro-ring 2s var(--ease-out) forwards;
+}
+.intro-ring-a {
+  width: min(62vw, 620px);
+  aspect-ratio: 1;
+  border: 1px solid color-mix(in srgb, var(--accent-2) 46%, transparent);
+}
+.intro-ring-b {
+  width: min(46vw, 440px);
+  aspect-ratio: 1;
+  border: 1px dashed color-mix(in srgb, var(--accent) 42%, transparent);
+  animation-name: intro-ring-b;
+}
+.intro-ring-c {
+  width: min(30vw, 280px);
+  aspect-ratio: 1;
+  border: 1px dotted color-mix(in srgb, var(--text-3) 44%, transparent);
+  animation-name: intro-ring-c;
+}
+.intro-spark {
+  position: absolute;
+  left: 50%;
+  top: 44%;
+  width: 5px;
+  height: 5px;
+  margin: -2.5px 0 0 -2.5px;
+  border-radius: 50%;
+  background: var(--accent-2);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 60%, transparent);
+  opacity: 0;
+  will-change: transform, opacity;
+  animation: intro-spark 2s var(--ease-out) forwards;
+}
+.intro-spark-a { --sx: -min(28vw, 250px); --sy: -min(19vw, 170px); }
+.intro-spark-b { --sx: min(30vw, 270px); --sy: -min(12vw, 110px); }
+.intro-spark-c { --sx: -min(21vw, 190px); --sy: min(21vw, 190px); }
+.intro-spark-d { --sx: min(24vw, 220px); --sy: min(24vw, 220px); }
+.intro-spark-e { --sx: min(4vw, 40px); --sy: -min(27vw, 240px); }
+.intro-spark-f { --sx: -min(6vw, 56px); --sy: min(26vw, 230px); }
+.intro-scan {
+  position: absolute;
+  inset: 0 auto 0 -45%;
+  width: 45%;
+  background: linear-gradient(
+    100deg,
+    transparent 0%,
+    color-mix(in srgb, var(--accent-2) 8%, transparent) 42%,
+    color-mix(in srgb, var(--accent) 22%, transparent) 50%,
+    transparent 100%
+  );
+  opacity: 0;
+  transform: translate3d(-20%, 0, 0) skewX(-16deg);
+  will-change: transform, opacity;
+  animation: intro-scan 2s var(--ease) forwards;
+}
+.intro-dots {
+  display: flex;
+  justify-content: center;
+  gap: 7px;
+  margin-top: 13px;
+}
+.intro-dots i {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--accent);
+  opacity: 0.18;
+  animation: intro-dot 2s var(--ease-out) forwards;
+}
+.intro-dots i:nth-child(2) { animation-name: intro-dot-b; }
+.intro-dots i:nth-child(3) { animation-name: intro-dot-c; }
+.intro-dots i:nth-child(4) { animation-name: intro-dot-b; }
+.intro-dots i:nth-child(5) { animation-name: intro-dot; }
 /* 标题分两层：底下 .intro-ghost 自带**静态**高斯模糊、只淡出；上面 .intro-title
    清晰、淡入。这样「从模糊里显出来」的效果还在，但模糊值从头到尾不重算
    ——逐帧重算 filter:blur 是合成重灾区，手机上会掉帧（help_dex / orbit 同款做法）。 */
@@ -4205,6 +4293,54 @@ html[data-ui-mode="cinema"] .cinema-marquee { margin: 0 -30px; padding-left: 30p
   0%, 40% { transform: scaleX(0); }
   66%, 80% { transform: scaleX(1); }
   100% { transform: scaleX(1); opacity: 0; }
+}
+@keyframes intro-ring {
+  0% { opacity: 0; transform: translate(-50%, -50%) scale(0.55); }
+  18% { opacity: 0.55; }
+  62% { opacity: 0.32; }
+  100% { opacity: 0; transform: translate(-50%, -50%) scale(1.16); }
+}
+@keyframes intro-ring-b {
+  0% { opacity: 0; transform: translate(-50%, -50%) scale(0.7) rotate(-8deg); }
+  24% { opacity: 0.42; }
+  66% { opacity: 0.26; }
+  100% { opacity: 0; transform: translate(-50%, -50%) scale(1.08) rotate(10deg); }
+}
+@keyframes intro-ring-c {
+  0% { opacity: 0; transform: translate(-50%, -50%) scale(0.8) rotate(6deg); }
+  30% { opacity: 0.38; }
+  70% { opacity: 0.22; }
+  100% { opacity: 0; transform: translate(-50%, -50%) scale(1.04) rotate(-8deg); }
+}
+@keyframes intro-spark {
+  0% { opacity: 0; transform: translate(-50%, -50%) scale(0.2); }
+  20% { opacity: 1; }
+  55% { opacity: 0.75; }
+  100% {
+    opacity: 0;
+    transform: translate(calc(-50% + var(--sx, 0px)), calc(-50% + var(--sy, 0px))) scale(1);
+  }
+}
+@keyframes intro-scan {
+  0% { opacity: 0; transform: translate3d(-20%, 0, 0) skewX(-16deg); }
+  18% { opacity: 0.55; }
+  55% { opacity: 0.3; }
+  100% { opacity: 0; transform: translate3d(320%, 0, 0) skewX(-16deg); }
+}
+@keyframes intro-dot {
+  0%, 10% { opacity: 0.18; transform: scale(0.8); }
+  40% { opacity: 1; transform: scale(1.25); }
+  70%, 100% { opacity: 0.18; transform: scale(0.8); }
+}
+@keyframes intro-dot-b {
+  0%, 25% { opacity: 0.18; transform: scale(0.8); }
+  52% { opacity: 1; transform: scale(1.25); }
+  80%, 100% { opacity: 0.18; transform: scale(0.8); }
+}
+@keyframes intro-dot-c {
+  0%, 40% { opacity: 0.18; transform: scale(0.8); }
+  65% { opacity: 1; transform: scale(1.25); }
+  88%, 100% { opacity: 0.18; transform: scale(0.8); }
 }
 
 /* 用户要求减少动效时直接不播：遮罩一开始就是隐藏的，面板立刻可用 */

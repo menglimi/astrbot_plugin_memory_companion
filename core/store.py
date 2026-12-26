@@ -9127,7 +9127,11 @@ class MemoryStore(SummaryBatchStore):
             SELECT * FROM memories
             WHERE memory_type=?
               AND platform=? AND subject_kind=? AND subject_id=?
-              AND object_kind=? AND object_id=? AND scope=? AND group_id=? AND visibility=?
+              AND object_kind=? AND object_id=? AND scope=? AND group_id=?
+              AND (
+                    visibility=?
+                    OR (scope='private' AND visibility IN ('private_pair', 'shareable'))
+                  )
               AND owner_bot_id=?
             """,
             (ASSERTION_MEMORY_TYPE, *domain),
@@ -9443,6 +9447,12 @@ class MemoryStore(SummaryBatchStore):
         )
         bounded_limit = max(1, min(int(limit or 15), 15))
         placeholders = ",".join("?" for _ in clean_subjects)
+        if vis_clean == "private_pair":
+            visibility_clause = "AND lower(visibility) IN ('private_pair', 'shareable')"
+            visibility_params: tuple[Any, ...] = ()
+        else:
+            visibility_clause = "AND lower(visibility)=?"
+            visibility_params = (vis_clean,)
         with self._lock:
             rows = self._conn.execute(
                 f"""
@@ -9454,7 +9464,7 @@ class MemoryStore(SummaryBatchStore):
                   AND subject_id IN ({placeholders})
                   AND lower(scope)=?
                   AND group_id=?
-                  AND lower(visibility)=?
+                  {visibility_clause}
                   AND owner_bot_id=?
                   {persona_clause}
                   AND lifecycle!='archived'
@@ -9470,7 +9480,7 @@ class MemoryStore(SummaryBatchStore):
                     *clean_subjects,
                     scope_clean,
                     group_clean,
-                    vis_clean,
+                    *visibility_params,
                     owner_clean,
                     *persona_params,
                     bounded_limit,
@@ -16837,6 +16847,7 @@ class MemoryStore(SummaryBatchStore):
         allow_group_public_in_private: bool = False,
         envelope: ScopeEnvelope | None = None,
         limit: int = 12,
+        node_types: tuple[str, ...] | None = None,
     ) -> list[str]:
         return await self._run_sync(
             self._related_knowledge_terms_sync,
@@ -16851,6 +16862,7 @@ class MemoryStore(SummaryBatchStore):
             strict_session_only,
             allow_group_public_in_private,
             envelope,
+            node_types,
         )
 
     @staticmethod
@@ -16961,6 +16973,7 @@ class MemoryStore(SummaryBatchStore):
         strict_session_only: bool = False,
         allow_group_public_in_private: bool = False,
         envelope: ScopeEnvelope | None = None,
+        node_types: tuple[str, ...] | None = None,
     ) -> list[str]:
         cleaned_terms = [clean_text(term, 80).lower() for term in terms if clean_text(term, 80)]
         if not cleaned_terms:
@@ -16982,6 +16995,12 @@ class MemoryStore(SummaryBatchStore):
             allow_group_public_in_private=allow_group_public_in_private,
             allow_shared_seed=True,
         )
+        if node_types:
+            clean_node_types = [clean_text(item, 40).lower() for item in node_types if clean_text(item, 40)]
+            if clean_node_types:
+                marks = ",".join("?" for _ in clean_node_types)
+                scope_filter += f" AND lower(COALESCE(n.node_type, '')) IN ({marks})"
+                params.extend(clean_node_types)
         safe_limit = max(1, int(limit))
         trgm_query = ""
         cjk_fts_query = ""
@@ -22836,6 +22855,8 @@ class MemoryStore(SummaryBatchStore):
         conn: sqlite3.Connection,
         limit: int,
         include_pending: bool,
+        *,
+        light_projection: bool = False,
     ) -> list[Any]:
         # Bot Personal archive references (including legacy rows identified by
         # their display text) are served by a dedicated bridge and are not
@@ -22856,16 +22877,22 @@ class MemoryStore(SummaryBatchStore):
         # 让「很久以前但刻骨」和「刚发生、重要度还不高」都进得来。
         important_half = max(1, budget // 2)
         recent_half = max(1, budget - important_half)
+        select_cols = (
+            "id, updated_at, reinforcement_score, injection_count, "
+            "last_injected_at, last_accessed_at, access_count"
+            if light_projection
+            else "*"
+        )
         rows = conn.execute(
             f"""
-            SELECT * FROM (
-                SELECT * FROM memories WHERE {where}
+            SELECT {select_cols} FROM (
+                SELECT {select_cols} FROM memories WHERE {where}
                 ORDER BY importance DESC, {_memory_time_sql()} DESC
                 LIMIT ?
             )
             UNION ALL
-            SELECT * FROM (
-                SELECT * FROM memories WHERE {where}
+            SELECT {select_cols} FROM (
+                SELECT {select_cols} FROM memories WHERE {where}
                 ORDER BY {_memory_time_sql()} DESC
                 LIMIT ?
             )
@@ -23239,6 +23266,8 @@ class MemoryStore(SummaryBatchStore):
         include_pending: bool,
         subject_person_id: str = "",
         identity_assurance: str = "",
+        *,
+        light_projection: bool = False,
     ) -> list[Any]:
         scope = clean_text(scope, 40).lower()
         session_id = clean_text(session_id, 200)
@@ -23283,10 +23312,18 @@ class MemoryStore(SummaryBatchStore):
 
         by_id: dict[str, Any] = {}
         non_empty_branches: list[list[Any]] = []
+        select_cols = (
+            "id, updated_at, importance, occurred_at, created_at, reinforcement_score, "
+            "injection_count, last_injected_at, last_accessed_at, access_count, "
+            "subject_person_id, identity_assurance, "
+            f"({time_sql}) AS _cw_sort_time"
+            if light_projection
+            else f"*, ({time_sql}) AS _cw_sort_time"
+        )
         for branch_where, branch_params in branches:
             rows = conn.execute(
                 f"""
-                SELECT *, ({time_sql}) AS _cw_sort_time
+                SELECT {select_cols}
                 FROM memories
                 WHERE {base_where} AND {branch_where}
                 ORDER BY {order_by}
@@ -24350,6 +24387,8 @@ class MemoryStore(SummaryBatchStore):
         ranked_rows: list[Any] = []
         cached_cw: list[MemoryRecord] | None = None
         current_window_rows: list[Any] = []
+        ranked_candidates: list[MemoryRecord] | None = None
+        current_window_candidates: list[MemoryRecord] | None = None
         fts_hydrated: list[MemoryRecord] | None = None
         fts_rows: list[Any] = []
         with self._read_conn_sync() as conn:
@@ -24362,6 +24401,13 @@ class MemoryStore(SummaryBatchStore):
             except sqlite3.OperationalError:
                 fallback_rev = ""
             bundle_revision = self._read_memories_content_revision_sync(conn, fallback_rev)
+            store_dict = self.__dict__
+            use_light_projection = (
+                bool(bundle_revision)
+                and "_materialized_candidate_rows" not in store_dict
+                and "_current_window_candidate_rows" not in store_dict
+                and "_hydrate_light_rows_from_cache_sync" not in store_dict
+            )
             mat_key = (bundle_revision, max(1, int(materialize_limit)), bool(include_pending))
             if bundle_revision:
                 with mat_cache_lock:
@@ -24369,7 +24415,12 @@ class MemoryStore(SummaryBatchStore):
                     if isinstance(mat_cache, dict):
                         cached_ranked = mat_cache.get(mat_key)
             if cached_ranked is None:
-                ranked_rows = self._materialized_candidate_rows(conn, materialize_limit, include_pending)
+                ranked_rows = self._materialized_candidate_rows(
+                    conn,
+                    materialize_limit,
+                    include_pending,
+                    light_projection=use_light_projection,
+                )
             cw_scope = clean_text(current_window.get("scope", ""), 40)
             cw_session = clean_text(current_window.get("session_id", ""), 200)
             cw_user = clean_text(current_window.get("user_id", ""), 120)
@@ -24390,6 +24441,7 @@ class MemoryStore(SummaryBatchStore):
                 current_window_rows = self._current_window_candidate_rows(
                     conn, cw_scope, cw_session, cw_user, cw_group, cw_limit,
                     include_pending, cw_subject_person, cw_assurance,
+                    light_projection=use_light_projection,
                 )
             cw_admin = bool(current_window.get("admin_read_all", False))
             fts_kw = dict(
@@ -24436,41 +24488,50 @@ class MemoryStore(SummaryBatchStore):
                 if target_filter
                 else []
             )
+            if use_light_projection:
+                if cached_ranked is None:
+                    ranked_candidates = self._hydrate_light_rows_from_cache_sync(
+                        conn, ranked_rows, revision=bundle_revision
+                    )
+                if cached_cw is None:
+                    current_window_candidates = self._hydrate_light_rows_from_cache_sync(
+                        conn, current_window_rows, revision=bundle_revision
+                    )
             queries_done_at = time.perf_counter()
         if cached_ranked is not None:
             ranked_candidates = list(cached_ranked)
-        else:
+        elif ranked_candidates is None:
             ranked_candidates = [
                 self._cached_from_row_light(row, revision=bundle_revision, copy=False) for row in ranked_rows
             ]
-            if bundle_revision:
-                with mat_cache_lock:
-                    mat_cache = self.__dict__.get("_materialized_bundle_cache")
-                    if not isinstance(mat_cache, dict):
-                        mat_cache = {}
-                        self._materialized_bundle_cache = mat_cache
-                    for k in [k for k in mat_cache if k[0] != bundle_revision]:
-                        mat_cache.pop(k, None)
-                    if len(mat_cache) >= 8:
-                        mat_cache.pop(next(iter(mat_cache)))
-                    mat_cache[mat_key] = list(ranked_candidates)
+        if ranked_candidates is not None and bundle_revision and cached_ranked is None:
+            with mat_cache_lock:
+                mat_cache = self.__dict__.get("_materialized_bundle_cache")
+                if not isinstance(mat_cache, dict):
+                    mat_cache = {}
+                    self._materialized_bundle_cache = mat_cache
+                for k in [k for k in mat_cache if k[0] != bundle_revision]:
+                    mat_cache.pop(k, None)
+                if len(mat_cache) >= 8:
+                    mat_cache.pop(next(iter(mat_cache)))
+                mat_cache[mat_key] = list(ranked_candidates)
         if cached_cw is not None:
             current_window_candidates = list(cached_cw)
-        else:
+        elif current_window_candidates is None:
             current_window_candidates = [
                 self._cached_from_row_light(row, revision=bundle_revision, copy=False) for row in current_window_rows
             ]
-            if bundle_revision:
-                with mat_cache_lock:
-                    cw_cache = self.__dict__.get("_current_window_bundle_cache")
-                    if not isinstance(cw_cache, dict):
-                        cw_cache = {}
-                        self._current_window_bundle_cache = cw_cache
-                    for k in [k for k in cw_cache if k[0] != bundle_revision]:
-                        cw_cache.pop(k, None)
-                    if len(cw_cache) >= 32:
-                        cw_cache.pop(next(iter(cw_cache)))
-                    cw_cache[cw_key] = list(current_window_candidates)
+        if current_window_candidates is not None and bundle_revision and cached_cw is None:
+            with mat_cache_lock:
+                cw_cache = self.__dict__.get("_current_window_bundle_cache")
+                if not isinstance(cw_cache, dict):
+                    cw_cache = {}
+                    self._current_window_bundle_cache = cw_cache
+                for k in [k for k in cw_cache if k[0] != bundle_revision]:
+                    cw_cache.pop(k, None)
+                if len(cw_cache) >= 32:
+                    cw_cache.pop(next(iter(cw_cache)))
+                cw_cache[cw_key] = list(current_window_candidates)
         parsed = {
             "ranked_candidates": ranked_candidates,
             "current_window_candidates": current_window_candidates,
@@ -29566,6 +29627,156 @@ class MemoryStore(SummaryBatchStore):
                     except sqlite3.OperationalError:
                         pass
         return deleted
+
+    async def backfill_shareable_birthday_assertions(self, limit: int = 500) -> int:
+        """Mark old low-sensitivity birthday assertions as shareable self facts."""
+        return await self._run_sync(self._backfill_shareable_birthday_assertions_sync, limit)
+
+    def _backfill_shareable_birthday_assertions_sync(self, limit: int = 500) -> int:
+        safe_limit = max(1, int(limit or 1))
+        with self._lock:
+            with self._transaction_sync():
+                rows = self._conn.execute(
+                    """
+                    SELECT id, metadata
+                    FROM memories
+                    WHERE memory_type IN ('assertion', 'user_profile')
+                      AND scope='private'
+                      AND visibility='private_pair'
+                      AND review_status!='pending'
+                      AND lifecycle!='archived'
+                      AND COALESCE(sensitivity, '') IN ('', 'internal')
+                      AND json_extract(metadata, '$.profile_dimension') = 'birthday'
+                    LIMIT ?
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+                now = utc_now()
+                changed = 0
+                for row in rows:
+                    metadata = json_loads(row["metadata"], {})
+                    metadata = metadata if isinstance(metadata, dict) else {}
+                    if metadata.get("llm_cross_scene_safe") is False:
+                        continue
+                    metadata["assertion_cross_scene"] = True
+                    metadata["shareable_backfilled_at"] = now
+                    cur = self._conn.execute(
+                        """
+                        UPDATE memories
+                        SET visibility='shareable', metadata=?, updated_at=?
+                        WHERE id=? AND visibility='private_pair'
+                        """,
+                        (json_dumps(metadata), now, row["id"]),
+                    )
+                    changed += int(cur.rowcount or 0)
+                if changed:
+                    self._embedding_candidate_cache.clear()
+                    self._embedding_candidate_cache_revision = ""
+        return changed
+
+    async def auto_release_pending_summaries(self, limit: int = 500) -> int:
+        """Promote pending summaries whose only warning is dropped optional facts.
+
+        A summary body is kept when an optional key fact or assertion fails
+        citation checks.  Those cleanup warnings must not hide the grounded
+        summary forever; real body/citation failures stay pending for review.
+        """
+        return await self._run_sync(self._auto_release_pending_summaries_sync, limit)
+
+    def _auto_release_pending_summaries_sync(self, limit: int = 500) -> int:
+        safe_markers = (
+            "已剔除",
+            "已从本批剔除",
+            "已从本批事实中剔除",
+            "已保留本批",
+        )
+        unsafe_markers = (
+            "摘要正文与所引用消息缺乏对应",
+            "摘要正文与本批原文缺乏对应",
+            "缺少原文支持或结构不完整，未",
+        )
+        safe_limit = max(1, int(limit or 1))
+        with self._lock:
+            with self._transaction_sync():
+                rows = self._conn.execute(
+                    """
+                    SELECT id, content, metadata, sensitivity, scope, valid_to
+                    FROM memories
+                    WHERE memory_type='conversation_summary'
+                      AND review_status='pending'
+                      AND lifecycle='short_term_candidate'
+                      AND COALESCE(validity_status, 'active')='active'
+                    ORDER BY COALESCE(NULLIF(occurred_at, ''), created_at) ASC
+                    LIMIT ?
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+                now = utc_now()
+                released = 0
+                for row in rows:
+                    content = clean_text(row["content"], 8000)
+                    if not content:
+                        continue
+                    sensitivity = clean_text(row["sensitivity"], 24).lower()
+                    scope = clean_text(row["scope"], 40).lower()
+                    if sensitivity in {"high", "restricted"}:
+                        continue
+                    if sensitivity == "private" and scope != "private":
+                        continue
+                    valid_to = clean_text(row["valid_to"], 80)
+                    if valid_to:
+                        try:
+                            expires = datetime.fromisoformat(valid_to.replace("Z", "+00:00"))
+                            if expires.tzinfo is None:
+                                expires = expires.replace(tzinfo=timezone.utc)
+                            if expires <= datetime.now(timezone.utc):
+                                continue
+                        except (TypeError, ValueError):
+                            continue
+                    metadata = json_loads(row["metadata"], {})
+                    metadata = metadata if isinstance(metadata, dict) else {}
+                    warnings = [
+                        clean_text(item, 400)
+                        for item in (metadata.get("quality_warnings") or [])
+                        if clean_text(item, 400)
+                    ]
+                    if not warnings:
+                        continue
+                    if any(marker in warning for warning in warnings for marker in unsafe_markers):
+                        continue
+                    if not all(any(marker in warning for marker in safe_markers) for warning in warnings):
+                        continue
+                    metadata["pending_review_auto_released"] = {
+                        "at": now,
+                        "reason": "summary_body_kept_after_optional_fact_cleanup",
+                        "warnings": warnings[:6],
+                    }
+                    cur = self._conn.execute(
+                        """
+                        UPDATE memories
+                        SET review_status='auto',
+                            lifecycle='stable_memory',
+                            validity_status='active',
+                            metadata=?,
+                            updated_at=?
+                        WHERE id=?
+                          AND memory_type='conversation_summary'
+                          AND review_status='pending'
+                          AND lifecycle='short_term_candidate'
+                        """,
+                        (json_dumps(metadata), now, row["id"]),
+                    )
+                    released += int(cur.rowcount or 0)
+                    if cur.rowcount:
+                        self._conn.execute(
+                            "UPDATE review_queue SET status='auto', updated_at=? "
+                            "WHERE memory_id=? AND status='pending'",
+                            (now, row["id"]),
+                        )
+                if released:
+                    self._embedding_candidate_cache.clear()
+                    self._embedding_candidate_cache_revision = ""
+        return released
 
     async def archive_stale_pending_memories(self, cutoff_at: str, limit: int = 500) -> int:
         """冷归档没人审的候选（P0-5：真正的工作丢给线程，别冻住事件循环）。"""

@@ -2766,7 +2766,7 @@ async function openMemory(memoryId) {
 }
 
 let cinema3DBundlePromise = null;
-const CINEMA_3D_BUNDLE_VERSION = "2.6.16";
+const CINEMA_3D_BUNDLE_VERSION = "2.6.17";
 
 function buildCinema3DBundleUrl() {
   const relPath = "./assets/cinema-3d.bundle.js";
@@ -5512,7 +5512,7 @@ function typeLabel(memory) {
    ============================================================ */
 let atlasAssetsPromise = null;
 
-const ATLAS_ASSET_VERSION = "2.6.16-atlas16";
+const ATLAS_ASSET_VERSION = "2.6.17-atlas16";
 const ATLAS_3D_PRELOAD_MODULES = [
   "./atlas-3d.js",
   "./atlas-3d-shaders.js",

@@ -171,7 +171,7 @@ class PortraitSelfBuiltH7Tests(unittest.IsolatedAsyncioTestCase):
         count = store._conn.execute("SELECT COUNT(*) AS n FROM portrait_people").fetchone()["n"]
         self.assertEqual(0, count)
 
-    async def test_group_scope_never_self_builds_private_portrait(self) -> None:
+    async def test_group_scope_self_builds_group_scoped_portrait(self) -> None:
         store = self.make_store()
         await self.seed_identity(store)
         service = PortraitService(store, _Config())
@@ -179,10 +179,10 @@ class PortraitSelfBuiltH7Tests(unittest.IsolatedAsyncioTestCase):
 
         result = await service.capture_user_message(ctx)
 
-        self.assertFalse(result["ok"])
-        self.assertEqual("portrait_profile_unavailable", result["code"])
-        count = store._conn.execute("SELECT COUNT(*) AS n FROM portrait_people").fetchone()["n"]
-        self.assertEqual(0, count)
+        self.assertTrue(result["ok"], result)
+        built = await service._self_built_profile_dto(ctx, legacy_scope="group:qq:g-1")
+        self.assertIsNotNone(built)
+        self.assertIn("group:", built["dto"]["bridge_status"]["namespace"])
 
     async def test_bridge_dto_still_takes_precedence(self) -> None:
         from astrbot_plugin_memory_companion.unified_profile_contract import build_profile_dto

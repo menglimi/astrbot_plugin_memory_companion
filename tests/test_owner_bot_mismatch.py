@@ -186,8 +186,8 @@ class SummarySlotRoutingTests(unittest.TestCase):
         )
         self.assertEqual("conversation_summary", engine._slot_for_memory(memory, self.ctx()))
 
-    def test_group_summary_routes_to_self_timeline(self) -> None:
-        """群聊总结 subject=bot，走 self_timeline 槽（原版行为，本修复不改变）。"""
+    def test_group_summary_routes_to_summary_slot(self) -> None:
+        """群聊总结 subject=bot，也优先归 conversation_summary，而不是 self_timeline。"""
         engine = make_engine()
         memory = MemoryRecord(
             id="group-summary",
@@ -214,7 +214,7 @@ class SummarySlotRoutingTests(unittest.TestCase):
             bot_id="b1",
             message_text="hi",
         )
-        self.assertEqual("self_timeline", engine._slot_for_memory(memory, ctx))
+        self.assertEqual("conversation_summary", engine._slot_for_memory(memory, ctx))
 
     def test_promise_memory_still_routes_to_open_loop(self) -> None:
         """非总结类的高 promise 权重记忆仍归 open_loop 槽（open_loop 判定未被破坏）。"""

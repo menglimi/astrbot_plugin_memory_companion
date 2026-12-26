@@ -66,8 +66,8 @@ class PortraitService:
                 platform=platform,
                 bot_id=clean_text(ctx.bot_id, 120),
                 limit=8,
-                scope="private",
-                group_id="",
+                scope=ctx.scope if ctx.scope in {"private", "group"} else "private",
+                group_id=clean_text(ctx.group_id, 120) if ctx.scope == "group" else "",
                 hide_pending=True,
                 include_raw_events=False,
                 persona_id=clean_text(getattr(ctx, "persona_id", ""), 96),
@@ -99,7 +99,7 @@ class PortraitService:
         to build from, and the caller skips gracefully instead of leaving dead code
         behind a property nobody writes.
         """
-        if ctx is None or ctx.scope != "private":
+        if ctx is None or ctx.scope not in {"private", "group"}:
             return None
         platform = clean_text(ctx.platform, 40).lower()
         user_id = clean_text(ctx.user_id, 120)
@@ -118,9 +118,18 @@ class PortraitService:
         except Exception:
             return None
         if not isinstance(profile, dict) or not profile:
-            return None
+            if ctx.scope != "group":
+                return None
+            # A group sender may not have a group-scoped identity relation yet.
+            # Build a minimal self-built profile so the group can still learn
+            # their own stable facts without borrowing private profile data.
+            profile = {}
         persona = clean_text(ctx.persona_id, 80)
-        subject_namespace = "private" if not persona else f"private:persona:{persona}"
+        if ctx.scope == "group":
+            group_scope = f"group:{platform}:{clean_text(ctx.group_id, 120)}"
+            subject_namespace = group_scope if not persona else f"{group_scope}:persona:{persona}"
+        else:
+            subject_namespace = "private" if not persona else f"private:persona:{persona}"
         identity = {
             "companion_instance_id": f"memory-companion:{clean_text(ctx.bot_id, 80) or platform}",
             "bot_account_id": clean_text(ctx.bot_id, 80) or "self",
