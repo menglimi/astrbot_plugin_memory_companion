@@ -26,7 +26,12 @@ from .graph_ppr import (
     match_seed_nodes,
     posterior_coverage_fill,
 )
-from .identity import session_target_id
+from .identity import canonical_user_id, session_target_id
+from .reply_chain import (
+    is_diagnostic_quote,
+    split_primary_and_reply_text,
+    strip_reply_chain_labels,
+)
 from .latency import (
     MAX_MODEL_CALL_TIMEOUT_MS,
     await_with_timeout,
@@ -608,7 +613,7 @@ class RetrievalEngine:
         rerank_provider_id: str = "",
         rerank_candidate_multiplier: int = 5,
         rerank_candidate_limit: int = 32,
-        rerank_prefusion_window: int = 16,
+        rerank_prefusion_window: int | None = None,
         rerank_timeout_ms: int = MAX_MODEL_CALL_TIMEOUT_MS,
         rerank_circuit_breaker: RerankCircuitBreaker | None = None,
         embedding_circuit_breaker: RerankCircuitBreaker | None = None,
@@ -669,7 +674,12 @@ class RetrievalEngine:
         self.rerank_provider_id = clean_text(rerank_provider_id, 160)
         self.rerank_candidate_multiplier = max(1, int(rerank_candidate_multiplier or 5))
         self.rerank_candidate_limit = max(1, int(rerank_candidate_limit or 32))
-        self.rerank_prefusion_window = max(4, int(rerank_prefusion_window or 16))
+        self._explicit_rerank_prefusion_window = rerank_prefusion_window is not None
+        self.rerank_prefusion_window = (
+            max(4, int(rerank_prefusion_window))
+            if rerank_prefusion_window is not None
+            else self.rerank_candidate_limit
+        )
         self.rerank_timeout_ms = bounded_model_call_timeout_ms(rerank_timeout_ms)
         self.rerank_circuit_breaker = rerank_circuit_breaker
         self.embedding_circuit_breaker = embedding_circuit_breaker
@@ -845,15 +855,16 @@ class RetrievalEngine:
         *,
         time_intent: TimeIntent | None = None,
         recent_turns: Sequence[str] | None = None,
+        reply_context: str = "",
     ) -> list[SearchResult]:
+        diag_kwargs: dict[str, Any] = {"time_intent": time_intent}
         if recent_turns:
-            results, _blocked = await self.search_with_diagnostics(
-                query, ctx, top_k, time_intent=time_intent, recent_turns=recent_turns
-            )
-        else:
-            results, _blocked = await self.search_with_diagnostics(
-                query, ctx, top_k, time_intent=time_intent
-            )
+            diag_kwargs["recent_turns"] = recent_turns
+        if reply_context:
+            diag_kwargs["reply_context"] = reply_context
+        results, _blocked = await self.search_with_diagnostics(
+            query, ctx, top_k, **diag_kwargs
+        )
         return results
 
     async def revalidate_cached_results(
@@ -1104,17 +1115,30 @@ class RetrievalEngine:
         time_intent: TimeIntent | None = None,
         target_filter: Any = None,
         recent_turns: Sequence[str] | None = None,
+        reply_context: str = "",
     ) -> tuple[list[SearchResult], list[dict[str, str]]]:
         total_started = time.perf_counter()
         self.start_latency_budget()
-        rank_kwargs: dict[str, Any] = {"time_intent": time_intent}
-        if target_filter is not None:
-            rank_kwargs["target_filter"] = target_filter
-        if recent_turns:
-            rank_kwargs["recent_turns"] = recent_turns
-        results, blocked = await self._rank_candidates(query, ctx, **rank_kwargs)
+        prev_target = getattr(self, "_active_has_target_filter", False)
+        self._active_has_target_filter = target_filter is not None
+        try:
+            rank_kwargs: dict[str, Any] = {"time_intent": time_intent}
+            if target_filter is not None:
+                rank_kwargs["target_filter"] = target_filter
+            if recent_turns:
+                rank_kwargs["recent_turns"] = recent_turns
+            if reply_context:
+                rank_kwargs["reply_context"] = reply_context
+            results, blocked = await self._rank_candidates(query, ctx, **rank_kwargs)
+        finally:
+            self._active_has_target_filter = prev_target
         rerank_started = time.perf_counter()
-        results = await self._maybe_rerank_results(query, results, max(1, int(top_k or 1)))
+        results = await self._maybe_rerank_results(
+            query,
+            results,
+            max(1, int(top_k or 1)),
+            reply_context=reply_context,
+        )
         rerank_ms = (time.perf_counter() - rerank_started) * 1000.0
         budget_started = time.perf_counter()
         # relax：内容级去重（规范化文本 difflib ratio >= 阈值时只留评分最高者）。
@@ -1206,15 +1230,23 @@ class RetrievalEngine:
         association_policy: dict[str, Any] | None = None,
         target_filter: Any = None,
         recent_turns: Sequence[str] | None = None,
+        reply_context: str = "",
     ) -> tuple[list[SearchResult], list[dict[str, Any]], dict[str, list[SearchResult]]]:
         total_started = time.perf_counter()
         self.start_latency_budget()
-        rank_kwargs: dict[str, Any] = {"time_intent": time_intent}
-        if target_filter is not None:
-            rank_kwargs["target_filter"] = target_filter
-        if recent_turns:
-            rank_kwargs["recent_turns"] = recent_turns
-        ranked, blocked = await self._rank_candidates(query, ctx, **rank_kwargs)
+        prev_target = getattr(self, "_active_has_target_filter", False)
+        self._active_has_target_filter = target_filter is not None
+        try:
+            rank_kwargs: dict[str, Any] = {"time_intent": time_intent}
+            if target_filter is not None:
+                rank_kwargs["target_filter"] = target_filter
+            if recent_turns:
+                rank_kwargs["recent_turns"] = recent_turns
+            if reply_context:
+                rank_kwargs["reply_context"] = reply_context
+            ranked, blocked = await self._rank_candidates(query, ctx, **rank_kwargs)
+        finally:
+            self._active_has_target_filter = prev_target
         private_slots = (
             ctx.scope == "private"
             and target_filter is None
@@ -1233,7 +1265,7 @@ class RetrievalEngine:
             ranked = primary
         total = max(1, int(total_limit or 1))
         rerank_started = time.perf_counter()
-        ranked = await self._maybe_rerank_results(query, ranked, total)
+        ranked = await self._maybe_rerank_results(query, ranked, total, reply_context=reply_context)
         rerank_ms = (time.perf_counter() - rerank_started) * 1000.0
         budget_started = time.perf_counter()
         ranked = await self._mmr_diversify_async(ranked, min(len(ranked), max(total * 6, 24)))
@@ -1537,6 +1569,8 @@ class RetrievalEngine:
         query: str,
         ranked: list[SearchResult],
         final_limit: int,
+        *,
+        reply_context: str = "",
     ) -> list[SearchResult]:
         if not ranked:
             self.last_path_info = {
@@ -1586,7 +1620,16 @@ class RetrievalEngine:
             }
             return ranked
 
-        query_text = clean_text(query, 1000)
+        primary_rerank, clean_reply_rerank, quote_diag = self._split_primary_and_reply_query(
+            query, reply_context
+        )
+        if primary_rerank and clean_reply_rerank and not quote_diag:
+            query_text = clean_text(
+                f"{primary_rerank}\n[回复上下文] {clean_reply_rerank[:240]}",
+                1000,
+            )
+        else:
+            query_text = clean_text(primary_rerank or (clean_reply_rerank if not quote_diag else ""), 1000)
         if not query_text:
             path = "fallback_basic" if self.retrieval_mode == "rerank" else "basic"
             self.last_path_info = {
@@ -1852,11 +1895,14 @@ class RetrievalEngine:
             max(safe_limit * self.rerank_candidate_multiplier, safe_limit),
             self.rerank_candidate_limit,
         )
-        optimal_window = min(
-            configured_cap,
-            max(safe_limit * 2 + 4, 12),
-            self.rerank_prefusion_window,
-        )
+        if getattr(self, "_explicit_rerank_prefusion_window", False):
+            optimal_window = min(
+                configured_cap,
+                max(safe_limit * 2 + 4, 12),
+                self.rerank_prefusion_window,
+            )
+        else:
+            optimal_window = min(configured_cap, self.rerank_prefusion_window)
         if configured_cap <= optimal_window:
             return list(ranked[:configured_cap]), list(ranked[configured_cap:]), 0
 
@@ -2964,6 +3010,118 @@ class RetrievalEngine:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc)
 
+    @staticmethod
+    def _split_primary_and_reply_query(
+        query: str,
+        reply_context: str = "",
+    ) -> tuple[str, str, bool]:
+        """Separate primary user utterance from reply-chain quotes and strip protocol labels."""
+        primary, inline_reply = split_primary_and_reply_text(
+            query,
+            primary_max_chars=1000,
+            reply_max_chars=520,
+        )
+        parts: list[str] = []
+        for raw in (reply_context, inline_reply):
+            cleaned = strip_reply_chain_labels(raw, max_chars=520)
+            if cleaned and cleaned not in parts:
+                parts.append(cleaned)
+        clean_reply = clean_text("；".join(parts), 520)
+        quote_diag = is_diagnostic_quote(clean_reply) if clean_reply else False
+        return primary, clean_reply, quote_diag
+
+    @staticmethod
+    def _memory_involves_user(
+        memory: MemoryRecord,
+        user_id: str,
+        *,
+        linked_memory_ids: frozenset[str] = frozenset(),
+    ) -> bool:
+        """Return True when ``memory`` involves ``user_id`` via subject/object, metadata participants, or person links."""
+        target_uid = clean_text(user_id, 160)
+        if not target_uid or target_uid in {"self", "unknown"}:
+            return False
+        mem_id = clean_text(getattr(memory, "id", ""), 120)
+        if mem_id and linked_memory_ids and mem_id in linked_memory_ids:
+            return True
+        target_canon = canonical_user_id(target_uid)
+
+        def _matches(raw_id: Any) -> bool:
+            cand = clean_text(raw_id, 160)
+            if not cand or cand in {"self", "unknown"}:
+                return False
+            return cand == target_uid or (bool(target_canon) and canonical_user_id(cand) == target_canon)
+
+        subject = getattr(memory, "subject", None)
+        obj = getattr(memory, "object", None)
+        if _matches(getattr(subject, "id", "")) or _matches(getattr(obj, "id", "")):
+            return True
+        metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
+        for key in ("participant_user_id", "speaker_id", "user_id"):
+            if _matches(metadata.get(key)):
+                return True
+        for key in ("participant_user_ids", "participants", "speaker_ids", "user_ids"):
+            items = metadata.get(key)
+            if isinstance(items, (list, tuple, set)) and any(_matches(item) for item in items):
+                return True
+        return False
+
+    @staticmethod
+    def _cohort_normalized_importance(
+        searchable: list[tuple[MemoryRecord, str, LifecycleScore]],
+    ) -> dict[str, float]:
+        """Compute cohort-fair mid-rank importance in [0.25, 0.75] across calibration eras.
+
+        Eliminates historical importance scale drift (e.g. legacy 0.80 mean vs
+        calibrated 0.47 mean) while preserving strict monotonicity within every cohort.
+        """
+        if len(searchable) < 4:
+            return {}
+        buckets: dict[tuple[str, str], list[tuple[str, float]]] = {}
+        for memory, _reason, _lc in searchable:
+            mid = clean_text(getattr(memory, "id", ""), 120)
+            if not mid:
+                continue
+            meta = memory.metadata if isinstance(memory.metadata, dict) else {}
+            authority = (
+                "llm_authoritative"
+                if clean_text(meta.get("importance_authority"), 40) == "llm_authoritative"
+                else "legacy"
+            )
+            ts = clean_text(memory.occurred_at or memory.created_at, 16)
+            ym = ts[:7] if (len(ts) >= 7 and ts[4:5] == "-" and ts[:4].isdigit()) else ""
+            imp = max(0.0, min(1.0, float(getattr(memory, "importance", 0.5) or 0.0)))
+            buckets.setdefault((authority, ym), []).append((mid, imp))
+
+        # Roll up tiny (<4) month buckets into their authority cohort so every era calibrates fairly.
+        merged_buckets: dict[tuple[str, str], list[tuple[str, float]]] = {}
+        for (authority, ym), items in buckets.items():
+            key = (authority, ym) if len(items) >= 4 else (authority, "")
+            merged_buckets.setdefault(key, []).extend(items)
+
+        multi_cohort = len(merged_buckets) > 1
+        normalized: dict[str, float] = {}
+        for items in merged_buckets.values():
+            n = len(items)
+            if n == 1:
+                mid, raw_imp = items[0]
+                normalized[mid] = 0.50 if multi_cohort else raw_imp
+                continue
+            ordered = sorted(items, key=lambda pair: pair[1])
+            idx = 0
+            while idx < n:
+                end = idx
+                val = ordered[idx][1]
+                while end + 1 < n and ordered[end + 1][1] == val:
+                    end += 1
+                mid_rank = 0.5 * (idx + end)
+                pct = mid_rank / float(n - 1) if n > 1 else 0.5
+                norm_val = 0.25 + 0.50 * pct
+                for pos in range(idx, end + 1):
+                    normalized[ordered[pos][0]] = norm_val
+                idx = end + 1
+        return normalized
+
     async def _rank_candidates(
         self,
         query: str,
@@ -2972,14 +3130,69 @@ class RetrievalEngine:
         time_intent: TimeIntent | None = None,
         target_filter: Any = None,
         recent_turns: Sequence[str] | None = None,
+        reply_context: str = "",
     ) -> tuple[list[SearchResult], list[dict[str, str]]]:
-        query = clean_text(query, 1000)
-        terms = self._terms(query)
+        prev_target_flag = getattr(self, "_active_has_target_filter", False)
+        self._active_has_target_filter = target_filter is not None
+        try:
+            return await self._rank_candidates_inner(
+                query,
+                ctx,
+                time_intent=time_intent,
+                target_filter=target_filter,
+                recent_turns=recent_turns,
+                reply_context=reply_context,
+            )
+        finally:
+            self._active_has_target_filter = prev_target_flag
+
+    async def _rank_candidates_inner(
+        self,
+        query: str,
+        ctx: SessionContext,
+        *,
+        time_intent: TimeIntent | None = None,
+        target_filter: Any = None,
+        recent_turns: Sequence[str] | None = None,
+        reply_context: str = "",
+    ) -> tuple[list[SearchResult], list[dict[str, str]]]:
+        primary_query, clean_reply_context, quote_is_diagnostic = self._split_primary_and_reply_query(
+            query, reply_context
+        )
+        query = primary_query
+        primary_terms = self._terms(primary_query)
+        borrowed_quote_terms: list[str] = []
+        if len(primary_terms) < 2 and clean_reply_context and not quote_is_diagnostic:
+            quote_terms = self._terms(clean_reply_context, allow_current_state_anchors=False)
+            borrowed_quote_terms = [
+                term for term in quote_terms if term not in primary_terms
+            ][:4]
+        terms = [*primary_terms, *borrowed_quote_terms][:24]
+        if len(primary_terms) < 2 and clean_reply_context and not quote_is_diagnostic:
+            embedding_query = (
+                clean_text(f"{primary_query} {clean_reply_context}", 600)
+                if primary_query
+                else clean_text(clean_reply_context, 600)
+            )
+            if not query:
+                query = clean_text(clean_reply_context, 400)
+        else:
+            embedding_query = primary_query or (
+                clean_text(clean_reply_context, 600) if not quote_is_diagnostic else ""
+            )
+        effective_recent_turns: list[str] = list(recent_turns or ())
+        if (
+            len(primary_terms) < 2
+            and clean_reply_context
+            and not quote_is_diagnostic
+            and clean_reply_context not in effective_recent_turns
+        ):
+            effective_recent_turns.append(clean_reply_context)
         window_plan: MultiTurnWindowPlan | None = None
         window_search_terms: list[str] = []
-        if self.multi_turn_window_enabled and recent_turns:
+        if self.multi_turn_window_enabled and effective_recent_turns:
             cached_turn_vecs: dict[str, list[float]] = {}
-            for raw_turn in recent_turns:
+            for raw_turn in effective_recent_turns:
                 t_clean = clean_text(raw_turn, 400)
                 if not t_clean:
                     continue
@@ -2988,7 +3201,7 @@ class RetrievalEngine:
                     cached_turn_vecs[t_clean] = cached_vec
             window_plan = build_multi_turn_window(
                 query,
-                recent_turns,
+                effective_recent_turns,
                 tokenize=self._terms,
                 turn_dense_vectors=cached_turn_vecs or None,
             )
@@ -3048,6 +3261,7 @@ class RetrievalEngine:
 
         async def load_graph_and_bundle() -> tuple[
             dict[str, Any] | None,
+            list[MemoryRecord],
             list[MemoryRecord],
             list[MemoryRecord],
             list[MemoryRecord],
@@ -3285,6 +3499,7 @@ class RetrievalEngine:
                     bundle["keyword_candidates"],
                     bundle["time_window_candidates"],
                     bundle.get("target_person_candidates") or [],
+                    bundle.get("speaker_candidates") or [],
                     bool(bundle["keyword_fallback_used"]),
                     bundle_timing_local,
                 )
@@ -3394,6 +3609,7 @@ class RetrievalEngine:
                 fb_keyword,
                 fb_time,
                 fb_target,
+                [],
                 fb_use_keyword,
                 None,
             )
@@ -3405,10 +3621,11 @@ class RetrievalEngine:
             vec_started = time.perf_counter()
             try:
                 return await self._embedding_candidate_memories(
-                    query,
+                    embedding_query,
                     ctx,
                     include_pending=include_pending,
                     time_intent=time_intent,
+                    target_filter=target_filter,
                     acl_state=acl_state,
                     acl_revision=acl_revision_before,
                     evt_context_out=evt_probe_context,
@@ -3453,6 +3670,7 @@ class RetrievalEngine:
             keyword_candidates,
             time_window_candidates,
             target_person_candidates,
+            speaker_candidates,
             use_keyword_fallback,
             bundle_timing,
         ) = graph_bundle_result
@@ -3476,6 +3694,7 @@ class RetrievalEngine:
                 "keyword_fallback_used": use_keyword_fallback,
                 "keyword_candidates": len(keyword_candidates),
                 "target_person_candidates": len(target_person_candidates),
+                "speaker_candidates": len(speaker_candidates),
             }
         )
         block_profile_retrieval = self._query_blocks_profile_retrieval(query)
@@ -3488,6 +3707,7 @@ class RetrievalEngine:
                 ranked_candidates,
                 current_window_candidates,
                 target_person_candidates,
+                speaker_candidates,
                 fts_candidates,
                 keyword_candidates,
                 vector_candidates,
@@ -3542,7 +3762,8 @@ class RetrievalEngine:
             window_plan,
             tuple(dict.fromkeys(graph_entity_labels)),
             relational_assessment,
-            recent_turns,
+            effective_recent_turns or None,
+            speaker_candidates,
         )
         self._rank_path_info.update(ranking_info)
         self._rank_path_info["ranking_cpu_ms"] = int((time.perf_counter() - ranking_started) * 1000)
@@ -3614,10 +3835,15 @@ class RetrievalEngine:
         window_entity_labels: Sequence[str] = (),
         relational_assessment: RelationalIntentAssessment | None = None,
         recent_turns: Sequence[str] | None = None,
+        speaker_candidates: list[MemoryRecord] | None = None,
     ) -> tuple[list[SearchResult], list[dict[str, str]], dict[str, int]]:
         """Score a private candidate snapshot without touching the event loop."""
         person_strengths = person_strengths or {}
         target_candidates = list(target_person_candidates or ())
+        speaker_slice = list(speaker_candidates or ())
+        speaker_linked_ids = frozenset(
+            clean_text(m.id, 120) for m in speaker_slice if clean_text(getattr(m, "id", ""), 120)
+        )
         prefilter_started = time.perf_counter()
         candidates, candidate_sources = self._merge_candidate_memories(
             ranked_candidates,
@@ -3627,6 +3853,7 @@ class RetrievalEngine:
             vector_candidates,
             time_window_candidates,
             target_candidates,
+            speaker_slice,
         )
         searchable: list[tuple[MemoryRecord, str, LifecycleScore]] = []
         prefiltered: dict[str, int] = {}
@@ -3750,7 +3977,9 @@ class RetrievalEngine:
         prefilter_ms = (time.perf_counter() - prefilter_started) * 1000.0
         # Post-filter RRF: filter each query-aware route to visible/eligible rows first,
         # re-index ranks 1..N per route so cross-session noise cannot dilute local rank-1,
-        # and exclude query-agnostic static priority scans from RRF voting.
+        # and exclude query-agnostic static scans (priority / current_window / target_person /
+        # speaker_participation) from RRF voting so unrelated old or brand-new rows never
+        # harvest free query-evidence votes.
         visible_ids = frozenset(
             clean_text(memory.id, 120)
             for memory, _reason, _lc in searchable
@@ -3758,13 +3987,10 @@ class RetrievalEngine:
         )
         route_lists: list[tuple[str, list[MemoryRecord]]] = [
             ("fts", fts_candidates),
-            ("current_window", current_window_candidates),
             ("keyword", keyword_candidates),
             ("time_window", time_window_candidates),
             ("vector", vector_candidates),
         ]
-        if target_candidates:
-            route_lists.insert(1, ("target_person", target_candidates))
         reciprocal_rank_scores = self._reciprocal_rank_scores(
             tuple(route_lists),
             visible_ids=visible_ids,
@@ -3912,6 +4138,8 @@ class RetrievalEngine:
             if window_plan is not None and window_plan.has_earlier_turns and searchable
             else {}
         )
+        cohort_importance_map = self._cohort_normalized_importance(searchable)
+        target_filter_active = target_filter is not None
         multi_turn_promoted = 0
         multi_turn_lexical_anchor = False
         group_fallback_promoted = 0
@@ -3938,6 +4166,9 @@ class RetrievalEngine:
                 lifecycle=lifecycle,
                 graph_terms=graph_term_set,
                 out_breakdown=breakdown,
+                effective_importance=cohort_importance_map.get(memory_id),
+                speaker_linked_ids=speaker_linked_ids,
+                target_filter_active=target_filter_active,
                 _precomputed_haystack=precomputed_haystacks.get(id(memory)),
             )
             win_assoc = window_associations.get(memory_id)
@@ -4399,6 +4630,7 @@ class RetrievalEngine:
         *,
         include_pending: bool,
         time_intent: TimeIntent | None = None,
+        target_filter: Any = None,
         acl_state: dict[str, object] | None = None,
         acl_revision: str | None = None,
         evt_context_out: dict[str, Any] | None = None,
@@ -4484,8 +4716,8 @@ class RetrievalEngine:
             self.policy.enable_acl_rules, bool(getattr(self.policy, "admin_read_all", False)),
             self.private_topology_enabled, self.group_topology_enabled,
         )
-        ref_filter = None
-        post_filter = None
+        time_ref_filter = None
+        time_post_filter = None
         if time_intent is not None and time_intent.active:
             w_start_dt = self._parse_time(time_intent.start_at)
             w_end_dt = self._parse_time(time_intent.end_at)
@@ -4493,14 +4725,63 @@ class RetrievalEngine:
                 w_start_ts = (w_start_dt - _EPOCH).total_seconds()
                 w_end_ts = (w_end_dt - _EPOCH).total_seconds()
 
-                def ref_filter(ref: Any) -> bool:
+                def time_ref_filter(ref: Any) -> bool:
                     return any(
                         start < w_end_ts and end > w_start_ts
                         for start, end in ref.time_ranges
                     )
 
-                def post_filter(memory: MemoryRecord) -> bool:
+                def time_post_filter(memory: MemoryRecord) -> bool:
                     return self._memory_overlaps_time_window(memory, time_intent)
+
+        target_ref_filter = None
+        target_post_filter = None
+        if target_filter is not None and hasattr(target_filter, "matches_memory"):
+            target_allowed_ids: frozenset[str] | None = None
+            target_loader = getattr(self.store, "list_target_person_candidate_memories", None)
+            if callable(target_loader) and hasattr(target_filter, "store_query_spec"):
+                try:
+                    target_spec = target_filter.store_query_spec(limit=10000)
+                    target_mems = await target_loader(target_spec, include_pending=include_pending)
+                    target_allowed_ids = frozenset(
+                        clean_text(m.id, 120)
+                        for m in target_mems
+                        if clean_text(getattr(m, "id", ""), 120) and target_filter.matches_memory(m)
+                    )
+                except Exception:
+                    target_allowed_ids = None
+            if target_allowed_ids is None:
+                def target_post_filter(memory: MemoryRecord) -> bool:
+                    return bool(target_filter.matches_memory(memory))
+            else:
+                if not target_allowed_ids:
+                    info["embedding_reason"] = "target_filter_empty"
+                    return [], {}, info
+                allowed_id_set = target_allowed_ids
+
+                def target_ref_filter(ref: Any) -> bool:
+                    return ref.memory_id in allowed_id_set
+
+                def target_post_filter(memory: MemoryRecord) -> bool:
+                    return bool(target_filter.matches_memory(memory))
+
+        ref_filter = None
+        if time_ref_filter is not None and target_ref_filter is not None:
+            def ref_filter(ref: Any) -> bool:
+                return time_ref_filter(ref) and target_ref_filter(ref)
+        elif time_ref_filter is not None:
+            ref_filter = time_ref_filter
+        elif target_ref_filter is not None:
+            ref_filter = target_ref_filter
+
+        post_filter = None
+        if time_post_filter is not None and target_post_filter is not None:
+            def post_filter(memory: MemoryRecord) -> bool:
+                return time_post_filter(memory) and target_post_filter(memory)
+        elif time_post_filter is not None:
+            post_filter = time_post_filter
+        elif target_post_filter is not None:
+            post_filter = target_post_filter
 
         # A data/ACL race retries once with current authorization and the same
         # query vector. No second provider request, no importance-based fallback.
@@ -5158,6 +5439,7 @@ class RetrievalEngine:
         vector_candidates: list[MemoryRecord] | None = None,
         time_window_candidates: list[MemoryRecord] | None = None,
         target_person_candidates: list[MemoryRecord] | None = None,
+        speaker_candidates: list[MemoryRecord] | None = None,
     ) -> tuple[list[MemoryRecord], dict[str, set[str]]]:
         merged: list[MemoryRecord] = []
         sources: dict[str, set[str]] = {}
@@ -5176,6 +5458,8 @@ class RetrievalEngine:
             add(memory, "target_person")
         for memory in fts_candidates:
             add(memory, "fts")
+        for memory in speaker_candidates or []:
+            add(memory, "speaker_participation")
         for memory in current_window_candidates:
             add(memory, "current_window")
         for memory in keyword_candidates:
@@ -5936,8 +6220,22 @@ class RetrievalEngine:
             return ("private", clean_text(reader_id, 160)) if reader_id else None
         return None
 
-    def _terms(self, query: str) -> list[str]:
-        words = re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]{2,}", query)
+    def _terms(
+        self,
+        query: str,
+        *,
+        allow_current_state_anchors: bool | None = None,
+    ) -> list[str]:
+        cleaned_query = strip_reply_chain_labels(query, max_chars=1000)
+        if allow_current_state_anchors is None:
+            expand_current_state = (
+                self._looks_like_current_state_query(cleaned_query)
+                and not bool(getattr(self, "_active_relevance_only", False))
+                and not bool(getattr(self, "_active_has_target_filter", False))
+            )
+        else:
+            expand_current_state = bool(allow_current_state_anchors)
+        words = re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]{2,}", cleaned_query)
         terms: list[str] = []
         for word in words:
             contextual_word = self._looks_like_contextual_recall_query(word)
@@ -5952,15 +6250,36 @@ class RetrievalEngine:
                     terms.append(term_word)
                 continue
             terms.append(term_word)
-            terms.extend(self._current_state_anchor_terms(term_word))
+            if expand_current_state:
+                terms.extend(self._current_state_anchor_terms(term_word, assume_current_state=True))
         normalized_terms = [
             term
             for term in dict.fromkeys(term.lower() for term in terms if len(term.strip()) >= 2)
             if not self._is_query_scaffold_term(term)
         ]
         normalized_terms.extend(
-            term for term in self._preference_equivalent_terms(query) if term not in normalized_terms
+            term for term in self._preference_equivalent_terms(cleaned_query) if term not in normalized_terms
         )
+        # Preserve explicitly space-delimited single-Han tokens in multi-token
+        # queries (bounded to 4) so keyword lists keep single-char action/object
+        # cues alongside multi-char terms.
+        raw_parts = cleaned_query.split()
+        if len(raw_parts) >= 2:
+            single_han_added = 0
+            for part in raw_parts:
+                tok = re.sub(r"^[\W_]+|[\W_]+$", "", part, flags=re.UNICODE)
+                if len(tok) != 1 or not (0x4E00 <= ord(tok[0]) <= 0x9FFF):
+                    continue
+                if tok in normalized_terms:
+                    continue
+                normalized_terms.append(tok)
+                single_han_added += 1
+                if single_han_added >= 4:
+                    break
+        if not normalized_terms:
+            single_han = clean_text(cleaned_query, 8).strip()
+            if len(single_han) == 1 and 0x4E00 <= ord(single_han[0]) <= 0x9FFF:
+                normalized_terms.append(single_han)
         return normalized_terms[:24]
 
     @staticmethod
@@ -5989,11 +6308,12 @@ class RetrievalEngine:
         exact_phrases = [] if (contextual_recall or temporal_aggregate or current_state) else [phrase for phrase in cjk_phrases if len(phrase) >= 4]
         # Long concrete Chinese phrases should not match by relation/recency alone.
         # Require at least two overlapping fragments unless the whole phrase appears.
+        multi_char_term_count = sum(1 for t in terms if len(t) >= 2)
         min_hits = 1
         if current_state:
             min_hits = 1
         elif temporal_aggregate:
-            min_hits = min(2, max(1, len(terms)))
+            min_hits = min(2, max(1, multi_char_term_count or len(terms)))
         elif contextual_recall:
             # Contextual follow-ups often contain mostly scaffolding words
             # ("之前", "那个", "为什么"). One concrete overlap is enough to
@@ -6002,7 +6322,7 @@ class RetrievalEngine:
             min_hits = 1
         elif exact_phrases:
             min_hits = min(3, max(2, len(exact_phrases[0]) // 3))
-        elif len(terms) >= 4:
+        elif multi_char_term_count >= 4:
             min_hits = 2
         # relax：把剩余分支的 min_hits 统一降到 1（默认关闭时行为与历史版本一致）。
         if self.relax_keyword_min_hits:
@@ -6049,9 +6369,13 @@ class RetrievalEngine:
         question_markers = ("吗", "呢", "了没", "了吗", "没有", "什么", "啥", "怎么样", "如何")
         return any(marker in compact for marker in markers) and any(marker in compact for marker in question_markers)
 
-    @staticmethod
-    def _current_state_anchor_terms(text: str) -> list[str]:
+    @classmethod
+    def _current_state_anchor_terms(cls, text: str, *, assume_current_state: bool = False) -> list[str]:
         compact = re.sub(r"\s+", "", clean_text(text, 1000)).lower()
+        if not compact:
+            return []
+        if not assume_current_state and not cls._looks_like_current_state_query(compact):
+            return []
         terms: list[str] = []
         for meal in ("早餐", "早饭", "午饭", "午餐", "晚饭", "晚餐", "夜宵"):
             if meal in compact:
@@ -6420,6 +6744,9 @@ class RetrievalEngine:
         lifecycle: LifecycleScore | None = None,
         graph_terms: frozenset[str] = frozenset(),
         out_breakdown: dict[str, Any] | None = None,
+        effective_importance: float | None = None,
+        speaker_linked_ids: frozenset[str] = frozenset(),
+        target_filter_active: bool = False,
         _precomputed_haystack: str | None = None,
     ) -> tuple[float, str]:
         haystack = _precomputed_haystack if _precomputed_haystack is not None else self._haystack(memory)
@@ -6510,14 +6837,37 @@ class RetrievalEngine:
         scope_bonus = 0.0
         if memory.session_id and memory.session_id == ctx.session_id:
             scope_bonus += 0.25 * scope_scale
-        if ctx.user_id and ctx.user_id in {memory.subject.id, memory.object.id}:
+        speaker_involved = bool(
+            ctx.user_id
+            and self._memory_involves_user(
+                memory,
+                ctx.user_id,
+                linked_memory_ids=speaker_linked_ids,
+            )
+        )
+        if ctx.user_id and (
+            ctx.user_id in {memory.subject.id, memory.object.id}
+            or speaker_involved
+        ):
             scope_bonus += 0.15 * scope_scale
         if ctx.group_id and ctx.group_id == memory.group_id:
             scope_bonus += 0.15 * scope_scale
         if memory.visibility == "bot_self":
             scope_bonus += 0.08 * scope_scale
+        speaker_affinity_bonus = 0.0
+        if (
+            clean_text(getattr(ctx, "scope", ""), 20).lower() == "group"
+            and ctx.user_id
+            and not target_filter_active
+            and speaker_involved
+        ):
+            speaker_affinity_bonus = 0.18
 
-        age_bonus = self._recency_bonus(memory.occurred_at or memory.created_at)
+        age_bonus = (
+            0.0
+            if bool(getattr(self, "_active_relevance_only", False))
+            else self._recency_bonus(memory.occurred_at or memory.created_at)
+        )
         persona_bonus = self._persona_relevance_bonus(memory, profile)
         dynamics_bonus = self._persona_dynamics_bonus(memory, profile)
         effective_route_families = route_families
@@ -6585,15 +6935,26 @@ class RetrievalEngine:
                 time_window_fit_bonus = 0.25
             else:
                 time_window_fit_bonus = 0.45
-        if strong_query_evidence:
-            importance_weight = 0.55
-        elif time_window_active and in_time_window:
-            importance_weight = 0.35
+        if effective_importance is not None:
+            scored_importance = effective_importance
+            if strong_query_evidence:
+                importance_weight = 0.30
+            elif time_window_active and in_time_window:
+                importance_weight = 0.25
+            else:
+                importance_weight = 0.22
         else:
-            importance_weight = 0.28
+            scored_importance = memory.importance
+            if strong_query_evidence:
+                importance_weight = 0.55
+            elif time_window_active and in_time_window:
+                importance_weight = 0.35
+            else:
+                importance_weight = 0.28
         base_prior = (
             scope_bonus
-            + memory.importance * importance_weight
+            + speaker_affinity_bonus
+            + scored_importance * importance_weight
             + memory.confidence * 0.25
             + persona_bonus
             + dynamics_bonus
@@ -6657,7 +7018,8 @@ class RetrievalEngine:
             f"decay={lifecycle.decay_factor:.3f};salience={lifecycle.salience:.2f};"
             f"reinforcement={lifecycle.reinforcement:.2f};{lifecycle.reason}"
             f"routes={'+'.join(sorted(route_families)) or '-'};route_bonus={agreement_bonus:.2f};"
-            f"tw_fit={time_window_fit_bonus:.2f};intent={intent_profile.kind};person={person_bonus:.2f}"
+            f"tw_fit={time_window_fit_bonus:.2f};intent={intent_profile.kind};person={person_bonus:.2f};"
+            f"speaker_aff={speaker_affinity_bonus:.2f}"
             f"{source_reason}"
         )
 

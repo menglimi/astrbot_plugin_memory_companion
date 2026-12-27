@@ -5379,7 +5379,7 @@ class MemoryStore(SummaryBatchStore):
             links.append((subject_id, "subject", ""))
             subject_users.add(subject_id)
 
-        if scope == "group" and memory_type == "conversation_summary":
+        if scope == "group" and memory_type in {"conversation_summary", "self_action"}:
             bot_skip = set(self._MPL_SKIP_USER_IDS)
             if bot_id:
                 bot_skip.add(bot_id)
@@ -5396,6 +5396,10 @@ class MemoryStore(SummaryBatchStore):
             single_part = clean_text(metadata.get("participant_user_id"), 120)
             if single_part and single_part not in bot_skip and single_part not in raw_participants:
                 raw_participants.append(single_part)
+            if memory_type == "self_action":
+                single_source_event = clean_text(metadata.get("source_event_id"), 160)
+                if single_source_event and not isinstance(metadata.get("source_event_ids"), list):
+                    source_event_ids = list(source_event_ids or ()) + [single_source_event]
 
             traced_facts = metadata.get("key_facts_with_refs")
             if not isinstance(traced_facts, list):
@@ -23385,21 +23389,27 @@ class MemoryStore(SummaryBatchStore):
         if not branches:
             return []
         bounded_limit = max(1, int(limit or 1))
+        recency_limit = bounded_limit // 2
         base_where = f"lifecycle != 'archived' AND {self._recallable_memory_sql()}"
         if not include_pending:
             base_where += " AND review_status != 'pending'"
         time_sql = _memory_time_sql(include_updated=True)
-        order_by = f"importance DESC, {time_sql} DESC"
+        explicit_prefix = ""
         order_params: list[Any] = []
         if subject_person_id:
-            order_by = (
+            explicit_prefix = (
                 "CASE WHEN subject_person_id=? AND identity_assurance='explicit_linked' "
-                "THEN 0 ELSE 1 END, " + order_by
+                "THEN 0 ELSE 1 END, "
             )
             order_params.append(subject_person_id)
+        recency_order_by = f"{explicit_prefix}{time_sql} DESC, importance DESC"
+        importance_order_by = f"{explicit_prefix}importance DESC, {time_sql} DESC"
 
-        by_id: dict[str, Any] = {}
-        non_empty_branches: list[list[Any]] = []
+        # Dual-slice current-window pool: 50% recency (floor(N/2)) UNION 50% importance
+        # (ceil(N/2) + overlap backfill) so historical importance-calibration drift can
+        # never starve recent memories out of the current window.
+        recency_by_id: dict[str, Any] = {}
+        importance_by_id: dict[str, Any] = {}
         select_cols = (
             "id, updated_at, importance, occurred_at, created_at, reinforcement_score, "
             "injection_count, last_injected_at, last_accessed_at, access_count, "
@@ -23409,42 +23419,80 @@ class MemoryStore(SummaryBatchStore):
             else f"*, ({time_sql}) AS _cw_sort_time"
         )
         for branch_where, branch_params in branches:
-            rows = conn.execute(
+            if recency_limit > 0:
+                rec_rows = conn.execute(
+                    f"""
+                    SELECT {select_cols}
+                    FROM memories
+                    WHERE {base_where} AND {branch_where}
+                    ORDER BY {recency_order_by}
+                    LIMIT ?
+                    """,
+                    [*branch_params, *order_params, recency_limit],
+                ).fetchall()
+                for row in rec_rows:
+                    row_id = str(row["id"])
+                    if row_id not in recency_by_id:
+                        recency_by_id[row_id] = row
+            imp_rows = conn.execute(
                 f"""
                 SELECT {select_cols}
                 FROM memories
                 WHERE {base_where} AND {branch_where}
-                ORDER BY {order_by}
+                ORDER BY {importance_order_by}
                 LIMIT ?
                 """,
                 [*branch_params, *order_params, bounded_limit],
             ).fetchall()
-            if not rows:
-                continue
-            non_empty_branches.append(rows)
-            for row in rows:
+            for row in imp_rows:
                 row_id = str(row["id"])
-                if row_id not in by_id:
-                    by_id[row_id] = row
-        if not by_id:
+                if row_id not in importance_by_id:
+                    importance_by_id[row_id] = row
+        if not recency_by_id and not importance_by_id:
             return []
-        if len(non_empty_branches) == 1:
-            return non_empty_branches[0][:bounded_limit]
-        merged = list(by_id.values())
-        merged.sort(
-            key=lambda row: (
+
+        def _explicit_prio(row: Any) -> int:
+            return (
                 0
                 if (
                     subject_person_id
                     and row["subject_person_id"] == subject_person_id
                     and row["identity_assurance"] == "explicit_linked"
                 )
-                else 1,
+                else 1
+            )
+
+        recency_sorted = sorted(
+            recency_by_id.values(),
+            key=lambda row: (
+                _explicit_prio(row),
+                -float(row["_cw_sort_time"] if row["_cw_sort_time"] is not None else 0.0),
+                -float(row["importance"] if row["importance"] is not None else 0.0),
+            ),
+        )[:recency_limit]
+        importance_sorted = sorted(
+            importance_by_id.values(),
+            key=lambda row: (
+                _explicit_prio(row),
                 -float(row["importance"] if row["importance"] is not None else 0.0),
                 -float(row["_cw_sort_time"] if row["_cw_sort_time"] is not None else 0.0),
-            )
+            ),
         )
-        return merged[:bounded_limit]
+        selected: list[Any] = []
+        seen_ids: set[str] = set()
+        for row in recency_sorted:
+            row_id = str(row["id"])
+            if row_id not in seen_ids:
+                seen_ids.add(row_id)
+                selected.append(row)
+        for row in importance_sorted:
+            if len(selected) >= bounded_limit:
+                break
+            row_id = str(row["id"])
+            if row_id not in seen_ids:
+                seen_ids.add(row_id)
+                selected.append(row)
+        return selected[:bounded_limit]
 
     async def list_time_window_candidate_memories(
         self,
@@ -23983,6 +24031,74 @@ class MemoryStore(SummaryBatchStore):
             ).fetchall()
             return [clean_text(row[0], 120) for row in rows if clean_text(row[0], 120)]
 
+    async def list_group_any_person_linked_memory_ids(
+        self,
+        *,
+        allowed_group_ids: list[str] | tuple[str, ...] = (),
+        allow_all_groups: bool = False,
+        denied_group_ids: list[str] | tuple[str, ...] = (),
+        target_group_id: str = "",
+        bot_id: str = "",
+        limit: int = 12000,
+    ) -> list[str]:
+        """Return group memory IDs that already carry structured ``memory_person_links``."""
+        return await self._run_sync(
+            self._list_group_any_person_linked_memory_ids_sync,
+            tuple(allowed_group_ids or ()),
+            bool(allow_all_groups),
+            tuple(denied_group_ids or ()),
+            clean_text(target_group_id, 160),
+            clean_text(bot_id, 120),
+            max(1, min(20000, int(limit or 12000))),
+        )
+
+    def _list_group_any_person_linked_memory_ids_sync(
+        self,
+        allowed_group_ids: tuple[str, ...],
+        allow_all_groups: bool,
+        denied_group_ids: tuple[str, ...],
+        target_group_id: str,
+        bot_id: str,
+        limit: int,
+    ) -> list[str]:
+        allowed_groups = [gid for raw in allowed_group_ids if (gid := clean_text(raw, 160))]
+        denied_groups = [gid for raw in denied_group_ids if (gid := clean_text(raw, 160))]
+        with self._read_conn_sync() as conn:
+            if not self._table_exists_sync("memory_person_links", conn=conn):
+                return []
+            clauses = [
+                "(mpl.scope = 'group' OR mpl.group_id != '')",
+            ]
+            params: list[Any] = []
+            if bot_id and bot_id != "self":
+                clauses.append("COALESCE(mpl.bot_id, '') IN ('', 'self', ?)")
+                params.append(bot_id)
+            if target_group_id:
+                clauses.append("mpl.group_id = ?")
+                params.append(target_group_id)
+            elif not allow_all_groups:
+                if not allowed_groups:
+                    return []
+                marks = ",".join("?" for _ in allowed_groups)
+                clauses.append(f"mpl.group_id IN ({marks})")
+                params.extend(allowed_groups)
+            if denied_groups:
+                marks = ",".join("?" for _ in denied_groups)
+                clauses.append(f"COALESCE(mpl.group_id, '') NOT IN ({marks})")
+                params.extend(denied_groups)
+            rows = conn.execute(
+                f"""
+                SELECT mpl.memory_id
+                FROM memory_person_links mpl
+                WHERE {' AND '.join(clauses)}
+                GROUP BY mpl.memory_id
+                ORDER BY MAX(mpl.occurred_at) DESC, mpl.memory_id DESC
+                LIMIT ?
+                """,
+                params + [limit],
+            ).fetchall()
+            return [clean_text(row[0], 120) for row in rows if clean_text(row[0], 120)]
+
     async def count_unsummarized_private_timeline(
         self,
         *,
@@ -24077,7 +24193,7 @@ class MemoryStore(SummaryBatchStore):
         allow_group = bool(target_filter.get("allow_group", True))
         if not allow_private and not allow_group:
             return []
-        bounded_limit = max(1, min(1200, int(target_filter.get("limit", 600) or 600)))
+        bounded_limit = max(1, min(10000, int(target_filter.get("limit", 600) or 600)))
         base_where = f"lifecycle != 'archived' AND {self._recallable_memory_sql()}"
         if not include_pending:
             base_where += " AND review_status != 'pending'"
@@ -24119,9 +24235,21 @@ class MemoryStore(SummaryBatchStore):
             "session_id LIKE ? ESCAPE '\\'",
         ]
         match_params: list[Any] = [user_id, user_id, f"%:{escaped_uid}"]
-        if allow_group and self._table_exists_sync("memory_person_links", conn=conn):
+        has_mpl = self._table_exists_sync("memory_person_links", conn=conn)
+        if allow_group and has_mpl:
             match_clauses.append(
                 "id IN (SELECT memory_id FROM memory_person_links WHERE user_id = ?)"
+            )
+            match_params.append(user_id)
+            match_clauses.append(
+                "(memory_type = 'self_action' AND json_valid(metadata) "
+                "AND COALESCE(json_extract(metadata, '$.source_summary_id'), '') != '' "
+                "AND EXISTS (SELECT 1 FROM memory_person_links mpl_sa "
+                "WHERE mpl_sa.user_id = ? AND ("
+                "mpl_sa.memory_id = json_extract(metadata, '$.source_summary_id') "
+                "OR substr(mpl_sa.memory_id, 1, length(json_extract(metadata, '$.source_summary_id')) + 1) "
+                "= json_extract(metadata, '$.source_summary_id') || ':'"
+                ")))"
             )
             match_params.append(user_id)
 
@@ -24136,11 +24264,18 @@ class MemoryStore(SummaryBatchStore):
                 if len(cleaned) >= 2 and cleaned not in name_terms:
                     name_terms.append(cleaned)
         if allow_group and name_terms:
+            # Link-first attribution: only allow alias substring fallback on legacy
+            # unlinked conversation summaries that have no memory_person_links rows.
+            unlinked_guard = (
+                " AND NOT EXISTS (SELECT 1 FROM memory_person_links mpl_any WHERE mpl_any.memory_id = memories.id)"
+                if has_mpl
+                else ""
+            )
             for term in name_terms[:8]:
                 escaped_name = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                 match_clauses.append(
                     "(memory_type = 'conversation_summary' AND (scope = 'group' OR visibility = 'group_public') "
-                    "AND content LIKE ? ESCAPE '\\')"
+                    f"AND content LIKE ? ESCAPE '\\'{unlinked_guard})"
                 )
                 match_params.append(f"%{escaped_name}%")
 
@@ -24154,6 +24289,65 @@ class MemoryStore(SummaryBatchStore):
             LIMIT ?
             """,
             params + match_params + [bounded_limit],
+        ).fetchall()
+
+    def _group_speaker_candidate_rows(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        group_id: str,
+        user_id: str,
+        session_id: str = "",
+        bot_id: str = "",
+        limit: int = 280,
+        include_pending: bool = False,
+        strict_session_only: bool = False,
+        admin_read_all: bool = False,
+    ) -> list[Any]:
+        """Load a bounded recency-ordered slice of current-group memories linked to the current speaker."""
+        group_id = clean_text(group_id, 120)
+        user_id = clean_text(user_id, 120)
+        if not group_id or not user_id:
+            return []
+        if not self._table_exists_sync("memory_person_links", conn=conn):
+            return []
+        bounded_limit = max(1, min(300, int(limit or 280)))
+        clauses = [
+            "m.scope = 'group'",
+            "m.group_id = ?",
+            "m.lifecycle != 'archived'",
+            f"({self._recallable_memory_sql('m')})",
+            "m.review_status != 'rejected'",
+            "COALESCE(m.validity_status, 'active') NOT IN ('archived', 'deleted', 'superseded', 'expired', 'quarantined')",
+        ]
+        params: list[Any] = [user_id, group_id, group_id]
+        if not include_pending:
+            clauses.append("m.review_status != 'pending'")
+        norm_session = clean_text(session_id, 200)
+        if strict_session_only and norm_session:
+            clauses.append("m.session_id = ?")
+            params.append(norm_session)
+        norm_bot = clean_text(bot_id, 120)
+        if not admin_read_all and norm_bot and norm_bot.casefold() not in {"self", "bot", "bot_self"}:
+            clauses.append("COALESCE(m.owner_bot_id, '') IN ('', 'self', ?)")
+            params.append(norm_bot)
+        time_sql = _memory_time_sql("m", include_updated=True)
+        return conn.execute(
+            f"""
+            WITH speaker_mids AS (
+                SELECT DISTINCT mpl.memory_id
+                FROM memory_person_links mpl
+                WHERE mpl.user_id = ?
+                  AND (mpl.group_id = ? OR mpl.group_id = '')
+            )
+            SELECT m.*
+            FROM speaker_mids s
+            JOIN memories m ON m.id = s.memory_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY {time_sql} DESC
+            LIMIT ?
+            """,
+            params + [bounded_limit],
         ).fetchall()
 
     async def list_target_person_candidate_memories(
@@ -24576,6 +24770,24 @@ class MemoryStore(SummaryBatchStore):
                 if target_filter
                 else []
             )
+            speaker_rows: list[Any] = []
+            if (
+                not target_filter
+                and cw_scope.lower() == "group"
+                and cw_user
+                and cw_group
+            ):
+                speaker_rows = self._group_speaker_candidate_rows(
+                    conn,
+                    group_id=cw_group,
+                    user_id=cw_user,
+                    session_id=cw_session,
+                    bot_id=clean_text(current_window.get("bot_id", ""), 120),
+                    limit=min(300, max(250, cw_limit // 2 if cw_limit > 0 else 280)),
+                    include_pending=include_pending,
+                    strict_session_only=bool(current_window.get("strict_session_only", False)),
+                    admin_read_all=cw_admin,
+                )
             if use_light_projection:
                 if cached_ranked is None:
                     ranked_candidates = self._hydrate_light_rows_from_cache_sync(
@@ -24637,6 +24849,9 @@ class MemoryStore(SummaryBatchStore):
             ],
             "target_person_candidates": [
                 self._cached_from_row_light(row, revision=bundle_revision, copy=False) for row in target_rows
+            ],
+            "speaker_candidates": [
+                self._cached_from_row_light(row, revision=bundle_revision, copy=False) for row in speaker_rows
             ],
         }
         parsed["_timing"] = {

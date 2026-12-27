@@ -5,7 +5,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .models import SessionContext, clean_text, json_loads
-from .reply_chain import ReplyChainResolver
+from .reply_chain import (
+    ReplyChainResolver,
+    is_diagnostic_quote,
+    split_primary_and_reply_text,
+    strip_reply_chain_labels,
+)
 
 
 @dataclass(slots=True)
@@ -13,6 +18,7 @@ class RetrievalIntent:
     """Structured query hints collected before memory retrieval."""
 
     query: str = ""
+    reply_context: str = ""
     source: str = "message"
     topic: str = ""
     intent: str = ""
@@ -98,15 +104,29 @@ class RetrievalIntentBuilder:
         explicit_query: str = "",
         query_mode: str = "",
     ) -> RetrievalIntent:
-        message_query = clean_text(
+        raw_message_query = clean_text(
             explicit_query
             or ctx.message_text
             or clean_text(getattr(req, "prompt", "") if req is not None else "", 1200),
-            1200,
+            1400,
         )
-        reply_chain_context = self.reply_chain.cached_context_for_event(event, max_chars=520)
-        if reply_chain_context:
-            message_query = clean_text(f"{message_query} {reply_chain_context}", 1400)
+        message_query, inline_reply_context = split_primary_and_reply_text(
+            raw_message_query,
+            primary_max_chars=1200,
+            reply_max_chars=520,
+        )
+        event_reply_context = self.reply_chain.clean_context_for_event(event, max_chars=520)
+        reply_parts: list[str] = []
+        for candidate in (event_reply_context, inline_reply_context):
+            cleaned_part = strip_reply_chain_labels(candidate, max_chars=520)
+            if cleaned_part and cleaned_part not in reply_parts:
+                reply_parts.append(cleaned_part)
+        reply_context = clean_text("；".join(reply_parts), 520)
+        # Keep the user's primary utterance cleanly separated from quoted reply context
+        # so reply boilerplate / unrelated quotes never flood Stage-1 FTS5 BM25.
+        # Only fall back to non-diagnostic reply_context when the user sent no text at all.
+        if not message_query and reply_context and not is_diagnostic_quote(reply_context):
+            message_query = clean_text(reply_context, 220)
         normalized_mode = self._normalize_query_mode(query_mode)
         parse_companion = normalized_mode in {"guarded_companion", "companion_augmented"}
         payloads = self._context_payloads(event) if parse_companion else []
@@ -168,6 +188,7 @@ class RetrievalIntentBuilder:
         source = "companion" if companion_used else "message"
         return RetrievalIntent(
             query=query,
+            reply_context=reply_context,
             source=source,
             topic=topic,
             intent=intent,

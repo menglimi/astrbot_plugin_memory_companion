@@ -8800,6 +8800,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         target_filter: Any = None,
         recall_depth: str = "normal",
         recent_turns: list[str] | tuple[str, ...] | None = None,
+        reply_context: str = "",
     ) -> SlotSearchOutcome:
         ctx = self._normalized_session_context(ctx)
         depth = clean_text(recall_depth, 24).lower()
@@ -8855,6 +8856,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 digest_size=8,
             ).hexdigest()
             cache_key = f"{cache_key}:mtw={turns_digest}"
+        if reply_context:
+            reply_digest = hashlib.blake2b(
+                str(reply_context).encode("utf-8", errors="ignore"),
+                digest_size=8,
+            ).hexdigest()
+            cache_key = f"{cache_key}:rc={reply_digest}"
         cached = self._get_retrieval_cache(cache_key)
         if isinstance(cached, dict):
             results = deepcopy(cached.get("results") or [])
@@ -8910,6 +8917,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             }
             if recent_turns:
                 diag_kwargs["recent_turns"] = recent_turns
+            if reply_context:
+                diag_kwargs["reply_context"] = reply_context
             results, blocked = await engine.search_with_diagnostics(
                 query,
                 ctx,
@@ -8959,6 +8968,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             slot_kwargs["association_policy"] = association_policy
         if recent_turns:
             slot_kwargs["recent_turns"] = recent_turns
+        if reply_context:
+            slot_kwargs["reply_context"] = reply_context
         results, blocked, slot_map = await engine.search_by_slots(
             query,
             ctx,
@@ -9011,6 +9022,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         target_filter: Any = None,
         recall_depth: str = "normal",
         recent_turns: list[str] | tuple[str, ...] | None = None,
+        reply_context: str = "",
     ):
         outcome = await self.search_context_slots_with_trace(
             query,
@@ -9021,6 +9033,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             target_filter=target_filter,
             recall_depth=recall_depth,
             recent_turns=recent_turns,
+            reply_context=reply_context,
         )
         return outcome.results, outcome.blocked, outcome.slot_map
 
@@ -16396,8 +16409,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 break
         if ctx.scope == "group":
             target = EntityRef(kind="group", id=ctx.group_id, name=ctx.group_name, role="group")
+            self_exp_participants = self._verified_group_turn_participant_ids(
+                ctx, rows, [], bot_id=current_bot_id
+            )
         else:
             target = EntityRef(kind="user", id=ctx.user_id, name=ctx.user_name, role="user")
+            self_exp_participants = []
         record = MemoryRecord(
             id=self.stable_id("self_experience", ctx.session_id, summary_memory_id, text),
             memory_type="self_action",
@@ -16423,6 +16440,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "owner_bot_id": current_bot_id,
                 "persona_id": clean_text(ctx.persona_id, 96),
                 "origin_scope": ctx.scope,
+                **({"participant_user_ids": self_exp_participants} if self_exp_participants else {}),
             },
             occurred_at=occurred_at,
             source_plugin="memory_companion",
@@ -16439,6 +16457,80 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 exc,
             )
             return 0
+
+    @staticmethod
+    def _verified_group_turn_participant_ids(
+        ctx: SessionContext,
+        rows: list[dict[str, Any]],
+        bot_event_ids: list[str],
+        *,
+        bot_id: str = "",
+    ) -> list[str]:
+        """Identify verified group user IDs directly referenced by bot response turn(s)."""
+        if ctx.scope != "group" or not rows:
+            return []
+        skip_ids = {"", "self", "unknown", "bot", clean_text(bot_id, 120)}
+        target_eids = {clean_text(eid, 160) for eid in (bot_event_ids or ()) if clean_text(eid, 160)}
+        found: list[str] = []
+
+        def _add(raw_uid: Any) -> bool:
+            uid = clean_text(raw_uid, 120)
+            if not uid or uid in skip_ids:
+                return False
+            if uid not in found:
+                found.append(uid)
+            return True
+
+        msg_id_to_uid: dict[str, str] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if clean_text(row.get("event_type"), 40).lower() != "user_message":
+                continue
+            uid = clean_text(row.get("subject_id"), 120)
+            if not uid or uid in skip_ids:
+                continue
+            meta = row.get("metadata")
+            if isinstance(meta, str):
+                meta = json_loads(meta, {})
+            mid = clean_text(
+                row.get("message_id") or (meta.get("message_id") if isinstance(meta, dict) else ""),
+                120,
+            )
+            if mid:
+                msg_id_to_uid[mid] = uid
+
+        for idx, row in enumerate(rows):
+            if not isinstance(row, dict):
+                continue
+            eid = clean_text(row.get("id"), 160)
+            if target_eids and eid not in target_eids:
+                continue
+            if not target_eids and clean_text(row.get("event_type"), 40).lower() != "bot_response":
+                continue
+            matched_explicit = False
+            meta = row.get("metadata")
+            if isinstance(meta, str):
+                meta = json_loads(meta, {})
+            if isinstance(meta, dict):
+                for key in ("target_user_id", "reply_to_user_id", "participant_user_id"):
+                    if _add(meta.get(key)):
+                        matched_explicit = True
+                rc_ids = meta.get("reply_chain_message_ids")
+                if isinstance(rc_ids, list):
+                    for rc_mid in rc_ids:
+                        uid = msg_id_to_uid.get(clean_text(rc_mid, 120), "")
+                        if uid and _add(uid):
+                            matched_explicit = True
+            if not matched_explicit:
+                for back in range(idx - 1, -1, -1):
+                    prev = rows[back]
+                    if not isinstance(prev, dict):
+                        continue
+                    if clean_text(prev.get("event_type"), 40).lower() == "user_message":
+                        _add(prev.get("subject_id"))
+                        break
+        return found[:8]
 
     async def _record_verified_group_bot_self_facts(
         self,
@@ -16483,6 +16575,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             evidence = clean_text(source_row.get("content"), 700)
             if not evidence or not self.summarizer._bot_self_fact_supported_by_evidence(fact, evidence):
                 continue
+            fact_participants = self._verified_group_turn_participant_ids(
+                ctx, rows, [event_id], bot_id=current_bot_id
+            )
             record = MemoryRecord(
                 id=self.stable_id("group_bot_self_fact", ctx.session_id, event_id, kind, fact),
                 memory_type=memory_type,
@@ -16515,6 +16610,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     "group_origin": ctx.group_id,
                     "fact_kind": kind,
                     "owner_bot_id": current_bot_id,
+                    **({"participant_user_ids": fact_participants} if fact_participants else {}),
                     **(
                         {
                             "transient_tool_failure": True,
@@ -24341,6 +24437,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 effective_top_k,
                 time_intent=None,
                 recent_turns=mtw_turns or None,
+                reply_context=getattr(intent, "reply_context", "") or "",
             )
             results = search_outcome.results
             blocked = list(search_outcome.blocked)
@@ -25665,6 +25762,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             time_intent=None,
                             recall_depth=recall_depth,
                             recent_turns=mtw_turns or None,
+                            reply_context=getattr(intent, "reply_context", "") or "",
                         ),
                         stage_timer,
                         "retrieve",

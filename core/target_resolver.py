@@ -30,6 +30,12 @@ _USER_ID_METADATA_KEYS = (
 )
 _USER_LIST_METADATA_KEYS = (
     "participant_user_ids",
+    "participants",
+    "speaker_ids",
+    "user_ids",
+)
+_STRUCTURED_USER_LIST_KEYS = (
+    "participant_user_ids",
     "speaker_ids",
     "user_ids",
 )
@@ -66,6 +72,7 @@ class TargetRecallFilter:
     raw_query_target: str = ""
     aliases: tuple[str, ...] = ()
     linked_memory_ids: frozenset[str] = frozenset()
+    other_linked_memory_ids: frozenset[str] = frozenset()
     target_group_id: str = ""
     target_group_name: str = ""
     explicit_group_acl: bool = False
@@ -226,9 +233,36 @@ class TargetRecallFilter:
             items = metadata.get(key)
             if isinstance(items, (list, tuple, set)) and any(_uid_match(item) for item in items):
                 return True
+
+        mem_type = clean_text(getattr(memory, "memory_type", ""), 60)
+        has_structured_participants = bool(
+            (mem_id and self.other_linked_memory_ids and mem_id in self.other_linked_memory_ids)
+            or any(
+                clean_text(metadata.get(k), 160) not in {"", "self", "unknown"}
+                for k in _USER_ID_METADATA_KEYS
+            )
+            or any(
+                isinstance(metadata.get(k), (list, tuple, set))
+                and any(clean_text(item, 160) not in {"", "self", "unknown"} for item in metadata.get(k))
+                for k in _STRUCTURED_USER_LIST_KEYS
+            )
+        )
+
+        # Authorized group self_action records that predate direct person-link writes
+        # inherit linkage from their verified parent group summary (exact or :segN).
+        if mem_type == "self_action" and not has_structured_participants and self.linked_memory_ids:
+            src_summary_id = clean_text(metadata.get("source_summary_id"), 120)
+            if src_summary_id:
+                if src_summary_id in self.linked_memory_ids:
+                    return True
+                seg_prefix = src_summary_id + ":"
+                if any(lid.startswith(seg_prefix) for lid in self.linked_memory_ids):
+                    return True
+
         # Group-level conversation summaries store subject=bot/group; allow a literal
-        # display-name or known-alias mention match inside authorized group summaries only.
-        if clean_text(getattr(memory, "memory_type", ""), 60) == "conversation_summary":
+        # display-name or known-alias mention match ONLY on legacy unlinked summaries
+        # that carry neither structured participant IDs nor memory_person_links rows.
+        if mem_type == "conversation_summary" and not has_structured_participants:
             content_fold = clean_text(getattr(memory, "content", ""), 4000).casefold()
             if content_fold:
                 for name in (self.display_name, *self.aliases):
@@ -768,6 +802,7 @@ async def resolve_authorized_target_person(
             alias_pool.append(cleaned)
 
     linked_memory_ids: frozenset[str] = frozenset()
+    other_linked_memory_ids: frozenset[str] = frozenset()
     link_loader = getattr(store, "list_target_person_linked_memory_ids", None)
     if can_group and callable(link_loader):
         try:
@@ -783,6 +818,21 @@ async def resolve_authorized_target_person(
             )
         except Exception:
             linked_memory_ids = frozenset()
+    any_link_loader = getattr(store, "list_group_any_person_linked_memory_ids", None)
+    if can_group and callable(any_link_loader):
+        try:
+            any_linked = frozenset(
+                await any_link_loader(
+                    allowed_group_ids=sorted(allowed_groups),
+                    allow_all_groups=filter_allow_all_groups,
+                    denied_group_ids=sorted(denied_groups),
+                    target_group_id=pinned_group_id,
+                    bot_id=clean_text(ctx.bot_id, 120),
+                )
+            )
+            other_linked_memory_ids = any_linked - linked_memory_ids
+        except Exception:
+            other_linked_memory_ids = frozenset()
 
     tier_labels = {1: "user_id", 2: "display_name", 3: "alias", 4: "substring"}
     return TargetResolution(
@@ -801,6 +851,7 @@ async def resolve_authorized_target_person(
             raw_query_target=needle,
             aliases=tuple(alias_pool[:16]),
             linked_memory_ids=linked_memory_ids,
+            other_linked_memory_ids=other_linked_memory_ids,
             target_group_id=pinned_group_id,
             target_group_name=pinned_group_name,
             explicit_group_acl=bool(
