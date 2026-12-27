@@ -103,6 +103,7 @@ from .portrait import (
     escalate_memory_sensitivity,
     escalate_portrait_sensitivity,
 )
+from .companion_identity import COMPANION_PLUGIN, qq_chat_identity
 from .profile_quality import normalize_profile_value, profile_quality_decision
 from .portrait_namespace import portrait_scope_kind, portrait_scope_persona
 from .sensitive_data import redact_sensitive_text, redact_sensitive_value
@@ -31306,6 +31307,26 @@ class MemoryStore(SummaryBatchStore):
                     resolved_persona = next(iter(global_personas))
 
         return {"bot_id": resolved_bot, "persona_id": resolved_persona}
+
+    async def qq_companion_identity(self, record: MemoryRecord, source: str) -> tuple[str, str]:
+        return await self._run_recoverable_database_operation(self._qq_companion_identity_sync, record, source)
+
+    def _qq_companion_identity_sync(self, record: MemoryRecord, source: str) -> tuple[str, str]:
+        with self._read_conn_sync() as conn:
+            # Retries use the original route until the clinic moves both copies together.
+            prior = conn.execute(
+                """
+                SELECT owner_bot_id, platform, CASE WHEN json_valid(metadata)
+                    THEN json_extract(metadata, '$.companion_original_bot_id') END AS original_bot_id
+                FROM memories
+                WHERE id = ? AND session_id = ? AND scope = 'private' AND object_id = ?
+                  AND source_plugin = ? AND memory_type = ?
+                """,
+                (record.id, record.session_id, record.object.id, COMPANION_PLUGIN, record.memory_type),
+            ).fetchone()
+            if prior and source in {prior["owner_bot_id"], prior["original_bot_id"]}:
+                return prior["owner_bot_id"], prior["platform"]
+            return qq_chat_identity(conn, record.session_id, source)
 
     async def owner_bot_counts(self) -> dict[str, int]:
         return await self._run_recoverable_database_operation(self._owner_bot_counts_sync)

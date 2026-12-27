@@ -80,6 +80,11 @@ from .bot_personal_dto import (
     build_bot_personal_archive,
     sanitize_bot_personal_value,
 )
+from .companion_identity import (
+    COMPANION_PLUGIN,
+    qq_companion_source,
+    set_companion_owner,
+)
 from .profile_api import build_profile_result
 from .profile_quality import apply_write_salience_gate
 from .chat_import import HistoricalChatImporter
@@ -6747,14 +6752,23 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             self._schedule_source_semantic_maintenance(scope_ctx, event_id)
         return event_id
 
-    def _apply_companion_bot_alias(self, record: MemoryRecord) -> None:
-        """Resolve an explicitly configured V2 owner before writing either copy."""
-        if record.source_plugin != "astrbot_plugin_private_companion":
+    async def _apply_companion_bot_alias(self, record: MemoryRecord) -> str | None:
+        """Resolve V2 ownership and return the verified UMO instance if it differs from platform."""
+        if record.source_plugin != COMPANION_PLUGIN:
             return
         aliases = json_loads(self.config.str("identity.companion_bot_aliases", "{}"), {})
         instance = record.session_id.partition(":")[0] if ":" in record.session_id else record.platform
         mapping = aliases.get(instance) if instance and isinstance(aliases, dict) else None
-        if not isinstance(mapping, dict) or not mapping:
+        mapping = mapping if isinstance(mapping, dict) else {}
+        source = qq_companion_source(record)
+        if source:
+            owner, platform = await self.store.qq_companion_identity(record, source)
+            if owner and mapping.get(source, owner) == owner and record.platform in {instance, platform}:
+                if owner != source:
+                    set_companion_owner(record, source, owner, platform=platform)
+                    return instance
+                return
+        if not mapping:
             return
 
         metadata = record.metadata
@@ -6779,12 +6793,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         recognized = {source, target, instance}
         if any(owner not in recognized and owner.casefold() not in placeholders for owner in owners):
             return
-        metadata["companion_original_bot_id"] = source
-        metadata["owner_bot_id"] = target
-        metadata["bot_id"] = target
-        record.owner_bot_id = target
-        if record.subject.kind == "bot":
-            record.subject = replace(record.subject, id=target)
+        set_companion_owner(record, source, target)
 
     async def record_external_event(self, **kwargs: Any) -> str:
         if not self.config.bool("private_companion_bridge.accept_external_records", True):
@@ -6792,7 +6801,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
         explicit_id = clean_text(kwargs.pop("memory_id", "") or kwargs.pop("id", ""), 120)
         record = self.classifier.external_record(**kwargs)
-        self._apply_companion_bot_alias(record)
         if explicit_id:
             record.id = explicit_id
         elif not record.id:
@@ -6801,6 +6809,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 kwargs.get("session_id", ""),
                 kwargs.get("content", ""),
             )
+        routing_platform = await self._apply_companion_bot_alias(record)
         self.importance.calibrate(record, source="external_bridge")
 
         memory_id = await self.store.insert_memory(record)
@@ -6848,6 +6857,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "memory_id": memory_id,
                 "source_plugin": record.source_plugin,
             }
+            if routing_platform:
+                timeline_meta["companion_original_bot_id"] = rec_meta["companion_original_bot_id"]
             bot_display_name = clean_text(
                 (record.subject.name if record.subject.kind == "bot" else "")
                 or rec_meta.get("bot_name")
@@ -6888,7 +6899,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             is_verified_chat_proactive = (
                 mem_type_lower == "proactive_message"
                 and record.scope in {"private", "group"}
-                and self._is_canonical_chat_umo(record.session_id, record.scope, platform_val)
+                and self._is_canonical_chat_umo(record.session_id, record.scope, routing_platform or platform_val)
                 and bool(
                     platform_val
                     and platform_val.casefold() != "cron"

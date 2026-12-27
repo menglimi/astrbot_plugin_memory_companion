@@ -34,8 +34,14 @@ if "quart" not in sys.modules:
 page_api = importlib.import_module("astrbot_plugin_memory_companion.page_api")
 from astrbot_plugin_memory_companion.core.bridge import MemoryCompanionBridge
 from astrbot_plugin_memory_companion.core.classifier import MemoryClassifier
-from astrbot_plugin_memory_companion.core.companion_linkage import CompanionMemoryLinkage
-from astrbot_plugin_memory_companion.core.config import ConfigView
+from astrbot_plugin_memory_companion.core.companion_linkage import (
+    CompanionMemoryLinkage,
+)
+from astrbot_plugin_memory_companion.core.health_clinic import (
+    PROBE_ONEBOT_ALIAS_CONFLICT,
+    apply_health_clinic_fix,
+    preview_health_clinic_fix,
+)
 from astrbot_plugin_memory_companion.core.identity import (
     normalize_session_context_fields,
     parse_scope_from_session,
@@ -85,6 +91,140 @@ def _make_linkage(service: MemoryCompanionService) -> CompanionMemoryLinkage:
         memory_companion=bridge,
     )
     return CompanionMemoryLinkage(plugin)
+
+
+class QQCompanionOwnerTests(unittest.IsolatedAsyncioTestCase):
+    # V2 derive_bot_id("小屋一号"), from the host's ASCII-escaped account digest.
+    derived = "bot-b91967cf45d2f8e35b3454cb3cb42d53"
+    session = "小屋一号:FriendMessage:user_alpha"
+
+    async def asyncSetUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.service = _make_service(tmp.name, {"retrieval": {"embedding_enabled": False}})
+        self.addAsyncCleanup(self.service.aclose)
+        self.store = self.service.store
+        self.linkage = _make_linkage(self.service)
+
+    async def chat(self, owner="unknown_selfid", platform="qq_official"):
+        return await self.store.add_timeline_event(
+            event_type="user_message", session_id=self.session, scope="private",
+            subject_id="user_alpha", object_id="user_alpha", content="我回来了。",
+            metadata={"platform": platform, "owner_bot_id": owner, "bot_id": owner,
+                      "persona_id": "main", "participant_user_id": "user_alpha"},
+        )
+
+    async def push(self, contact, *, bot=None, session=None):
+        return await self.linkage._write({
+            "kind": "proactive_message", "memory_id": contact, "content": f"主动问候 {contact}",
+            "scope": "private", "session_id": session or self.session, "platform": "小屋一号",
+            "subject": {"kind": "bot", "id": "小屋一号"},
+            "object": {"kind": "user", "id": "user_alpha"},
+            "metadata": {"owner_bot_id": "小屋一号", "bot_id": bot or self.derived,
+                         "contact_id": contact, "user_id": "user_alpha", "persona_id": "main"},
+        })
+
+    async def test_native_chat_and_repeated_pushes_share_summary_and_recall(self):
+        await self.chat()
+        for contact in ("first", "first", "second"):
+            self.assertEqual(contact, await self.push(contact))
+        self.assertEqual({"unknown_selfid": 2}, await self.store.owner_bot_counts())
+        window = await self.store.unsummarized_timeline_window(session_id=self.session, scope="private", limit=10)
+        self.assertEqual(3, window["total"])
+        ctx, error = self.service._summary_context_from_sources(self.session, "private", {}, window["rows"])
+        self.assertEqual("", error)
+        self.assertEqual(("unknown_selfid", "qq_official"), (ctx.bot_id, ctx.platform))
+        memory = await self.store.get_memory("first")
+        self.assertEqual(self.derived, memory.metadata["companion_original_bot_id"])
+        self.assertEqual("unknown_selfid", memory.subject.id)
+        self.assertTrue(VisibilityPolicy().is_visible(memory, ctx)[0])
+        ctx.bot_id = "another-bot"
+        self.assertFalse(VisibilityPolicy().is_visible(memory, ctx)[0])
+        preview = await preview_health_clinic_fix(self.store, PROBE_ONEBOT_ALIAS_CONFLICT)
+        self.assertTrue(preview["already_healthy"])
+
+    async def test_clinic_recovers_already_split_and_pending_pushes_once(self):
+        await self.push("old")
+        await self.push("pending")
+        old = self.store._conn.execute("SELECT id FROM timeline WHERE message_id='old'").fetchone()
+        batch_id = await self.store.create_summary_batch(
+            self.session, "private", [old],
+            {"platform": "小屋一号", "bot_id": self.derived, "owner_bot_id": self.derived,
+             "persona_id": "main", "user_id": "user_alpha"},
+        )
+        await self.chat()
+        await self.push("pending")
+        preview = await preview_health_clinic_fix(self.store, PROBE_ONEBOT_ALIAS_CONFLICT)
+        self.assertEqual(2, preview["counts"]["qq_proactive_memories"])
+        self.assertEqual(0, preview["counts"]["multi_bot_splits"])
+        self.assertEqual({self.derived: 2}, await self.store.owner_bot_counts())
+        result = await apply_health_clinic_fix(self.store, None, PROBE_ONEBOT_ALIAS_CONFLICT)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["backup"])
+        self.assertTrue(result["post_probe"]["healthy"])
+        self.assertEqual({"unknown_selfid": 2}, await self.store.owner_bot_counts())
+        batch = await self.store.summary_batch_context(batch_id)
+        self.assertEqual("unknown_selfid", batch["batch_metadata"]["owner_bot_id"])
+        self.assertEqual("qq_official", batch["batch_metadata"]["platform"])
+        self.assertEqual("unknown_selfid", batch["events"][0]["subject_id"])
+        await self.push("old")
+        await self.push("new")
+        self.assertEqual(4, self.store._conn.execute("SELECT COUNT(*) FROM timeline").fetchone()[0])
+        again = await apply_health_clinic_fix(self.store, None, PROBE_ONEBOT_ALIAS_CONFLICT)
+        self.assertTrue(again["already_healthy"])
+        self.assertIsNone(again["backup"])
+
+    async def test_no_cross_window_guess_or_override_of_explicit_owners(self):
+        await self.chat()
+        await self.push("foreign", bot="bot-foreign")
+        await self.push("other", session="小屋一号:FriendMessage:user_beta")
+        self.assertEqual("bot-foreign", (await self.store.get_memory("foreign")).owner_bot_id)
+        self.assertEqual(self.derived, (await self.store.get_memory("other")).owner_bot_id)
+        await self.chat(owner="real-bot")
+        await self.push("ambiguous")
+        self.assertEqual(self.derived, (await self.store.get_memory("ambiguous")).owner_bot_id)
+        preview = await preview_health_clinic_fix(self.store, PROBE_ONEBOT_ALIAS_CONFLICT)
+        self.assertEqual(0, preview["counts"]["qq_proactive_memories"])
+        self.assertGreaterEqual(preview["counts"]["multi_bot_splits"], 2)
+
+    async def test_configured_owner_wins_for_writes_and_historical_preview(self):
+        await self.push("earlier")
+        await self.chat()
+        self.service.config.raw["identity"] = {
+            "companion_bot_aliases": json_dumps({"小屋一号": {self.derived: "chosen-owner"}})
+        }
+        preview = await preview_health_clinic_fix(
+            self.store, PROBE_ONEBOT_ALIAS_CONFLICT, service=self.service
+        )
+        self.assertEqual(0, preview["counts"]["qq_proactive_memories"])
+        await self.push("manual")
+        self.assertEqual("chosen-owner", (await self.store.get_memory("manual")).owner_bot_id)
+
+    async def test_onebot_shared_experience_requires_the_same_native_login(self):
+        async def share(mid, account):
+            return await self.linkage._write({
+                "kind": "shared_experience", "memory_id": mid, "content": f"一起看的电影 {mid}",
+                "scope": "private", "session_id": self.session, "platform": "小屋一号",
+                "metadata": {"owner_bot_id": account, "bot_id": "bot-" + account,
+                             "user_id": "user_alpha", "persona_id": "main"},
+            })
+
+        await share("early", "123456")
+        await self.chat(owner="123456", platform="aiocqhttp")
+        await self.chat(owner="123456", platform="小屋一号")
+        await share("recent", "123456")
+        preview = await preview_health_clinic_fix(self.store, PROBE_ONEBOT_ALIAS_CONFLICT)
+        self.assertEqual(1, preview["counts"]["qq_shared_experiences"])
+        self.assertEqual(0, preview["counts"]["qq_proactive_memories"])
+        result = await apply_health_clinic_fix(self.store, None, PROBE_ONEBOT_ALIAS_CONFLICT)
+        self.assertTrue(result["post_probe"]["healthy"])
+        for mid in ("early", "recent"):
+            memory = await self.store.get_memory(mid)
+            self.assertEqual("123456", memory.owner_bot_id)
+            self.assertEqual("123456", memory.subject.id)
+            self.assertEqual("aiocqhttp", memory.platform)
+        await share("other", "654321")
+        self.assertEqual("bot-654321", (await self.store.get_memory("other")).owner_bot_id)
 
 
 class Pillar1IngestionContractTests(unittest.IsolatedAsyncioTestCase):

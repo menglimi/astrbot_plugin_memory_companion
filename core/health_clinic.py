@@ -59,6 +59,7 @@ from .clinic_tool_availability import (
     scan_legacy_tool_availability_claims,
     warm_tool_availability_prototype,
 )
+from .companion_identity import apply_qq_companion_repair, plan_qq_companion_repairs
 from .identity import is_cron_system_prompt_text, is_synthetic_bot_id
 from .models import clean_text, json_dumps, json_loads, utc_now
 from .shadow_embedding import (
@@ -445,6 +446,7 @@ def _inspect_onebot_platform_alias_conflict(
     conn: sqlite3.Connection,
     *,
     include_payload: bool = True,
+    service: Any = None,
 ) -> dict[str, Any]:
     has_timeline = _table_exists(conn, "timeline")
     has_batches = _table_exists(conn, "summary_batches")
@@ -491,6 +493,14 @@ def _inspect_onebot_platform_alias_conflict(
             }
             session_buckets[key] = bucket
         return bucket
+
+    qq_repairs = {}
+    if has_timeline and has_batches and has_batch_events and _table_exists(conn, "memories"):
+        get_config = getattr(getattr(service, "config", None), "str", None)
+        aliases = json_loads(get_config("identity.companion_bot_aliases", "{}"), {}) if get_config else {}
+        qq_repairs = plan_qq_companion_repairs(conn, aliases if isinstance(aliases, dict) else {})
+        for sid in qq_repairs:
+            bucket_for(sid, "private")
 
     batch_rows: list[Any] = []
     if has_batches:
@@ -724,7 +734,7 @@ def _inspect_onebot_platform_alias_conflict(
     batch_update_count = 0
     conflict_session_ids: list[str] = []
 
-    for (_sid, _scope), b in sorted(session_buckets.items()):
+    for (sid, scope), b in sorted(session_buckets.items()):
         # 1) Platform alias conflict detection (existing logic)
         counts: Counter[str] = b["platform_counts"]
         observed_platforms = sorted(counts.keys())
@@ -746,7 +756,16 @@ def _inspect_onebot_platform_alias_conflict(
 
         bot_conflict_kind = ""
         canonical_bot = ""
-        if len(all_real_bots) == 1 and (synthetic_total > 0 or b["has_bot_conflict_error"]):
+        repair = qq_repairs.get(sid) if scope == "private" else None
+        if repair and set(all_real_bots) - {repair.source, repair.target}:
+            # Leave ambiguous windows to the existing multi-account isolation path.
+            del qq_repairs[sid]
+            repair = None
+        if repair:
+            bot_conflict_kind = "qq_companion_alias"
+            canonical_bot = repair.target
+            canonical_platform = repair.platform
+        elif len(all_real_bots) == 1 and (synthetic_total > 0 or b["has_bot_conflict_error"]):
             bot_conflict_kind = "synthetic_bot_pollution"
             canonical_bot = all_real_bots[0]
         elif len(unassigned_real_bots) >= 2:
@@ -830,6 +849,9 @@ def _inspect_onebot_platform_alias_conflict(
 
         batches_to_fix: list[tuple[str, str, str, str, str, dict[str, Any]]] = []
         for bid, (plat, state, last_error, meta) in b["batches"].items():
+            if repair and bid in repair.batch_ids:
+                batches_to_fix.append((bid, repair.platform, canonical_bot, state, last_error, meta))
+                continue
             need_plat = has_platform_alias_conflict and (
                 (plat and plat != canonical_platform) or last_error == "platform_conflict"
             )
@@ -852,7 +874,8 @@ def _inspect_onebot_platform_alias_conflict(
         n_batches_to_fix = len(batches_to_fix)
 
         if (
-            n_plat_rows == 0
+            not repair
+            and n_plat_rows == 0
             and n_bot_rows == 0
             and n_cron_discards == 0
             and n_split_batches == 0
@@ -896,6 +919,9 @@ def _inspect_onebot_platform_alias_conflict(
                 "canonical_platform": canonical_platform,
                 "observed_bots": all_real_bots,
                 "canonical_bot": canonical_bot,
+                "qq_proactive_memories": len(repair.proactive_ids) if repair else 0,
+                "qq_shared_experiences": len(repair.memory_ids - repair.proactive_ids) if repair else 0,
+                "qq_companion_events": len(repair.timeline_ids) if repair else 0,
                 "timeline_rows_to_update": n_plat_rows,
                 "bot_rows_to_update": n_bot_rows,
                 "cron_rows_to_discard": n_cron_discards,
@@ -907,6 +933,7 @@ def _inspect_onebot_platform_alias_conflict(
 
     return {
         "sessions": conflicted_sessions,
+        "qq_repairs": qq_repairs,
         "timeline_row_updates": timeline_row_updates,
         "timeline_bot_updates": timeline_bot_updates,
         "timeline_cron_discards": timeline_cron_discards,
@@ -924,6 +951,12 @@ def _inspect_onebot_platform_alias_conflict(
 def _describe_probe1_session_detail(item: dict[str, Any]) -> str:
     parts: list[str] = []
     kinds = item.get("conflict_kinds") or []
+    if "qq_companion_alias" in kinds:
+        parts.append(
+            f"将陪伴小屋的 {item['qq_proactive_memories']} 条主动消息、"
+            f"{item['qq_shared_experiences']} 条共同经历和 {item['qq_companion_events']} 条时间线"
+            f"归回该 QQ 私聊的 {item['canonical_bot']}"
+        )
     if "platform_alias" in kinds:
         parts.append(
             f"平台混用 {', '.join(item['observed_platforms'])} → 统一为 {item['canonical_platform']}"
@@ -948,8 +981,10 @@ def _describe_probe1_session_detail(item: dict[str, Any]) -> str:
     return "；".join(parts) or "检测到会话身份一致性冲突"
 
 
-def _scan_onebot_platform_alias_conflict(conn: sqlite3.Connection) -> tuple[dict[str, Any], dict[str, Any]]:
-    raw = _inspect_onebot_platform_alias_conflict(conn, include_payload=False)
+def _scan_onebot_platform_alias_conflict(
+    conn: sqlite3.Connection, *, service: Any = None
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    raw = _inspect_onebot_platform_alias_conflict(conn, include_payload=False, service=service)
     sessions = raw["sessions"]
     n_sessions = len(sessions)
     n_rows = int(raw.get("timeline_row_update_count", 0))
@@ -976,6 +1011,12 @@ def _scan_onebot_platform_alias_conflict(conn: sqlite3.Connection) -> tuple[dict
         for item in sessions[:MAX_SCAN_SAMPLES]
     ]
     detail_bits: list[str] = []
+    n_proactive = sum(item["qq_proactive_memories"] for item in sessions)
+    n_shared = sum(item["qq_shared_experiences"] for item in sessions)
+    if n_proactive:
+        detail_bits.append(f"{n_proactive} 条 QQ 私聊主动消息待统一归属")
+    if n_shared:
+        detail_bits.append(f"{n_shared} 条 QQ 私聊共同经历待统一归属")
     if n_rows:
         detail_bits.append(f"{n_rows} 条平台别名待统一")
     if n_bot_rows or n_cron_discards:
@@ -992,8 +1033,8 @@ def _scan_onebot_platform_alias_conflict(conn: sqlite3.Connection) -> tuple[dict
     probe = _build_probe_item(
         probe_id=PROBE_ONEBOT_ALIAS_CONFLICT,
         title_zh="会话身份一致性冲突（平台别名 / 机器人标识 bot_conflict）",
-        description_zh="检查未总结时间线与活跃摘要批次中是否混杂 OneBot 历史平台别名、AstrBot 4.30 定时唤醒合成 bot_id='astrbot' 污染或多真实机器人换号混窗。",
-        action_hint_zh="统一平台别名、无损归正合成 bot_id 污染（定时模板逻辑排除不物理删除），多真实 Bot 按号独立分批绝不跨号合并。",
+        description_zh="检查 QQ 私聊主动消息和共同经历的归属、OneBot 历史平台别名、定时唤醒合成标识和多机器人混窗。",
+        action_hint_zh="根据同一窗口的原生聊天核对陪伴事件，统一平台与 Bot 标识。多个真实 Bot 按账号独立分批。",
         healthy_summary_zh="未发现平台别名或机器人标识（bot_conflict）冲突，摘要恢复窗口身份一致。",
         issue_summary_zh=issue_summary,
         issue_severity="high",
@@ -1003,11 +1044,11 @@ def _scan_onebot_platform_alias_conflict(conn: sqlite3.Connection) -> tuple[dict
     return probe, raw
 
 
-def _apply_onebot_platform_alias_conflict_sync(store: Any) -> dict[str, Any]:
+def _apply_onebot_platform_alias_conflict_sync(store: Any, *, service: Any = None) -> dict[str, Any]:
     with store._lock:
         with store._transaction_sync():
             conn = store._conn
-            raw = _inspect_onebot_platform_alias_conflict(conn, include_payload=True)
+            raw = _inspect_onebot_platform_alias_conflict(conn, include_payload=True, service=service)
             sessions = raw["sessions"]
             if not sessions:
                 return {
@@ -1056,6 +1097,9 @@ def _apply_onebot_platform_alias_conflict_sync(store: Any) -> dict[str, Any]:
                     "UPDATE timeline SET bot_id = ?, metadata = ? WHERE id = ?",
                     bot_and_meta_params,
                 )
+
+            for repair in raw["qq_repairs"].values():
+                apply_qq_companion_repair(store, repair, now)
 
             cron_discarded = 0
             if raw["timeline_cron_discards"]:
@@ -1170,6 +1214,9 @@ def _apply_onebot_platform_alias_conflict_sync(store: Any) -> dict[str, Any]:
                 "already_healthy": False,
                 "details": {
                     "sessions_fixed": len(sessions),
+                    "qq_proactive_memories": sum(item["qq_proactive_memories"] for item in sessions),
+                    "qq_shared_experiences": sum(item["qq_shared_experiences"] for item in sessions),
+                    "qq_companion_events": sum(item["qq_companion_events"] for item in sessions),
                     "timeline_rows_updated": len(raw["timeline_row_updates"]),
                     "bot_rows_updated": len(raw["timeline_bot_updates"]),
                     "cron_rows_discarded": cron_discarded,
@@ -3613,7 +3660,7 @@ def run_health_clinic_scan_sync(store: Any, *, service: Any = None) -> dict[str,
     """Execute all read-only health clinic probes on a non-blocking read connection."""
     started = time.perf_counter()
     with store._read_conn_sync() as conn:
-        p1, _ = _scan_onebot_platform_alias_conflict(conn)
+        p1, _ = _scan_onebot_platform_alias_conflict(conn, service=service)
         p2, _ = _scan_legacy_partial_edge_index(conn)
         p3, _ = _scan_empty_text_fts_drift(store, conn)
         p4, _ = _scan_embedding_fingerprint_mismatch(conn, service=service, store=store)
@@ -3653,7 +3700,7 @@ def preview_health_clinic_fix_sync(
     )
     with store._read_conn_sync() as conn:
         if normalized == PROBE_ONEBOT_ALIAS_CONFLICT:
-            probe, raw = _scan_onebot_platform_alias_conflict(conn)
+            probe, raw = _scan_onebot_platform_alias_conflict(conn, service=service)
             sessions = raw["sessions"]
             affected_items = [
                 {
@@ -3679,7 +3726,15 @@ def preview_health_clinic_fix_sync(
             n_cron = int(raw.get("timeline_cron_discard_count", 0))
             n_splits = int(raw.get("multi_bot_split_count", 0))
             n_batches = int(raw.get("batch_update_count", 0))
+            n_proactive = sum(item["qq_proactive_memories"] for item in sessions)
+            n_shared = sum(item["qq_shared_experiences"] for item in sessions)
+            n_events = sum(item["qq_companion_events"] for item in sessions)
             planned: list[str] = []
+            if n_proactive or n_shared:
+                planned.append(
+                    f"按同一 QQ 私聊的聊天归属修复 {n_proactive} 条主动消息、"
+                    f"{n_shared} 条共同经历和 {n_events} 条关联时间线，保留原始陪伴 Bot 标识。"
+                )
             if n_rows:
                 planned.append(
                     f"将 {len(sessions)} 个冲突会话中的 {n_rows} 条时间线 metadata.platform 按各会话 UMO 主平台规范统一。"
@@ -3706,6 +3761,9 @@ def preview_health_clinic_fix_sync(
                 planned.append("保留所有原始聊天内容与其他元数据字段不变。")
             counts = {
                 "sessions": len(sessions),
+                "qq_proactive_memories": n_proactive,
+                "qq_shared_experiences": n_shared,
+                "qq_companion_events": n_events,
                 "timeline_rows": n_rows,
                 "bot_rows": n_bot_rows,
                 "cron_discards": n_cron,
@@ -4123,7 +4181,7 @@ def _invalidate_caches_after_repair(store: Any, service: Any, probe_id: str) -> 
 
 def _apply_probe_repair_sync(store: Any, probe_id: str, service: Any = None) -> dict[str, Any]:
     if probe_id == PROBE_ONEBOT_ALIAS_CONFLICT:
-        return _apply_onebot_platform_alias_conflict_sync(store)
+        return _apply_onebot_platform_alias_conflict_sync(store, service=service)
     if probe_id == PROBE_LEGACY_PARTIAL_EDGE_INDEX:
         return _apply_legacy_partial_edge_index_sync(store)
     if probe_id == PROBE_EMPTY_TEXT_FTS_DRIFT:
