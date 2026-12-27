@@ -8806,12 +8806,25 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
             return SlotSearchOutcome([], [], {}, path_info, {}, {}, {})
         slot_query = clean_text(query, 1000) or clean_text(ctx.message_text, 1000)
-        slot_limits = self._slot_limits(top_k, query=slot_query, time_intent=time_intent)
+        slot_limits = self._slot_limits(
+            top_k,
+            query=slot_query,
+            time_intent=time_intent,
+            scope=ctx.scope,
+        )
         capped_slots = self._slot_capped_slots(
             slot_query,
             time_intent=time_intent,
             bot_id=ctx.bot_id,
         )
+        private_slots = (
+            ctx.scope == "private" and not admin_read_all and target_filter is None
+            and self.config.bool("visibility.allow_group_public_in_private", False)
+        )
+        association_policy = None
+        if private_slots and "memory_association" in slot_limits:
+            capped_slots.add("memory_association")
+            association_policy = await self._authorized_private_group_read_policy(ctx)
         cache_key = await self._retrieval_cache_key(
             "slots",
             query,
@@ -8835,7 +8848,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if isinstance(cached, dict):
             results = deepcopy(cached.get("results") or [])
             engine = self._retrieval_validation_engine(admin_read_all=admin_read_all)
-            results = await engine.revalidate_cached_results(results, ctx)
+            results = await engine.revalidate_cached_results(
+                results, ctx, private_slots=private_slots, association_policy=association_policy,
+            )
             if target_filter is not None and hasattr(target_filter, "matches_memory"):
                 results = [item for item in results if target_filter.matches_memory(item.memory)]
             blocked = deepcopy(cached.get("blocked") or [])
@@ -8895,6 +8910,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             blocked_index = deepcopy(getattr(engine, "last_blocked_index", None) or {})
             stage_timings = dict(getattr(engine, "last_stage_timings_ms", None) or {})
             intent_profile = dict(getattr(engine, "last_intent_profile", None) or {})
+            if private_slots:
+                results = [item for item in results if not engine.is_other_group_memory(item.memory, ctx)]
             slot_map = {"stable_memory": results}
             path_info.update({
                 "slot_counts": {slot: len(items) for slot, items in slot_map.items()},
@@ -8927,6 +8944,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "capped_slots": capped_slots,
             "target_filter": target_filter,
         }
+        if association_policy is not None:
+            slot_kwargs["association_policy"] = association_policy
         if recent_turns:
             slot_kwargs["recent_turns"] = recent_turns
         results, blocked, slot_map = await engine.search_by_slots(
@@ -17243,6 +17262,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 top_k,
                 time_intent=None,
             )
+        # /mcomp explain prints the contents of each returned slot.
+        if slot_map.pop("memory_association", None):
+            selected = self._flatten_slot_map(slot_map)
         return intent, selected, blocked, slot_map
 
     async def add_manual_memory(self, event: Any, content: str) -> str:
@@ -20012,6 +20034,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             time_intent=time_intent if time_intent.active else None,
             target_filter=target_filter,
         )
+        if slot_map.get("memory_association"):
+            # This prompt-only hint must never be serialized as a recall tool fact.
+            results = self._flatten_slot_map(slot_map)
         if ctx.scope == "group" and results:
             filtered, _blocked = self._filter_group_actor_memory_slots(
                 ctx,
@@ -29064,6 +29089,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         return self._flatten_slot_map(updated_slots), updated_slots, verification
 
     def _flatten_slot_map(self, slot_map: dict[str, list[Any]]) -> list[Any]:
+        # Anonymous associations travel only via _slot_sections, never as the
+        # speaker's raw facts, reaction targets or emotional evidence.
         items: list[Any] = []
         seen: set[str] = set()
         for slot in ["time_window_timeline", "open_loop", "self_timeline", "user_profile", "current_window", "conversation_summary", "stable_memory"]:
@@ -29133,6 +29160,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     open_loop_followup=open_loop_followup,
                     recently_injected=memory.id in recently_injected,
                 )
+                if slot == "memory_association" and expression != "mention":
+                    continue
                 annotated.append(
                     SearchResult(
                         memory=memory,
@@ -29177,7 +29206,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if not explicit_memory and not open_loop_related:
                 return "tone", "open_loop_not_current_topic"
         # 关闭语气抽象不会覆盖话头的相关性、解决状态和重复提及约束。
-        if not self.config.bool("memory_injection.enable_tone_abstraction", True):
+        if slot != "memory_association" and not self.config.bool("memory_injection.enable_tone_abstraction", True):
             return ("candidate", "tone_abstraction_disabled")
         companion_cap_reason = self._companion_memory_mention_cap(ctx, explicit_memory=explicit_memory)
         if companion_cap_reason:
@@ -29193,6 +29222,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             mentionability = float(metadata.get("mentionability_score", 0.5) or 0.5)
         except Exception:
             mentionability = 0.5
+        if slot == "memory_association":
+            if mention_policy in {"tone_only", "avoid_unless_asked"} or mentionability <= 0.25:
+                return "tone", "group_association_boundary"
+            if confidence < 0.55 or short_rest_check or decision.layer in {
+                "future_arrangement_chat", "shared_routine", "recent_context", "current_correction",
+                "low_information", "short_context_followup",
+            }:
+                return "tone", "group_association_background"
+            return "mention", "anonymous_group_topic"
         if decision.layer == "future_arrangement_chat":
             if self._memory_is_authoritative_bot_arrangement(memory, slot, age_days):
                 return "mention", "future_arrangement:bot_self_evidence"
@@ -29405,7 +29443,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         feedback_ids: list[str] = []
         seen: set[str] = set()
         feedback_seen: set[str] = set()
-        for _slot, items in (slot_map or {}).items():
+        for slot, items in (slot_map or {}).items():
             for item in items or []:
                 memory = getattr(item, "memory", None)
                 memory_id = clean_text(getattr(memory, "id", ""), 120)
@@ -29414,6 +29452,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 if memory_id not in seen:
                     selected_ids.append(memory_id)
                     seen.add(memory_id)
+                if slot == "memory_association":
+                    continue
                 if self._expression_from_reason(getattr(item, "reason", "")) == "mention" and memory_id not in feedback_seen:
                     feedback_ids.append(memory_id)
                     feedback_seen.add(memory_id)
@@ -29725,6 +29765,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 admin_read_all=admin_read_all,
                 time_intent=None,
             )
+            # A wider personal search must not import another speaker's old topic.
+            unscoped_slots.pop("memory_association", None)
             if self._slot_map_has_memory_hits(unscoped_slots):
                 return (
                     self._flatten_slot_map(unscoped_slots),
@@ -29801,7 +29843,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
         return max(MIN_INJECTION_CHARS, base)
 
-    def _slot_limits(self, top_k: int, *, query: str = "", time_intent: TimeIntent | None = None) -> dict[str, int]:
+    def _slot_limits(
+        self,
+        top_k: int,
+        *,
+        query: str = "",
+        time_intent: TimeIntent | None = None,
+        scope: str = "",
+    ) -> dict[str, int]:
         total = max(1, int(top_k or 1))
         conversation_limit = self.config.int("context_orchestration.conversation_summary_limit", 3)
         open_loop_limit = 1
@@ -29810,7 +29859,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if (time_intent is not None and time_intent.active) or self._message_requests_temporal_aggregate(query):
             conversation_limit = max(conversation_limit, min(total, 8))
             open_loop_limit = max(open_loop_limit, min(total, 2))
-        return {
+        limits = {
             "open_loop": min(total, open_loop_limit),
             "self_timeline": min(total, self.config.int("context_orchestration.self_timeline_limit", 2)),
             "user_profile": min(total, self.config.int("context_orchestration.user_profile_limit", 2)),
@@ -29818,6 +29867,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "conversation_summary": min(total, conversation_limit),
             "stable_memory": min(total, self.config.int("context_orchestration.stable_memory_limit", 4)),
         }
+        if (
+            scope == "private"
+            and self.config.bool("visibility.private_memory_association_enabled", False)
+            and self.config.bool("visibility.allow_group_public_in_private", False)
+            and self.config.bool("context_orchestration.enabled", True)
+        ):
+            limits["memory_association"] = 1
+        return limits
 
     def _slot_capped_slots(
         self,
@@ -30265,12 +30322,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "current_window": "current_window_memory",
             "conversation_summary": "conversation_continuity",
             "stable_memory": "stable_memory",
+            "memory_association": "memory_association",
         }
         sections: list[tuple[str, list[Any]]] = []
-        for key in ["time_window_timeline", "open_loop", "self_timeline", "user_profile", "current_window", "conversation_summary", "stable_memory"]:
+        for key, label in labels.items():
             items = slot_map.get(key) or []
             if items:
-                sections.append((labels[key], items))
+                sections.append((label, items))
         return sections
 
     @staticmethod

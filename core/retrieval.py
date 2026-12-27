@@ -39,6 +39,7 @@ from .memory_lifecycle import (
     evaluate_memory_lifecycle,
     is_memory_lifecycle_eligible,
 )
+from .memory_revision import memory_ref
 from .models import (
     MemoryRecord,
     SearchResult,
@@ -859,6 +860,9 @@ class RetrievalEngine:
         self,
         results: list[SearchResult],
         ctx: SessionContext,
+        *,
+        private_slots: bool = False,
+        association_policy: dict[str, Any] | None = None,
     ) -> list[SearchResult]:
         """Refresh cached rows and re-run current visibility and ACL checks."""
         memory_ids = [
@@ -878,7 +882,16 @@ class RetrievalEngine:
             )
             if not visible_reason or blocked_reason:
                 continue
+            association = item.reason.startswith("slot=memory_association;")
+            if private_slots:
+                if association != self.is_other_group_memory(memory, ctx):
+                    continue
+                if association and memory_ref(item.memory) != memory_ref(memory):
+                    continue
             item.memory = memory
+            if private_slots and association:
+                if await self._select_private_association([item], ctx, association_policy) is None:
+                    continue
             validated.append(item)
         return validated
 
@@ -1133,6 +1146,54 @@ class RetrievalEngine:
         )
         return selected, blocked
 
+    @staticmethod
+    def is_other_group_memory(memory: MemoryRecord, ctx: SessionContext) -> bool:
+        return (
+            memory.scope == "group"
+            and memory.visibility == "group_public"
+            and not VisibilityPolicy.speaker_participated_in_group_memory(memory, ctx)
+        )
+
+    async def _select_private_association(
+        self,
+        candidates: Iterable[SearchResult],
+        ctx: SessionContext,
+        policy: dict[str, Any] | None,
+    ) -> SearchResult | None:
+        if not policy or not policy["enabled"] or ctx.strict_session_only:
+            return None
+        checked: set[tuple[str, str]] = set()
+        for item in candidates:
+            memory = item.memory
+            window = (memory.group_id, memory.session_id)
+            if (
+                not memory.group_id
+                or not memory.session_id
+                or window in checked
+                or memory.group_id in policy["denied_groups"]
+                or not VisibilityPolicy.public_group_participants(memory)
+                or VisibilityPolicy.is_cross_window_sensitive(memory, strict_group_private=True)
+                or not evaluate_memory_lifecycle(memory, ctx).eligible
+            ):
+                continue
+            if memory.group_id in policy["allowed_groups"]:
+                return item
+            checked.add(window)
+            if await self.store.has_group_participation(ctx, memory):
+                return item
+        return None
+
+    def _association_matches_topic(self, item: SearchResult, terms: list[str]) -> bool:
+        # Use the normal scorer's thresholded semantic channel. A single common
+        # bigram from a contextual or time-window query is weak evidence.
+        if not terms:
+            return False
+        if "vector" in (item.score_breakdown or {}).get("channels", ()):
+            return True
+        haystack = self._haystack(item.memory)
+        matched = [term for term in terms if not term.isdigit() and term in haystack]
+        return len(matched) >= 2 or any(len(term) >= 3 for term in matched)
+
     async def search_by_slots(
         self,
         query: str,
@@ -1142,6 +1203,7 @@ class RetrievalEngine:
         total_limit: int = 6,
         time_intent: TimeIntent | None = None,
         capped_slots: set[str] | None = None,
+        association_policy: dict[str, Any] | None = None,
         target_filter: Any = None,
         recent_turns: Sequence[str] | None = None,
     ) -> tuple[list[SearchResult], list[dict[str, Any]], dict[str, list[SearchResult]]]:
@@ -1153,6 +1215,22 @@ class RetrievalEngine:
         if recent_turns:
             rank_kwargs["recent_turns"] = recent_turns
         ranked, blocked = await self._rank_candidates(query, ctx, **rank_kwargs)
+        private_slots = (
+            ctx.scope == "private"
+            and target_filter is None
+            and not self.policy.admin_read_all
+            and self.policy.allow_group_public_in_private
+        )
+        associations: list[SearchResult] = []
+        if private_slots:
+            # Keep third-party rows out of reranking, MMR and every normal slot.
+            primary: list[SearchResult] = []
+            for item in ranked:
+                if self.is_other_group_memory(item.memory, ctx):
+                    associations.append(item)
+                else:
+                    primary.append(item)
+            ranked = primary
         total = max(1, int(total_limit or 1))
         rerank_started = time.perf_counter()
         ranked = await self._maybe_rerank_results(query, ranked, total)
@@ -1300,11 +1378,22 @@ class RetrievalEngine:
             top_k=total,
             time_intent=time_intent,
         )
+        if private_slots:
+            selected = [item for item in selected if not self.is_other_group_memory(item.memory, ctx)]
         for item in selected:
             if item.memory.id not in before_fill_ids:
                 fill_slot = self._slot_for_memory(item.memory, ctx)
                 item.reason = self._with_slot_reason(item.reason, fill_slot)
                 slot_map.setdefault(fill_slot, []).append(item)
+        # Only an unused place after graph fill can become an anonymous hint.
+        if associations and len(selected) < total and slot_limits.get("memory_association", 0) > 0:
+            terms = self._terms(query)
+            matches = (item for item in associations if self._association_matches_topic(item, terms))
+            association = await self._select_private_association(matches, ctx, association_policy)
+            if association is not None:
+                association.reason = self._with_slot_reason(association.reason, "memory_association")
+                slot_map["memory_association"] = [association]
+                selected.append(association)
         selected_ids = {item.memory.id for item in selected}
         slot_capped: list[dict[str, Any]] = []
         for slot in sorted(slot_limits):

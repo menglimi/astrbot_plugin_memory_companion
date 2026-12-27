@@ -59,6 +59,7 @@ from .memory_atom import (
 from .models import (
     EntityRef,
     MemoryRecord,
+    SessionContext,
     clean_text,
     normalize_explicit_person_binding,
     is_memory_placeholder,
@@ -20174,6 +20175,35 @@ class MemoryStore(SummaryBatchStore):
             reverse=True,
         )
         return ordered[offset : offset + limit]
+
+    async def has_group_participation(self, ctx: SessionContext, memory: MemoryRecord) -> bool:
+        """Check a specific group window without loading anyone's message text."""
+        try:
+            return await self._run_sync(self._has_group_participation_sync, ctx, memory)
+        except sqlite3.Error:
+            # An unavailable timeline cannot establish a shared group.
+            return False
+
+    def _has_group_participation_sync(self, ctx: SessionContext, memory: MemoryRecord) -> bool:
+        conn, lock = self._timeline_read_connection()
+        with lock:
+            row = conn.execute(
+                """
+                SELECT 1 FROM timeline INDEXED BY idx_timeline_subject_event_time
+                WHERE scope='group' AND session_id=? AND subject_id=?
+                  AND event_type='user_message' AND object_id=? AND bot_id=?
+                  AND COALESCE(checkpoint_discarded_at, '')=''
+                  AND json_valid(metadata)
+                  AND json_extract(metadata, '$.participant_user_id')=?
+                  AND json_extract(metadata, '$.owner_bot_id')=?
+                  AND json_extract(metadata, '$.platform')=?
+                  AND COALESCE(json_extract(metadata, '$.persona_id'), '')=?
+                LIMIT 1
+                """,
+                (memory.session_id, ctx.user_id, memory.group_id, ctx.bot_id,
+                 ctx.user_id, ctx.bot_id, ctx.platform, ctx.persona_id),
+            ).fetchone()
+        return row is not None
 
     async def recent_cross_window_timeline(
         self,

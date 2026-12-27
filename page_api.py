@@ -1854,6 +1854,7 @@ UI_PROTECTED_CONFIG_KEYS = frozenset(
         "identity.companion_bot_aliases",
         "visibility.allow_self_timeline_everywhere",
         "visibility.allow_group_public_in_private",
+        "visibility.private_memory_association_enabled",
         "visibility.enable_acl_rules",
         "visibility.hide_pending_review",
         "private_companion_bridge.accept_external_records",

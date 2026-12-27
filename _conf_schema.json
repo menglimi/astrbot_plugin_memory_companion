@@ -2948,6 +2948,12 @@
         "type": "bool",
         "default": true
       },
+      "private_memory_association_enabled": {
+        "description": "私聊群话题联想",
+        "hint": "需同时开启「私聊可见群公共记忆」和上下文编排。仅限自己发过言或获准读取的群。匹配到群友公开讨论的相关话题时，私聊可在本人记忆之后补充一条匿名提示，省略身份与原文。",
+        "type": "bool",
+        "default": false
+      },
       "enable_acl_rules": {
         "description": "启用卡片权限",
         "hint": "开启后，可在私聊/群聊卡片中配置跨窗口读取权限；默认隔离仍然生效，只有显式授权的窗口会被额外放行。",

@@ -417,6 +417,29 @@ class InjectionComposer:
         self._active_offered_tools: set[str] = {
             clean_text(name, 80) for name in (offered_tools or ()) if clean_text(name, 80)
         }
+        # Never pass another speaker's record to the normal fact, summary,
+        # fuzzy-impression or short-reply renderers. Keep the original for refs.
+        associations = [
+            item for slot, items in slot_sections or [] if slot == "memory_association"
+            for item in items
+        ]
+        results = [
+            item for item in results or []
+            if not str(getattr(item, "reason", "")).startswith("slot=memory_association;")
+            and item not in associations
+        ]
+        if associations:
+            slot_sections = [(slot, items) for slot, items in slot_sections if slot != "memory_association"]
+        association = None
+        if associations and ctx.scope == "private":
+            candidate = associations[0]
+            metadata = self._metadata_dict(candidate.memory)
+            if (
+                self._expression_value(candidate) == "mention"
+                and self._profile_injection_decision(candidate.memory)[0]
+                and metadata.get("mention_policy") not in {"tone_only", "avoid_unless_asked"}
+            ):
+                association = candidate.memory
         results, slot_sections = self._filter_injection_results(results, slot_sections)
         core_memories = list(core_memories or [])
         has_recent_fact = bool(clean_text(recent_fact_context, 16))
@@ -424,6 +447,7 @@ class InjectionComposer:
         has_core_delta = bool(clean_text(core_memory_delta, 16))
         if (
             not results
+            and association is None
             and not core_memories
             and not has_recent_fact
             and not has_cross_window
@@ -647,7 +671,7 @@ class InjectionComposer:
         fallback = ""
         if memory_lines:
             lines.extend(memory_lines)
-        else:
+        elif association is None:
             fallback = "- 记忆内容因预算不足未展开；不要据此补造事实。" if results else ""
             if not results:
                 # R11：多数轮次本来就没什么好回忆的，每轮塞一句「没检索到记忆」
@@ -679,8 +703,18 @@ class InjectionComposer:
         )
         if fuzzy_lines:
             lines.extend(fuzzy_lines)
+        if association is not None and not rest_check_hint:
+            hint = (
+                "- 匿名话题联想：其他人也曾在群里公开聊过相近话题。仅在自然类比时轻轻带过，"
+                "不要推断双方偏好相同或当作当前用户的经历，也不要透露身份、群名或原话。"
+            )
+            if len("\n".join([*lines, hint, *closing_lines])) <= inner_limit:
+                lines.append(hint)
+                included_memory_ids.append(association.id)
+                self.last_included_memory_ids.append(association.id)
         if (
             (skip_empty_context or not results)
+            and (association is None or association.id not in included_memory_ids)
             and not memory_lines
             and not fuzzy_lines
             and not has_dynamic_fact_section
@@ -698,6 +732,8 @@ class InjectionComposer:
         records.update({item.id: item for item in core_memories})
         records.update({item.id: item for item in core_memory_delta_records or []})
         records.update(fuzzy_records)
+        if association is not None:
+            records[association.id] = association
         rendered_refs: list[dict[str, Any]] = []
         for memory_id in included_memory_ids:
             record = records.get(memory_id)
