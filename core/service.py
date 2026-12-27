@@ -95,7 +95,11 @@ from .continuity import build_context_snapshot
 from .memory_revision import current_memory, memory_ref
 from .memory_lifecycle import is_open_loop_candidate, is_open_loop_resolved, open_loop_expired
 from .prospective_loops import (
+    collect_summary_open_loop_resolutions,
+    compute_record_open_loop_valid_to,
+    consolidate_summary_relational_glossary,
     extract_structured_open_loop_payload,
+    is_playful_seed_open_loop,
     reconcile_preserved_relational_glossary,
     should_surface_open_loop_for_recency,
 )
@@ -14979,32 +14983,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     )
                     return ""
                 self._schedule_memory_embedding(memory_id, record)
-            if (
-                ctx.scope == "private"
-                and evidence_gate_passed
-                and active_open_loops
-                and isinstance((payload or {}).get("resolved_open_loop_ids"), list)
-                and (payload or {}).get("resolved_open_loop_ids")
-            ):
-                allowed_loop_ids = {
-                    clean_text(item.get("memory_id"), 120)
-                    for item in active_open_loops
-                    if isinstance(item, dict) and clean_text(item.get("memory_id"), 120)
-                }
-                valid_row_ids = {
-                    clean_text(row.get("id"), 160)
-                    for row in rows
-                    if clean_text(row.get("id"), 160)
-                }
-                checked_resolutions = [
-                    item
-                    for item in (payload or {}).get("resolved_open_loop_ids") or []
-                    if isinstance(item, dict)
-                    and clean_text(item.get("memory_id"), 120) in allowed_loop_ids
-                    and isinstance(item.get("refs"), list)
-                    and item["refs"]
-                    and all(clean_text(ref, 160) in valid_row_ids for ref in item["refs"])
-                ]
+            if ctx.scope == "private" and evidence_gate_passed and active_open_loops:
+                checked_resolutions = collect_summary_open_loop_resolutions(
+                    payload,
+                    active_open_loops,
+                    rows,
+                    summary_memory_id=memory_id,
+                )
                 if checked_resolutions:
                     try:
                         await self.store.resolve_open_loops(
@@ -15021,6 +15006,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             ctx.session_id,
                             self._describe_exception(exc),
                         )
+            if ctx.scope == "private" and evidence_gate_passed and (payload or {}).get("relational_glossary"):
+                try:
+                    await consolidate_summary_relational_glossary(
+                        self,
+                        summary_ctx,
+                        payload["relational_glossary"],
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "[MemoryCompanion] 双人默契整理跳过: session=%s error=%s",
+                        ctx.session_id,
+                        self._describe_exception(exc),
+                    )
             await self._persist_assertions(
                 summary_ctx,
                 payload or {},
@@ -15340,6 +15338,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 extra["open_loops"] = list(payload.get("open_loops") or [])
             elif isinstance(payload.get("open_loops"), list) and payload.get("open_loops"):
                 extra["open_loops"] = list(payload.get("open_loops") or [])
+            if extra.get("open_loops"):
+                if is_playful_seed_open_loop({"open_loops": extra["open_loops"]}):
+                    extra["playful_seed"] = True
+                record_valid_to = compute_record_open_loop_valid_to(extra["open_loops"])
+                if record_valid_to:
+                    extra["open_loop_valid_to"] = record_valid_to
             wa = normalize_weight_adjustment(payload.get("weight_adjustment"))
             if wa["action"] != "none":
                 extra["weight_adjustment"] = wa

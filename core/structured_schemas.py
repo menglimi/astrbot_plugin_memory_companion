@@ -187,6 +187,22 @@ def _build_summarizer_schema_cached(
             "kind": _str_field(enum=["promise", "unfinished_topic", "todo", "emotional_debt"]),
             "owner": _str_field(enum=["user", "bot", "both"]),
             "due_at": _str_field(),
+            "surface_phrase": _str_field(),
+            "true_meaning": _str_field(),
+            "recurrence": _str_field(enum=["", "once", "daily", "weekly", "situational"]),
+            "playful_seed": _bool_field(),
+            "supersedes_id": _str_field(),
+            "valid_to": _str_field(),
+            "refs": _str_array(),
+        }
+    )
+
+    relational_glossary_item = _strict_object(
+        {
+            "surface_phrase": _str_field(),
+            "true_meaning": _str_field(),
+            "kind": _str_field(enum=["shared_code", "warm_wish"]),
+            "playful_seed": _bool_field(),
             "refs": _str_array(),
         }
     )
@@ -286,6 +302,8 @@ def _build_summarizer_schema_cached(
     properties["affected_tools"] = _str_array()
     properties["open_loops"] = _arr_field(open_loop_item)
     properties["resolved_open_loop_ids"] = _arr_field(resolved_open_loop_item)
+    if not is_group:
+        properties["relational_glossary"] = _arr_field(relational_glossary_item)
     if include_weight_adjustment:
         properties["weight_adjustment"] = weight_adjustment_obj
     properties["topic_segments"] = _arr_field(topic_segment_item)
