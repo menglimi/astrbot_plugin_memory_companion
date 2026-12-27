@@ -11,6 +11,7 @@ group, session, or visibility dimensions are missing, unknown, or conflicting.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -46,6 +47,8 @@ QQ_PLATFORM_ALIASES: frozenset[str] = _QQ_PLATFORM_ALIASES
 _PLACEHOLDER_BOT_IDS: frozenset[str] = frozenset(
     {"", "self", "unknown", "none", "null"}
 )
+_V2_DERIVED_HASH_RE = re.compile(r"^bot-[0-9a-f]{32}$", re.IGNORECASE)
+_V2_SOURCE_PLUGIN_CF = "astrbot_plugin_private_companion"
 _PLACEHOLDER_PERSONA_IDS: frozenset[str] = frozenset(
     {"", "[%none]", "none", "null", "unknown", "legacy"}
 )
@@ -335,6 +338,74 @@ def extract_explicit_owner_bot_id(record: Any) -> str:
     return col_owner or meta_owner
 
 
+def _is_harmless_v2_derived_meta_bot_id(
+    meta_bot_id: str,
+    sole_real_bot: str,
+    *,
+    raw_platform_cf: str = "",
+    session_id: str = "",
+    source_plugin_cf: str = "",
+    v2_derived_hint: str = "",
+    source_derived_hint: str = "",
+    platform_instance_cf: str = "",
+) -> bool:
+    """Return True iff ``meta_bot_id`` is a harmless V2 derived alias of ``sole_real_bot``.
+
+    Strictly fail-closed: NEVER exempts two distinct real bots (e.g. ``11111`` vs ``22222``
+    or ``11111`` vs ``bot-22222``).
+    """
+    if not meta_bot_id or not sole_real_bot or meta_bot_id == sole_real_bot:
+        return False
+    low = meta_bot_id.casefold()
+    if not low.startswith("bot-"):
+        return False
+    sole_cf = sole_real_bot.casefold()
+    if _V2_DERIVED_HASH_RE.fullmatch(sole_real_bot):
+        return False
+    if not sole_cf.startswith("bot-") and low == f"bot-{sole_cf}":
+        return True
+    suffix = low[4:]
+    sole_num = sole_cf[4:] if sole_cf.startswith("bot-") else sole_cf
+    if suffix.isdigit() and sole_num.isdigit() and suffix != sole_num:
+        return False
+    if v2_derived_hint and low == v2_derived_hint.casefold():
+        return True
+    if source_derived_hint and low == source_derived_hint.casefold():
+        return True
+    if source_plugin_cf == _V2_SOURCE_PLUGIN_CF:
+        if _V2_DERIVED_HASH_RE.fullmatch(meta_bot_id):
+            return True
+        if raw_platform_cf and low == f"bot-{raw_platform_cf}":
+            return True
+        if platform_instance_cf and low == f"bot-{platform_instance_cf}":
+            return True
+        if ":" in session_id:
+            head = session_id.split(":", 1)[0].strip().casefold()
+            if head and low == f"bot-{head}":
+                return True
+    return False
+
+
+def _record_v2_derived_hints(record: Any, metadata: Mapping[str, Any]) -> tuple[str, str, str, str, str]:
+    session_id = (
+        _clean_token(_read_field(record, "session_id", ""), 200)
+        or (_clean_token(metadata.get("session_id"), 200) if metadata else "")
+    )
+    source_plugin_cf = (
+        _clean_token(_read_field(record, "source_plugin", ""), 80)
+        or (_clean_token(metadata.get("source_plugin"), 80) if metadata else "")
+    ).casefold()
+    v2_derived_hint = (
+        _clean_token(metadata.get("v2_derived_bot_id"), 160)
+        or _clean_token(metadata.get("companion_original_bot_id"), 160)
+        if metadata
+        else ""
+    )
+    source_derived_hint = _clean_token(metadata.get("source_derived_bot_id"), 160) if metadata else ""
+    platform_instance_cf = _clean_token(metadata.get("platform_instance_id"), 80).casefold() if metadata else ""
+    return session_id, source_plugin_cf, v2_derived_hint, source_derived_hint, platform_instance_cf
+
+
 def _extract_specific_bot_ids_parsed(
     record: Any,
     metadata: Mapping[str, Any],
@@ -343,36 +414,59 @@ def _extract_specific_bot_ids_parsed(
     *,
     include_metadata_bot_id: bool = False,
 ) -> frozenset[str]:
-    bot_ids: set[str] = set()
+    strict_ids: set[str] = set()
 
-    def _add(raw: Any) -> None:
+    def _add(target: set[str], raw: Any) -> None:
         cleaned = _normalize_owner_bot_id_with_platform(raw, raw_platform_cf, platform_family)
         if cleaned:
-            bot_ids.add(cleaned)
+            target.add(cleaned)
 
-    _add(_read_field(record, "owner_bot_id", ""))
+    _add(strict_ids, _read_field(record, "owner_bot_id", ""))
     if metadata:
-        _add(metadata.get("owner_bot_id"))
-        if include_metadata_bot_id:
-            _add(metadata.get("bot_id"))
-    if include_metadata_bot_id:
-        _add(_read_field(record, "bot_id", ""))
+        _add(strict_ids, metadata.get("owner_bot_id"))
 
     subject = _read_field(record, "subject", None)
     if subject is not None and _clean_token(getattr(subject, "kind", ""), 32).casefold() == "bot":
-        _add(getattr(subject, "id", ""))
+        _add(strict_ids, getattr(subject, "id", ""))
     obj_entity = _read_field(record, "object", None)
     if obj_entity is not None and _clean_token(getattr(obj_entity, "kind", ""), 32).casefold() == "bot":
-        _add(getattr(obj_entity, "id", ""))
+        _add(strict_ids, getattr(obj_entity, "id", ""))
 
     subj_kind = _read_field(record, "subject_kind", "")
     if subj_kind and _clean_token(subj_kind, 32).casefold() == "bot":
-        _add(_read_field(record, "subject_id", ""))
+        _add(strict_ids, _read_field(record, "subject_id", ""))
     obj_kind = _read_field(record, "object_kind", "")
     if obj_kind and _clean_token(obj_kind, 32).casefold() == "bot":
-        _add(_read_field(record, "object_id", ""))
+        _add(strict_ids, _read_field(record, "object_id", ""))
 
-    return frozenset(bot_ids) if bot_ids else frozenset()
+    if not include_metadata_bot_id:
+        return frozenset(strict_ids) if strict_ids else frozenset()
+
+    full_ids = set(strict_ids)
+    sole_real = next(iter(strict_ids)) if len(strict_ids) == 1 else ""
+    session_id, source_plugin_cf, v2_derived_hint, source_derived_hint, platform_instance_cf = (
+        _record_v2_derived_hints(record, metadata)
+    )
+    for raw in (
+        metadata.get("bot_id") if metadata else None,
+        _read_field(record, "bot_id", ""),
+    ):
+        cleaned = _normalize_owner_bot_id_with_platform(raw, raw_platform_cf, platform_family)
+        if not cleaned:
+            continue
+        if sole_real and _is_harmless_v2_derived_meta_bot_id(
+            cleaned,
+            sole_real,
+            raw_platform_cf=raw_platform_cf,
+            session_id=session_id,
+            source_plugin_cf=source_plugin_cf,
+            v2_derived_hint=v2_derived_hint,
+            source_derived_hint=source_derived_hint,
+            platform_instance_cf=platform_instance_cf,
+        ):
+            continue
+        full_ids.add(cleaned)
+    return frozenset(full_ids) if full_ids else frozenset()
 
 
 def extract_specific_bot_ids(
@@ -693,10 +787,25 @@ class ScopeEnvelope:
             extra_attr and extra_attr not in strict_bot_ids
         ):
             merged = set(strict_bot_ids)
-            if extra_meta:
-                merged.add(extra_meta)
-            if extra_attr:
-                merged.add(extra_attr)
+            sole_real = next(iter(strict_bot_ids)) if len(strict_bot_ids) == 1 else ""
+            rec_sid, rec_plugin_cf, v2_hint, src_hint, inst_cf = _record_v2_derived_hints(
+                record, metadata
+            )
+            for candidate in (extra_meta, extra_attr):
+                if not candidate:
+                    continue
+                if sole_real and _is_harmless_v2_derived_meta_bot_id(
+                    candidate,
+                    sole_real,
+                    raw_platform_cf=raw_platform_cf,
+                    session_id=rec_sid,
+                    source_plugin_cf=rec_plugin_cf,
+                    v2_derived_hint=v2_hint,
+                    source_derived_hint=src_hint,
+                    platform_instance_cf=inst_cf,
+                ):
+                    continue
+                merged.add(candidate)
             all_bot_ids = frozenset(merged)
         bot_conflict = len(all_bot_ids) > 1
         owner_bot_id = next(iter(all_bot_ids)) if len(all_bot_ids) == 1 else ""

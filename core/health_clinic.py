@@ -59,7 +59,11 @@ from .clinic_tool_availability import (
     scan_legacy_tool_availability_claims,
     warm_tool_availability_prototype,
 )
-from .companion_identity import apply_qq_companion_repair, plan_qq_companion_repairs
+from .companion_identity import (
+    apply_qq_companion_repair,
+    is_custom_instance_vs_adapter_pair,
+    plan_qq_companion_repairs,
+)
 from .identity import is_cron_system_prompt_text, is_synthetic_bot_id
 from .models import clean_text, json_dumps, json_loads, utc_now
 from .shadow_embedding import (
@@ -735,7 +739,7 @@ def _inspect_onebot_platform_alias_conflict(
     conflict_session_ids: list[str] = []
 
     for (sid, scope), b in sorted(session_buckets.items()):
-        # 1) Platform alias conflict detection (existing logic)
+        # 1) Platform alias conflict detection (OneBot aliases + non-OneBot custom UMO instance vs adapter)
         counts: Counter[str] = b["platform_counts"]
         observed_platforms = sorted(counts.keys())
         canonical_platform = ""
@@ -747,6 +751,15 @@ def _inspect_onebot_platform_alias_conflict(
                 p != canonical_platform for p in observed_platforms
             )
             has_platform_alias_conflict = is_mixed or has_conflict_err_mismatch
+        elif observed_platforms:
+            custom_canonical = is_custom_instance_vs_adapter_pair(b["session_id"], observed_platforms)
+            if custom_canonical:
+                canonical_platform = custom_canonical
+                is_mixed = len(observed_platforms) >= 2
+                has_conflict_err_mismatch = b["has_conflict_error"] and any(
+                    p != canonical_platform for p in observed_platforms
+                )
+                has_platform_alias_conflict = is_mixed or has_conflict_err_mismatch
 
         # 2) Bot conflict detection (4.30.3 synthetic astrbot pollution vs multi-real-bot split)
         all_real_bots = sorted(b["all_real_bots"].keys())
@@ -774,18 +787,43 @@ def _inspect_onebot_platform_alias_conflict(
         if not has_platform_alias_conflict and not bot_conflict_kind:
             continue
 
-        # Collect per-session repair payloads
+        # Collect per-session repair payloads.
+        # Timeline rows owned by ``repair.timeline_ids`` are updated directly by
+        # ``apply_qq_companion_repair`` (both platform and bot_id); exclude them here
+        # in BOTH fast-SQL preview and full apply so preview/apply counts stay identical.
+        repair_tids = repair.timeline_ids if repair else set()
         if has_platform_alias_conflict:
+            canon_plat_cf = canonical_platform.strip().casefold()
             if used_fast_sql:
                 n_plat_rows = sum(
-                    cnt for plat, cnt in b["timeline_platform_counts"].items() if plat != canonical_platform
+                    cnt
+                    for plat, cnt in b["timeline_platform_counts"].items()
+                    if clean_text(plat, 80).casefold() != canon_plat_cf
                 )
+                if repair_tids and n_plat_rows > 0:
+                    repair_plat_overlap = 0
+                    for chunk in _chunked(sorted(repair_tids)):
+                        marks = ",".join("?" for _ in chunk)
+                        row_cnt = conn.execute(
+                            f"""
+                            SELECT COUNT(*)
+                            FROM timeline
+                            WHERE id IN ({marks})
+                              AND summarized_at = ''
+                              AND COALESCE(checkpoint_discarded_at, '') = ''
+                              AND json_valid(metadata)
+                              AND LOWER(TRIM(COALESCE(json_extract(metadata, '$.platform'), ''))) NOT IN ('', LOWER(TRIM(?)), 'cron')
+                            """,
+                            (*chunk, canonical_platform),
+                        ).fetchone()
+                        repair_plat_overlap += int(row_cnt[0] or 0) if row_cnt else 0
+                    n_plat_rows = max(0, n_plat_rows - repair_plat_overlap)
                 plat_rows_to_fix: list[tuple[str, str, dict[str, Any]]] = []
             else:
                 plat_rows_to_fix = [
                     (tid, canonical_platform, meta)
                     for tid, (plat, meta) in b["timeline_rows"].items()
-                    if plat != canonical_platform
+                    if clean_text(plat, 80).casefold() != canon_plat_cf and tid not in repair_tids
                 ]
                 n_plat_rows = len(plat_rows_to_fix)
         else:
@@ -883,6 +921,15 @@ def _inspect_onebot_platform_alias_conflict(
             and not b["has_bot_conflict_error"]
         ):
             continue
+
+        if (
+            repair
+            and has_platform_alias_conflict
+            and n_plat_rows == 0
+            and not b["has_conflict_error"]
+            and not any(bid not in repair.batch_ids for bid, *_ in batches_to_fix)
+        ):
+            has_platform_alias_conflict = False
 
         conflict_kinds: list[str] = []
         if has_platform_alias_conflict:
