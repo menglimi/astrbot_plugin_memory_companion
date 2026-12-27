@@ -95,8 +95,10 @@ class _FakeRegistry:
     def __init__(self, scope: dict | None) -> None:
         self.scope = scope
         self.registered: dict[str, dict] = {}
+        self.register_calls = 0
 
     def register(self, provider_id: str, **kwargs) -> str:
+        self.register_calls += 1
         self.registered[provider_id] = kwargs
         return "reg-core-bridge"
 
@@ -258,6 +260,59 @@ class CompanionLinkageCoreMemoryTests(unittest.IsolatedAsyncioTestCase):
         linkage = CompanionMemoryLinkage(plugin)
         self.assertTrue(linkage.register())
         return linkage, registry
+
+    async def test_replacement_registry_receives_provider_once(self) -> None:
+        config = ConfigView({"private_companion_bridge": {"enabled": True}})
+        service = SimpleNamespace(config=config)
+        old_registry = _FakeRegistry(None)
+        context = SimpleNamespace(**{REGISTRY_ATTRIBUTE: old_registry})
+        plugin = SimpleNamespace(context=context, service=service)
+        linkage = CompanionMemoryLinkage(plugin)
+        self.addCleanup(linkage.unregister)
+
+        self.assertTrue(linkage.register())
+        new_registry = _FakeRegistry(None)
+        setattr(context, REGISTRY_ATTRIBUTE, new_registry)
+
+        self.assertTrue(linkage.register())
+        self.assertEqual({}, old_registry.registered)
+        self.assertEqual(1, new_registry.register_calls)
+        self.assertIn(linkage.provider_id, new_registry.registered)
+        self.assertTrue(linkage.register())
+        self.assertEqual(1, new_registry.register_calls)
+
+    async def test_background_coordinator_recovers_after_registry_replacement(self) -> None:
+        config = ConfigView({"private_companion_bridge": {"enabled": True}})
+        service = SimpleNamespace(config=config)
+        old_registry = _FakeRegistry(None)
+        context = SimpleNamespace(**{REGISTRY_ATTRIBUTE: old_registry})
+        plugin = SimpleNamespace(context=context, service=service)
+        linkage = CompanionMemoryLinkage(plugin)
+        delays: asyncio.Queue[float] = asyncio.Queue()
+        release_check = asyncio.Event()
+
+        async def controlled_sleep(delay: float) -> None:
+            delays.put_nowait(delay)
+            await release_check.wait()
+            release_check.clear()
+
+        with patch(
+            "astrbot_plugin_memory_companion.core.companion_linkage.asyncio.sleep",
+            controlled_sleep,
+        ):
+            linkage.start()
+            self.assertEqual(30.0, await asyncio.wait_for(delays.get(), timeout=1.0))
+            delattr(context, REGISTRY_ATTRIBUTE)
+            release_check.set()
+            self.assertEqual(10.0, await asyncio.wait_for(delays.get(), timeout=1.0))
+            self.assertFalse(linkage.registered)
+            new_registry = _FakeRegistry(None)
+            setattr(context, REGISTRY_ATTRIBUTE, new_registry)
+            release_check.set()
+            self.assertEqual(30.0, await asyncio.wait_for(delays.get(), timeout=1.0))
+            self.assertIn(linkage.provider_id, new_registry.registered)
+            self.assertEqual(1, new_registry.register_calls)
+            await linkage.close()
 
     async def test_sessionless_private_core_memory_returned_and_strictly_isolated(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

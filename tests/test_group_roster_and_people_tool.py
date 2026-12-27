@@ -654,7 +654,7 @@ class GroupRosterAndPeopleToolTests(unittest.IsolatedAsyncioTestCase):
         # 4) /mcomp people read-only command permission & sub-modes
         self.assertIn("people", READ_ONLY_COMMANDS)
         self.assertEqual(COMMAND_PERMISSION_MEMBER, command_permission("people"))
-        cmds = MemoryCompanionCommandHandler(self.service, "2.6.16")
+        cmds = MemoryCompanionCommandHandler(self.service, "2.7.0")
         out_summary = await cmds.people(ev, "")
         self.assertIn("CEP共享缓存群", out_summary)
         self.assertIn("50/200", out_summary)
