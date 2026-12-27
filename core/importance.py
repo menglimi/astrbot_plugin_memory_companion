@@ -320,7 +320,13 @@ class ImportanceEvaluator:
         ).lower()
         open_loop_already_closed = bool(
             clean_text(metadata.get("resolved_at"), 80)
-            or resolved_status in {"resolved", "closed", "completed", "cancelled"}
+            or clean_text(metadata.get("superseded_by"), 120)
+            or resolved_status in {"resolved", "closed", "completed", "cancelled", "retired", "superseded", "faded"}
+            or (
+                isinstance(metadata.get("soft_miss_count"), int)
+                and not isinstance(metadata.get("soft_miss_count"), bool)
+                and metadata.get("soft_miss_count", 0) >= 2
+            )
         )
         if open_loops_structured or open_loop_already_closed:
             open_loop = self._neutral_score
