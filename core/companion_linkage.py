@@ -40,6 +40,11 @@ from .latency import (
     bounded_memory_hook_budget_seconds,
 )
 from .laya_turn_bundle import evaluate_shared_recall_bundle
+from .cep_laya_contribution import (
+    attach_companion_laya_contribution,
+    detach_companion_laya_contribution,
+    on_companion_cep_ready as _on_companion_cep_ready,
+)
 from .memory_revision import current_memory
 from .models import SearchResult, SessionContext
 
@@ -475,6 +480,7 @@ class CompanionMemoryLinkage:
         self._registry = registry
         self._unregister_attr = unregister_attr
         self._bind_service_linkage()
+        attach_companion_laya_contribution(self)
         logger.info(
             "[MemoryCompanion] 已向 private_companion 注册外部记忆 provider id=%s",
             PROVIDER_ID,
@@ -482,6 +488,7 @@ class CompanionMemoryLinkage:
         return True
 
     def unregister(self) -> None:
+        detach_companion_laya_contribution(self)
         registry, registration_id = self._registry, self._registration_id
         unregister_attr = getattr(self, "_unregister_attr", "unregister")
         self._registry = None
@@ -496,6 +503,12 @@ class CompanionMemoryLinkage:
                 unregister(registration_id)
         except Exception as exc:
             logger.debug("[MemoryCompanion] private_companion provider 注销失败: %s", exc)
+
+    def on_companion_cep_ready(self, api: Any = None) -> Any:
+        """Host-agnostic CEP v2.5 readiness hook invoked by host or standalone daemon."""
+        if api is None:
+            return attach_companion_laya_contribution(self)
+        return _on_companion_cep_ready(api, linkage=self)
 
     def start(self) -> None:
         """同步注册，并持续协调宿主重载后的 provider registration。"""
