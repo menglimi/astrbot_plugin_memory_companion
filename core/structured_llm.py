@@ -1471,7 +1471,9 @@ async def _call_text_chat_filtered(
         kwargs["tools"] = tools
     if tool_choice is not None and ("tool_choice" in names or has_var_kw):
         kwargs["tool_choice"] = tool_choice
-    return await provider.text_chat(**kwargs)
+    from .stream_fallback import call_text_chat_with_stream_fallback
+
+    return await call_text_chat_with_stream_fallback(provider, kwargs)
 
 
 async def _dispatch_native_query(

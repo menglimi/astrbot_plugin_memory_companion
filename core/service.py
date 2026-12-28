@@ -958,7 +958,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 scoped_bytes = int(scoped_health.get("total_bytes", 0) or 0)
         except Exception:
             scoped_bytes = 0
-        return {
+        wal_health = (
+            self.store.wal_health_status()
+            if callable(getattr(self.store, "wal_health_status", None))
+            else None
+        )
+        summary: dict[str, Any] = {
             "primary_db_bytes": int(files.get("db_bytes", 0)),
             "wal_bytes": int(files.get("wal_bytes", 0)),
             "shm_bytes": int(files.get("shm_bytes", 0)),
@@ -966,6 +971,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "scoped_total_bytes": scoped_bytes,
             "grand_total_bytes": primary_total + scoped_bytes,
         }
+        if isinstance(wal_health, dict):
+            summary["wal_health"] = wal_health
+        return summary
 
     def refresh_performance_tuning(self) -> dict[str, Any]:
         """Hot-apply the active performance plan to store PRAGMAs, read pool, and runtime knobs."""
@@ -9147,6 +9155,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             ),
             sq8_quantization_mode=perf_plan.sq8_quantization_mode,
             sq8_coarse_top_k=perf_plan.sq8_coarse_top_k,
+            embedding_query_prefix=self._config_str(
+                "retrieval_advanced.embedding_query_prefix", ""
+            ),
+            embedding_doc_prefix=self._config_str(
+                "retrieval_advanced.embedding_doc_prefix", ""
+            ),
+            dual_pool_reservation_enabled=self.config.bool(
+                "retrieval_advanced.dual_pool_reservation_enabled", True
+            ),
         )
 
     @staticmethod
@@ -11838,14 +11855,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 if not vector:
                     return False
                 from .shadow_embedding import (
-                    build_embedding_fingerprint,
                     compare_embedding_fingerprints,
-                    extract_provider_model_name,
                     inspect_active_embedding_state_sync,
+                    provider_fingerprint,
                     set_active_embedding_fingerprint_sync,
                 )
-                model_name = extract_provider_model_name(provider)
-                live_fp = build_embedding_fingerprint(provider_id, model_name, len(vector))
+                doc_prefix = self._config_str("retrieval_advanced.embedding_doc_prefix", "")
+                live_fp = provider_fingerprint(provider, provider_id, len(vector), doc_prefix=doc_prefix)
                 (
                     stored_fp,
                     active_vector_count,
@@ -11918,17 +11934,21 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         strict_input: bool = False,
         input_limit: int = 0,
     ) -> list[float]:
+        from .embedding_preprocess import prepare_provider_embedding_text
         if strict_input:
             if (not isinstance(text, str) or not text or "\x00" in text
                     or len(text) > max(1, int(input_limit or 1))):
                 raise ValueError("semantic_input_limit_or_shape_invalid")
         else:
-            text = clean_text(text, max(200, self.config.int("retrieval.embedding_max_text_chars", 1200)))
+            max_chars = max(200, self.config.int("retrieval.embedding_max_text_chars", 1200))
+            text, _doc_prefix = prepare_provider_embedding_text(self.config, text, usage_task=usage_task, max_chars=max_chars)
 
         resolved_provider_id = provider_id or self._provider_runtime_id(provider) or "<auto>"
         query_cache_ttl = 0.0
         short_msg_cache_ttl = 0.0
+        shared_query_cache_key = text
         if not strict_input and text:
+            from .embedding_preprocess import normalize_embedding_prefix, query_prefix_cache_tag
             from .vector_search import (
                 SHORT_MESSAGE_EMBEDDING_CACHE_DEFAULT_TTL_SECONDS,
                 SHORT_MESSAGE_EMBEDDING_CACHE_MAX_CHARS,
@@ -11937,6 +11957,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 put_shared_query_embedding,
                 put_short_message_embedding,
             )
+
+            if usage_task == "memory_embedding_query":
+                q_prefix = normalize_embedding_prefix(
+                    self._config_str("retrieval_advanced.embedding_query_prefix", "")
+                )
+                q_tag = query_prefix_cache_tag(q_prefix)
+                if q_tag:
+                    shared_query_cache_key = f"{q_tag}|{text}"
 
             short_msg_cache_ttl = max(
                 0.0,
@@ -11947,7 +11975,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
             if short_msg_cache_ttl > 0.0 and len(text) <= SHORT_MESSAGE_EMBEDDING_CACHE_MAX_CHARS:
                 l1_vec = get_short_message_embedding(
-                    provider, resolved_provider_id, text, ttl_seconds=short_msg_cache_ttl
+                    provider, resolved_provider_id, shared_query_cache_key, ttl_seconds=short_msg_cache_ttl
                 )
                 if l1_vec:
                     return l1_vec
@@ -11958,7 +11986,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 )
                 if query_cache_ttl > 0.0:
                     cached_vec = get_shared_query_embedding(
-                        provider, resolved_provider_id, text, query_cache_ttl
+                        provider, resolved_provider_id, shared_query_cache_key, query_cache_ttl
                     )
                     if cached_vec:
                         return cached_vec
@@ -12018,9 +12046,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 emb_breaker.record_success(resolved_provider_id, provider_obj_id=emb_obj_id)
                 emb_probe_settled = True
             if short_msg_cache_ttl > 0.0 and len(text) <= SHORT_MESSAGE_EMBEDDING_CACHE_MAX_CHARS:
-                put_short_message_embedding(provider, resolved_provider_id, text, normalized_vec)
+                put_short_message_embedding(provider, resolved_provider_id, shared_query_cache_key, normalized_vec)
             if query_cache_ttl > 0.0:
-                put_shared_query_embedding(provider, resolved_provider_id, text, normalized_vec)
+                put_shared_query_embedding(provider, resolved_provider_id, shared_query_cache_key, normalized_vec)
                 return normalized_vec
             return raw_vec
 
@@ -12108,6 +12136,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             put_short_message_embedding,
         )
 
+        from .embedding_preprocess import prepare_provider_embedding_text
         max_text_chars = max(200, self.config.int("retrieval.embedding_max_text_chars", 1200))
         resolved_provider_id = provider_id or self._provider_runtime_id(provider) or "<auto>"
         short_ttl = max(
@@ -12117,7 +12146,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 SHORT_MESSAGE_EMBEDDING_CACHE_DEFAULT_TTL_SECONDS,
             ),
         )
-        cleaned_texts = [clean_text(t, max_text_chars) for t in texts]
+        cleaned_texts = [prepare_provider_embedding_text(self.config, t, usage_task=usage_task, max_chars=max_text_chars)[0] for t in texts]
         results: list[list[float]] = [[] for _ in cleaned_texts]
         miss_groups: dict[str, list[int]] = {}
         miss_order: list[tuple[str, str]] = []
@@ -13608,6 +13637,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             str(window.get("first_occurred_at") or ""), 2 * 24 * 60,
         ):
             return True
+        idle_flush = max(0, self.config.int("memory_summary.idle_flush_minutes", 0))
+        if not force and idle_flush > 0 and total >= 2 and (allow_aged_backlog or self.config.bool("memory_summary.auto_drain_enabled", True)):
+            from .summary_window_split import is_idle_short_chat_ready
+            if is_idle_short_chat_ready(window, idle_flush_minutes=idle_flush, min_events=2):
+                return True
         min_events = self.config.int("memory_summary.min_events", 20)
         if total < (1 if force else min_events):
             return False
@@ -13837,25 +13871,39 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         )
                         if confirmed != ctx:
                             return ""
-                    elif (
-                        not force
-                        and not allow_aged_backlog
-                        and self.config.bool("memory_summary.topic_segmentation_enabled", True)
-                    ):
-                        max_events_cap = max(
-                            1, self.config.int("memory_summary.max_events_per_summary", 40)
-                        )
-                        min_events_floor = max(
-                            2, self.config.int("memory_summary.min_events", 20)
-                        )
-                        if int(window.get("total") or 0) >= max_events_cap and len(window_rows) >= min_events_floor + 2:
-                            cut_idx = find_streaming_topic_boundary(
+                    else:
+                        if not force and len(window_rows) >= 3:
+                            from .summary_window_split import find_cross_day_or_gap_split_index
+
+                            day_split = self.config.bool("memory_summary.window_split_by_day", True)
+                            gap_mins = max(0, self.config.int("memory_summary.window_split_gap_minutes", 180))
+                            split_idx = find_cross_day_or_gap_split_index(
                                 window_rows,
-                                min_prefix=min_events_floor,
-                                active_tail_seconds=120,
+                                split_by_day=day_split,
+                                gap_minutes=gap_mins,
+                                min_segment_events=2,
                             )
-                            if min_events_floor <= cut_idx < len(window_rows):
-                                window_rows = window_rows[:cut_idx]
+                            if 1 <= split_idx < len(window_rows):
+                                window_rows = window_rows[:split_idx]
+                        if (
+                            not force
+                            and not allow_aged_backlog
+                            and self.config.bool("memory_summary.topic_segmentation_enabled", True)
+                        ):
+                            max_events_cap = max(
+                                1, self.config.int("memory_summary.max_events_per_summary", 40)
+                            )
+                            min_events_floor = max(
+                                2, self.config.int("memory_summary.min_events", 20)
+                            )
+                            if int(window.get("total") or 0) >= max_events_cap and len(window_rows) >= min_events_floor + 2:
+                                cut_idx = find_streaming_topic_boundary(
+                                    window_rows,
+                                    min_prefix=min_events_floor,
+                                    active_tail_seconds=120,
+                                )
+                                if min_events_floor <= cut_idx < len(window_rows):
+                                    window_rows = window_rows[:cut_idx]
                     rows = self.summarizer.rows_for_prompt(window_rows)
                     if not rows:
                         return ""
@@ -14747,6 +14795,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     "topics": rec_topics,
                     "key_facts": rec_payload.get("key_facts", []),
                     "key_facts_with_refs": rec_payload.get("key_facts_with_refs", []),
+                    **(
+                        {"linked_assertion_refs": rec_payload.get("linked_assertion_refs")}
+                        if isinstance(rec_payload.get("linked_assertion_refs"), list)
+                        and rec_payload.get("linked_assertion_refs")
+                        else {}
+                    ),
                     "associations": rec_payload.get("associations", []),
                     "routine_check_notes": rec_payload.get("routine_check_notes", []),
                     "bot_self_fact_count": len(rec_payload.get("bot_self_facts", []) or []),
@@ -15863,6 +15917,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 allowed_active_by_subject.setdefault(asub, set()).add(aid)
         stored: list[str] = []
         promoted = 0
+        linked_assertions_by_summary: dict[str, list[dict[str, Any]]] = {}
         portrait_batches: dict[str, tuple[SessionContext, list[dict[str, Any]]]] = {}
         assertion_weight_keys: list[tuple[str, str, str]] = []
         normalized_batch: list[tuple[dict[str, Any], dict[str, Any]]] = []
@@ -16008,6 +16063,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             stored_id = clean_text(result.get("memory_id"), 120)
             if stored_id:
                 stored.append(stored_id)
+                linked_assertions_by_summary.setdefault(target_summary_memory_id, []).append(
+                    {
+                        "id": stored_id,
+                        "claim": record.content,
+                        "valid_to": record.valid_to,
+                        "durability": record.durability,
+                        "validity_status": getattr(record, "validity_status", "active") or "active",
+                    }
+                )
                 if clean_text(getattr(record.subject, "kind", ""), 24).lower() == "user":
                     assertion_uid = clean_text(getattr(record.subject, "id", ""), 120)
                     if assertion_uid and assertion_uid.casefold() != "self":
@@ -16053,6 +16117,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         clean_text(subject_ctx.user_id, 120),
                         self._describe_exception(exc),
                     )
+        if linked_assertions_by_summary:
+            from .subfact_pruning import build_linked_assertion_refs
+
+            attach_fn = getattr(self.store, "attach_summary_linked_assertion_refs", None)
+            if callable(attach_fn):
+                for target_sum_id, raw_items in linked_assertions_by_summary.items():
+                    refs = build_linked_assertion_refs(raw_items)
+                    if refs:
+                        try:
+                            await attach_fn(target_sum_id, refs)
+                        except Exception:
+                            pass
         if assertion_weight_keys:
             self._schedule_person_weight_refresh(assertion_weight_keys)
         await self._supersede_situational_from_summary_payload(
@@ -17466,6 +17542,20 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         """
         getter = getattr(self.config, "get", None)
         return getter(key, default) if callable(getter) else default
+
+    def _config_str(self, key: str, default: str = "") -> str:
+        """Read a dotted string config value via ``.str`` with safe ``.get`` fallback."""
+        str_getter = getattr(self.config, "str", None)
+        if callable(str_getter):
+            return str_getter(key, default)
+        getter = getattr(self.config, "get", None)
+        if callable(getter):
+            value = getter(key, default)
+            if value is None:
+                return default
+            text = str(value)
+            return text if text.strip() else default
+        return default
 
     def _source_surface_rules(self) -> dict[str, dict[str, str]]:
         """Registry from ``memory_capture.source_surfaces`` as helper kwargs.
@@ -25853,6 +25943,27 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         # duplicating _compose_person_card_block() (used by bridge_compose_injection and 0ms
         # timeout fallback). person_weights freshness is maintained independently via
         # post-summary/post-assertion incremental refresh and sleep_maintenance().
+        from .subfact_pruning import collect_linked_assertion_ids
+
+        live_assertion_status_map: dict[str, dict[str, Any]] | None = None
+        linked_aids = collect_linked_assertion_ids(results)
+        if linked_aids and callable(getattr(self.store, "get_memories_by_ids", None)):
+            try:
+                live_map = await self.store.get_memories_by_ids(linked_aids)
+                if isinstance(live_map, dict) and live_map:
+                    live_assertion_status_map = {
+                        mid: {
+                            "validity_status": getattr(rec, "validity_status", "active") or "active",
+                            "status": "archived"
+                            if getattr(rec, "lifecycle", "") == "archived"
+                            else (getattr(rec, "validity_status", "active") or "active"),
+                            "valid_to": getattr(rec, "valid_to", "") or "",
+                            "durability": getattr(rec, "durability", "") or "",
+                        }
+                        for mid, rec in live_map.items()
+                    }
+            except Exception:
+                live_assertion_status_map = None
         injection = self.injection.compose(
             ctx,
             results,
@@ -25881,6 +25992,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             include_current_user_message=_include_current_msg,
             skip_empty_context=True,
             offered_tools=self._active_request_tool_names(req),
+            assertion_status_map=live_assertion_status_map,
         )
         injection_omissions, _diagnostic_included_memory_ids = self.injection.diagnostic_snapshot()
         blocked.extend(injection_omissions)

@@ -344,8 +344,8 @@ class SearchCatalogAndFederatedBackendTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(entry.get("aliases"))
             self.assertTrue(entry.get("dom_id"))
 
-        self.assertEqual(len(PERFORMANCE_PARAMS), 21)
-        self.assertEqual(len(perf_params), 21)
+        self.assertEqual(len(PERFORMANCE_PARAMS), 22)
+        self.assertEqual(len(perf_params), 22)
         for p in PERFORMANCE_PARAMS:
             self.assertIn(p.key, perf_by_key, f"Missing performance param: {p.key}")
             self.assertEqual(perf_by_key[p.key].get("focus_target"), f"param:{p.key}")

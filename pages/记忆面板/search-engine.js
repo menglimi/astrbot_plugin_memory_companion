@@ -2076,6 +2076,7 @@
     "atlas.background_prewarm_enabled": ["星图后台预热", "星图后台自动预热", "background_prewarm_enabled", "prewarm"],
     "retrieval_advanced.sq8_quantization_mode": ["SQ8", "标量量化", "sq8_rerank", "sq8_quantization_mode", "2 阶段 SQ8 量化加速"],
     "retrieval_advanced.sq8_coarse_top_k": ["SQ8粗筛", "粗筛宽度", "sq8_coarse_top_k", "SQ8 粗筛候选宽度"],
+    "performance.sqlite_journal_mode": ["日志模式", "数据库日志模式", "WAL", "DELETE", "sqlite_journal_mode", "Docker", "NAS"],
   });
 
   // 字段级规范别名表（legacy.html 与 people.html 共享，确保 UI 卡片文案、俗称与底层配置键双向命中）

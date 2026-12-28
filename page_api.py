@@ -1578,6 +1578,7 @@ UI_ENDPOINT_EXPOSURE = {
     "/person/weight": {"exposure": "internal", "reason": "人物面板里改称呼/关系/分量，由 people.html 的编辑表单调用"},
     "/person/erase": {"exposure": "internal", "reason": "人物面板「擦掉这个人的一切」，由 people.html 二次确认后调用"},
     "/person/unlink": {"exposure": "internal", "reason": "人物面板对共享群聊记忆执行单人解绑并屏蔽，由 people.html 确认后调用，不影响其他群友"},
+    "/person/pending-review": {"exposure": "internal", "reason": "人物面板待确认低置信新印象一键接受或忽略接口，由 people.html 调用"},
     # 2.6.0 页面安全基线：两个端点由 app.js/people.js 在每次写操作前自动调用，
     # 不对应任何按钮，因此登记为 internal。
     "/ui/csrf": {"exposure": "internal", "reason": "写操作前由前端取 CSRF 令牌，用户不可见"},
@@ -1750,6 +1751,7 @@ UI_WRITE_ENDPOINTS = frozenset(
     {
         "/ui/confirm-nonce",
         "/person/unlink",
+        "/person/pending-review",
         "/memory/update",
         "/memory/remediate",
         "/memory/resummarize",
@@ -1944,6 +1946,7 @@ class PluginPageApi:
             ("/person/weight", self.person_weight_update, ["POST"], "MemoryCompanion people panel person weight update"),
             ("/person/erase", self.person_erase, ["POST"], "MemoryCompanion people panel erase one person"),
             ("/person/unlink", self.person_unlink, ["POST"], "MemoryCompanion people panel unlink one shared memory"),
+            ("/person/pending-review", self.person_pending_review, ["POST"], "MemoryCompanion people panel approve or dismiss pending review"),
             ("/buckets", self.buckets, ["GET"], "MemoryCompanion Page buckets"),
             ("/memories", self.memories, ["GET"], "MemoryCompanion Page memories"),
             ("/memories/batch", self.memories_batch, ["POST"], "MemoryCompanion Page batch memory actions"),
@@ -3612,6 +3615,53 @@ class PluginPageApi:
             return self._err(f"解绑失败: {code}", 404 if code == "not_found" else 400)
         self._invalidate_atlas_policy_cache()
         return self._ok(result)
+
+    async def person_pending_review(self):
+        """人物面板：审批或忽略低置信度待确认新印象。"""
+        from .core.person_review import resolve_pending_review_sync
+
+        payload = await self._json()
+        if not isinstance(payload, dict):
+            return self._err("invalid payload", 400)
+        item_id = clean_text(payload.get("id"), 120)
+        action = clean_text(payload.get("action") or payload.get("decision"), 24)
+        kind = clean_text(payload.get("kind"), 32)
+        user_id = clean_text(payload.get("user_id"), 120)
+        bot_id = clean_text(payload.get("bot_id"), 120)
+        platform = clean_text(payload.get("platform"), 40)
+        service = getattr(self.plugin, "service", None)
+        store = getattr(service, "store", None)
+        if store is None or getattr(store, "_conn", None) is None:
+            return self._err("store unavailable", 503)
+        res = await store._run_sync(
+            resolve_pending_review_sync,
+            store._conn,
+            store._lock,
+            item_id=item_id,
+            action=action,
+            kind=kind,
+            user_id=user_id,
+            bot_id=bot_id,
+            platform=platform,
+        )
+        if not res.get("ok"):
+            return self._err(str(res.get("error") or "review_failed"), int(res.get("status") or 400))
+        invalidate_cards = getattr(service, "_invalidate_person_card_cache", None)
+        if callable(invalidate_cards):
+            try:
+                invalidate_cards()
+            except Exception:
+                pass
+        self._invalidate_atlas_policy_cache()
+        return self._ok(
+            {
+                "id": res["id"],
+                "kind": res["kind"],
+                "action": res["action"],
+                "review_status": res["review_status"],
+                "remaining_count": int(res.get("remaining_count") or 0),
+            }
+        )
 
     async def stats(self):
         stats = await self.plugin.service.store.stats()

@@ -20,12 +20,14 @@ from .latency import (
     TIER_RECALL_LATENCY_BUDGET_MS,
 )
 from .models import clean_text
+from .shadow_fts_rebuild import resolve_fts_rebuild_batch_size
 from .sq8_quantizer import (
     MAX_SQ8_COARSE_TOP_K,
     MIN_SQ8_COARSE_TOP_K,
     TIER_SQ8_COARSE_TOP_K,
     normalize_sq8_mode,
 )
+from .sqlite_wal_probe import normalize_journal_mode
 
 
 VALID_PERFORMANCE_PROFILES = ("auto", "eco", "balanced", "turbo", "compat")
@@ -40,6 +42,7 @@ SQLITE_SENTINELS: dict[str, Any] = {
     "performance.sqlite_mmap_size_mb": -1,
     "performance.sqlite_read_pool_size": 0,
     "performance.sqlite_synchronous": "auto",
+    "performance.sqlite_journal_mode": "auto",
 }
 
 # Sentinels for the Memory Atlas tuning keys inside `atlas.*`:
@@ -744,6 +747,31 @@ PERFORMANCE_PARAMS: tuple[PerformanceParamSpec, ...] = (
         search_aliases=("SQ8粗筛", "sq8_coarse_top_k"),
         zero_means_auto=True,
     ),
+    PerformanceParamSpec(
+        key="performance.sqlite_journal_mode",
+        module="performance",
+        field="sqlite_journal_mode",
+        group="sqlite",
+        group_label="数据库引擎",
+        label="数据库日志模式",
+        value_type="enum",
+        unit="",
+        display_scale=1,
+        min_value=None,
+        max_value=None,
+        step=None,
+        options=(
+            ("auto", "auto（自动探测 · Docker/NAS 自动安全降级 DELETE）"),
+            ("wal", "wal（强制 WAL 高速并发模式）"),
+            ("delete", "delete（传统 DELETE 回滚日志模式）"),
+        ),
+        hot_reload=False,
+        schema_default="auto",
+        summary="自动探测磁盘是否安全支持 WAL；在 Docker/virtiofs/9p/NFS/SMB 共享盘上自动降级为 DELETE。",
+        up_effect="选 auto/wal：本地 SSD 并发读写吞吐最高。",
+        down_effect="选 delete：彻底规避共享盘 -shm 锁风险。",
+        search_aliases=("日志模式", "WAL", "DELETE", "sqlite_journal_mode"),
+    ),
 )
 
 PERFORMANCE_PARAM_BY_KEY: dict[str, PerformanceParamSpec] = {
@@ -1045,6 +1073,7 @@ def resolve_tier_defaults(
             "performance.sqlite_mmap_size_mb": 0,
             "performance.sqlite_read_pool_size": 2,
             "performance.sqlite_synchronous": "NORMAL",
+            "performance.sqlite_journal_mode": "auto",
             "retrieval_advanced.vector_precision": "float16",
             "retrieval_advanced.vector_snapshot_cache_mb": 64,
             "retrieval_advanced.sq8_quantization_mode": "sq8_rerank",
@@ -1063,6 +1092,7 @@ def resolve_tier_defaults(
             "performance.sqlite_mmap_size_mb": turbo_mmap,
             "performance.sqlite_read_pool_size": min(4, max(2, cpus)),
             "performance.sqlite_synchronous": "NORMAL",
+            "performance.sqlite_journal_mode": "auto",
             "retrieval_advanced.vector_precision": "float32",
             "retrieval_advanced.vector_snapshot_cache_mb": 512,
             "retrieval_advanced.sq8_quantization_mode": "auto",
@@ -1080,6 +1110,7 @@ def resolve_tier_defaults(
             "performance.sqlite_mmap_size_mb": 0,
             "performance.sqlite_read_pool_size": 2,
             "performance.sqlite_synchronous": "FULL",
+            "performance.sqlite_journal_mode": "auto",
             "retrieval_advanced.vector_precision": "float32",
             "retrieval_advanced.vector_snapshot_cache_mb": 128,
             "retrieval_advanced.sq8_quantization_mode": "auto",
@@ -1098,6 +1129,7 @@ def resolve_tier_defaults(
             "performance.sqlite_mmap_size_mb": balanced_mmap,
             "performance.sqlite_read_pool_size": min(4, max(2, cpus)),
             "performance.sqlite_synchronous": "NORMAL",
+            "performance.sqlite_journal_mode": "auto",
             "retrieval_advanced.vector_precision": "float32",
             "retrieval_advanced.vector_snapshot_cache_mb": 256,
             "retrieval_advanced.sq8_quantization_mode": "auto",
@@ -1161,7 +1193,7 @@ def _coerce_param_value(spec: PerformanceParamSpec, raw_value: Any) -> Any:
 def _is_sentinel_value(key: str, value: Any) -> bool:
     if key in SQLITE_SENTINELS:
         sentinel = SQLITE_SENTINELS[key]
-        if key == "performance.sqlite_synchronous":
+        if key in {"performance.sqlite_synchronous", "performance.sqlite_journal_mode"}:
             text = clean_text(value, 32).lower()
             return text in {"", "auto"}
         if isinstance(value, bool):
@@ -1306,6 +1338,14 @@ class MemoryPerformancePlan:
         return val if val in {"NORMAL", "FULL"} else "NORMAL"
 
     @property
+    def sqlite_journal_mode(self) -> str:
+        return normalize_journal_mode(self.effective_values.get("performance.sqlite_journal_mode"), default="auto")
+
+    @property
+    def fts_rebuild_batch_size(self) -> int:
+        return resolve_fts_rebuild_batch_size(self.effective_tier)
+
+    @property
     def vector_precision(self) -> str:
         val = str(self.effective_values["retrieval_advanced.vector_precision"]).lower()
         return val if val in {"float32", "float16"} else "float32"
@@ -1398,6 +1438,7 @@ class MemoryPerformancePlan:
         *,
         db_summary: dict[str, Any] | None = None,
         hot_reload: dict[str, Any] | None = None,
+        wal_health: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         effective_tier_spec = PERFORMANCE_TIER_BY_ID.get(self.effective_tier)
         atlas_tier_spec = PERFORMANCE_TIER_BY_ID.get(self.effective_atlas_tier)
@@ -1438,10 +1479,19 @@ class MemoryPerformancePlan:
                 "mode": self.sq8_quantization_mode,
                 "coarse_top_k": self.sq8_coarse_top_k,
             },
+            "fts_rebuild_batch_size": self.fts_rebuild_batch_size,
             "orthogonal_notice": "功能预设（轻量 / 标准 / 陪伴）管「记多少、用哪些能力」，性能档位管「跑多快、占多少内存硬盘」，两者互不冲突。",
         }
+        resolved_wal_health = wal_health
+        if resolved_wal_health is None and isinstance(db_summary, dict) and isinstance(db_summary.get("wal_health"), dict):
+            resolved_wal_health = db_summary["wal_health"]
         if db_summary is not None:
-            payload["db_summary"] = db_summary
+            db_copy = dict(db_summary)
+            if resolved_wal_health is not None and "wal_health" not in db_copy:
+                db_copy["wal_health"] = dict(resolved_wal_health)
+            payload["db_summary"] = db_copy
+        if resolved_wal_health is not None:
+            payload["wal_health"] = dict(resolved_wal_health)
         if hot_reload is not None:
             payload["hot_reload"] = hot_reload
         return payload

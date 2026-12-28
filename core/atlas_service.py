@@ -872,11 +872,9 @@ class _AtlasSidecarCache:
             timeout=3.0,
             check_same_thread=False,
         )
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA temp_store=MEMORY")
-        conn.execute("PRAGMA busy_timeout=3000")
-        conn.execute("PRAGMA wal_autocheckpoint=500")
+        from .sqlite_wal_probe import configure_sidecar_wal_connection
+
+        configure_sidecar_wal_connection(conn, self.cache_path)
         try:
             conn.execute("PRAGMA analysis_limit=400")
         except sqlite3.OperationalError:

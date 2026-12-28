@@ -21,6 +21,7 @@ This module provides two complementary safeguards for vector recall indexes:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from dataclasses import dataclass
 import json
 import logging
@@ -55,6 +56,7 @@ class EmbeddingFingerprint:
     model_name: str
     dim: int
     normalized_key: str
+    revision: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -62,6 +64,7 @@ class EmbeddingFingerprint:
             "model_name": self.model_name,
             "dim": int(self.dim),
             "normalized_key": self.normalized_key,
+            "revision": self.revision,
         }
 
     def to_json(self) -> str:
@@ -79,7 +82,7 @@ class EmbeddingFingerprint:
             dim = 0
         if not provider_id and not model_name and dim <= 0:
             return None
-        return build_embedding_fingerprint(provider_id, model_name, dim)
+        return build_embedding_fingerprint(provider_id, model_name, dim, raw.get("revision", ""))
 
     @classmethod
     def from_json(cls, raw: str | None) -> EmbeddingFingerprint | None:
@@ -97,6 +100,7 @@ def build_embedding_fingerprint(
     provider_id: str,
     model_name: str = "",
     dim: int = 0,
+    revision: str = "",
 ) -> EmbeddingFingerprint:
     """Build a normalized ``EmbeddingFingerprint`` from provider metadata."""
     pid = clean_text(provider_id, 160)
@@ -105,12 +109,14 @@ def build_embedding_fingerprint(
         dim_int = max(0, int(dim or 0))
     except (TypeError, ValueError):
         dim_int = 0
-    normalized_key = f"{pid.lower()}::{model.lower()}::{dim_int}"
+    revision = clean_text(revision, 120)
+    normalized_key = f"{pid.lower()}::{model.lower()}::{dim_int}" + (f"::{revision}" if revision else "")
     return EmbeddingFingerprint(
         provider_id=pid,
         model_name=model,
         dim=dim_int,
         normalized_key=normalized_key,
+        revision=revision,
     )
 
 
@@ -225,6 +231,35 @@ def extract_provider_dimension(provider: Any) -> int:
     return _extract_mapping_or_attr_int(provider, dim_keys)
 
 
+def provider_fingerprint(provider: Any, provider_id: str, dim: int = 0, *, doc_prefix: str = "") -> EmbeddingFingerprint:
+    """Use the same embedding space in query caches, live writes and shadow rebuilds."""
+    from .embedding_preprocess import compose_fingerprint_revision
+
+    config = getattr(provider, "provider_config", None)
+    revision = ""
+    for src in (config, getattr(provider, "model_config", None), provider):
+        if src is None:
+            continue
+        for key in ("model_revision", "embedding_revision", "model_version", "revision"):
+            value = src.get(key) if isinstance(src, dict) else getattr(src, key, "")
+            if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
+                revision = clean_text(str(value), 120)
+                break
+        if revision:
+            break
+    revision = compose_fingerprint_revision(revision, doc_prefix=doc_prefix)
+    return build_embedding_fingerprint(
+        provider_id, extract_provider_model_name(provider), dim or extract_provider_dimension(provider), revision
+    )
+
+
+def embedding_space_id(provider: Any, provider_id: str, *, doc_prefix: str = "") -> str:
+    fp = provider_fingerprint(provider, provider_id, doc_prefix=doc_prefix)
+    if not (fp.model_name or fp.revision or fp.dim):
+        return provider_id or "<auto>"
+    return hashlib.sha256(fp.normalized_key.encode()).hexdigest()
+
+
 def compare_embedding_fingerprints(
     stored: EmbeddingFingerprint | None,
     live: EmbeddingFingerprint | None,
@@ -283,6 +318,9 @@ def compare_embedding_fingerprints(
             "detail": "活跃向量索引尚未登记完整模型指纹，下次向量写入或影子重建后将自动补齐。",
         }
 
+    if stored.revision != live.revision:
+        return {"mismatch": True, "reason": "model_revision_changed",
+                "detail": "模型版本发生变化，需校验并重建影子索引。"}
     same_provider = stored.provider_id.lower() == live.provider_id.lower()
     both_models_known = bool(stored.model_name and live.model_name)
     model_changed = both_models_known and (stored.model_name.lower() != live.model_name.lower())
@@ -517,6 +555,8 @@ def inspect_active_embedding_state_sync(
 def set_active_embedding_fingerprint_sync(
     store: Any,
     fingerprint: EmbeddingFingerprint,
+    *,
+    commit: bool = True,
 ) -> None:
     """Persist the active embedding fingerprint into ``schema_metadata``."""
     now = utc_now()
@@ -532,7 +572,8 @@ def set_active_embedding_fingerprint_sync(
             """,
             (ACTIVE_FINGERPRINT_METADATA_KEY, payload, now),
         )
-        store._conn.commit()
+        if commit:
+            store._conn.commit()
 
 
 def clamp_batch_size(value: Any, default: int = DEFAULT_BATCH_SIZE) -> int:
@@ -662,9 +703,9 @@ class ShadowEmbeddingRebuilder:
         provider_id = clean_text(provider_id, 160)
         if provider is None or not provider_id:
             return None, None
-        model_name = extract_provider_model_name(provider)
-        dim = extract_provider_dimension(provider)
-        return provider, build_embedding_fingerprint(provider_id, model_name, dim)
+        cfg = getattr(self.service, "config", None)
+        doc_pfx = cfg.str("retrieval_advanced.embedding_doc_prefix", "") if cfg is not None and callable(getattr(cfg, "str", None)) else ""
+        return provider, provider_fingerprint(provider, provider_id, doc_prefix=doc_pfx)
 
     def _read_state_and_stats_sync(self) -> dict[str, Any]:
         with self.store._read_conn_sync() as conn:
@@ -757,6 +798,7 @@ class ShadowEmbeddingRebuilder:
                 live_fp.provider_id,
                 live_fp.model_name or stored_fp.model_name,
                 stored_fp.dim,
+                live_fp.revision,
             )
 
         cmp = compare_embedding_fingerprints(
@@ -1195,11 +1237,17 @@ class ShadowEmbeddingRebuilder:
                 return
 
             target_fp = EmbeddingFingerprint.from_json(state.get("target_fingerprint_json")) or live_fp
+            if compare_embedding_fingerprints(target_fp, live_fp)["mismatch"]:
+                await self._run_store_sync(
+                    self._abort_generation_sync, generation, "model_changed", "运行模型与本次重建目标不再匹配。"
+                )
+                return
             if target_fp.dim == 0 and live_fp.dim > 0:
                 target_fp = build_embedding_fingerprint(
                     target_fp.provider_id,
                     target_fp.model_name or live_fp.model_name,
                     live_fp.dim,
+                    target_fp.revision,
                 )
 
             cursor_id = clean_text(state.get("cursor_memory_id"), 120)
@@ -1279,6 +1327,7 @@ class ShadowEmbeddingRebuilder:
                                 target_fp.provider_id,
                                 target_fp.model_name,
                                 len(vec),
+                                target_fp.revision,
                             )
                         packed = _pack_vector_for_store(self.store, vec)
                         shadow_writes.append((record.id, text_hash, len(vec), packed))
@@ -1329,6 +1378,7 @@ class ShadowEmbeddingRebuilder:
                         target_fp.provider_id,
                         target_fp.model_name,
                         len(vec),
+                        target_fp.revision,
                     )
                 else:
                     failed_count += 1
@@ -1435,6 +1485,7 @@ class ShadowEmbeddingRebuilder:
                                     target_fp.provider_id,
                                     target_fp.model_name,
                                     len(vec),
+                                    target_fp.revision,
                                 )
                             packed = _pack_vector_for_store(self.store, vec)
                             shadow_writes.append((memory_id, text_hash, len(vec), packed))
@@ -1500,6 +1551,14 @@ class ShadowEmbeddingRebuilder:
                     )
                     return
 
+                current_provider, current_fp = await self._resolve_live_provider_and_fingerprint()
+                if current_provider is None or current_fp is None or compare_embedding_fingerprints(
+                    target_fp, current_fp
+                )["mismatch"]:
+                    await self._run_store_sync(
+                        self._abort_generation_sync, generation, "model_changed", "切换前模型身份发生变化，保留原索引。"
+                    )
+                    return
                 cutover_result = await self._run_store_sync(
                     self._atomic_cutover_sync,
                     generation,

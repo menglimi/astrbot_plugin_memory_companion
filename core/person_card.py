@@ -108,6 +108,8 @@ PROFILE_LABELS = {
     "health": "身体",
     "schedule": "作息",
     "relation": "关系",
+    "social_vibe": "相处氛围",
+    "recurring_memes": "标志性旧梗",
 }
 
 
