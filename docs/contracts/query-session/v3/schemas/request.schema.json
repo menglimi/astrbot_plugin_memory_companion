@@ -164,10 +164,20 @@
               "enum": [
                 "search",
                 "range",
+                "recent",
                 "context",
                 "read"
               ],
               "default": "search"
+            },
+            "target_scope": {
+              "type": "string",
+              "enum": [
+                "current",
+                "authorized_groups",
+                "authorized_all"
+              ],
+              "default": "current"
             },
             "terms": {
               "type": [
@@ -320,6 +330,42 @@
                     },
                     "source_ref": {
                       "minLength": 13
+                    },
+                    "excerpt_offset": {
+                      "const": 0
+                    }
+                  }
+                },
+                {
+                  "required": [
+                    "action"
+                  ],
+                  "properties": {
+                    "action": {
+                      "const": "recent"
+                    },
+                    "terms": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "array",
+                          "maxItems": 0
+                        }
+                      ]
+                    },
+                    "start_at": {
+                      "const": ""
+                    },
+                    "end_at": {
+                      "const": ""
+                    },
+                    "source_ref": {
+                      "const": ""
+                    },
+                    "direction": {
+                      "const": "around"
                     },
                     "excerpt_offset": {
                       "const": 0

@@ -4505,6 +4505,7 @@ html.is-theme-switching *,
 html.is-theme-switching *::before,
 html.is-theme-switching *::after {
   transition: none !important;
+  animation-duration: 0.001ms !important;
 }
 
 /* ---------- 2. 卡片 / KPI / 列表 ---------- */
@@ -5012,9 +5013,59 @@ html.is-theme-switching *::after {
   .toast { max-width: min(360px, calc(100vw - 24px)); bottom: calc(74px + env(safe-area-inset-bottom)); }
 }
 
-@media (max-width: 350px) {
-  .topbar-actions { gap: 2px; }
-  .topbar-actions .tool-btn { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
+@media (max-width: 390px) {
+  .topbar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "eyebrow eyebrow"
+      "title actions"
+      "hint hint"
+      "search search";
+    align-items: center;
+    padding: 10px 12px 10px;
+    gap: 4px 6px;
+  }
+  .topbar-copy {
+    display: contents;
+  }
+  .topbar-copy .eyebrow {
+    grid-area: eyebrow;
+    font-size: 9.5px;
+    letter-spacing: 0.1em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-bottom: -2px;
+  }
+  .topbar-copy h1 {
+    grid-area: title;
+    font-size: 18px;
+    line-height: 1.2;
+    min-width: 0;
+  }
+  .topbar-hint {
+    grid-area: hint;
+    font-size: 11.5px;
+    line-height: 1.4;
+    margin-top: 0;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+  .topbar-actions {
+    gap: 2px;
+  }
+  .topbar-actions .tool-btn {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
+  }
+  body.is-atlas-active .topbar {
+    grid-template-areas: "title actions";
+    padding: 6px 12px;
+    gap: 6px;
+  }
 }
 
 /* ---------- 5. 总览 KPI 卡片视觉升级（v2.6.2） ---------- */
@@ -7034,8 +7085,32 @@ body:has(.assembly-viewer:not([hidden])) .content {
 
 .perf-tier-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
+}
+
+@media (min-width: 641px) and (max-width: 1119px) {
+  .perf-tier-grid {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .perf-tier-grid .perf-tier-card {
+    grid-column: span 2;
+  }
+  .perf-tier-grid .perf-tier-card:nth-child(4),
+  .perf-tier-grid .perf-tier-card:nth-child(5) {
+    grid-column: span 3;
+  }
+}
+
+@media (min-width: 1120px) {
+  .perf-tier-grid {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .perf-tier-grid .perf-tier-card {
+    grid-column: auto;
+    padding: 11px 11px;
+    min-width: 0;
+  }
 }
 
 .perf-tier-card {
@@ -8382,7 +8457,6 @@ body:has(.assembly-viewer:not([hidden])) .content {
   .perf-switch-choices .btn {
     white-space: normal;
     height: auto;
-    min-height: 38px;
     padding: 8px 12px;
     line-height: 1.35;
   }
@@ -8391,18 +8465,23 @@ body:has(.assembly-viewer:not([hidden])) .content {
     width: 100%;
     white-space: normal;
     height: auto;
-    min-height: 38px;
     padding: 8px 12px;
   }
   .perf-status-pill,
   .db-action-btns .btn,
   .perf-save-actions .btn,
+  .perf-save-actions .btn.is-primary,
   .perf-switch-choices .btn,
   .perf-db-strip .btn,
   .perf-param-ctrl select,
   .perf-num-wrap input,
-  .perf-reset-one {
+  .perf-reset-one,
+  details.perf-advanced > summary {
     min-height: 44px;
+  }
+  details.perf-advanced > summary {
+    display: flex;
+    align-items: center;
   }
   .perf-group-actions {
     width: 100%;

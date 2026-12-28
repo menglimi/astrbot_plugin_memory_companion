@@ -186,6 +186,7 @@ def build_person_card(
     relationship_score: Any = None,
     relationship_phase: Any = "",
     memory_total: Any = None,
+    earliest_first_seen: Any = "",
     max_anchors: int = 8,
 ) -> dict[str, Any]:
     """把散在各处的线索拼成一张卡。缺什么就缺着，别编。"""
@@ -243,6 +244,16 @@ def build_person_card(
             if (_day(row.get("occurred_at")) or _day(row.get("created_at")))
         }
     )
+    first_seen = dates[0] if dates else ""
+    if not is_group:
+        for candidate in (
+            earliest_first_seen,
+            identity.get("earliest_first_seen"),
+            identity.get("first_met_at"),
+        ):
+            cand_day = _day(candidate)
+            if cand_day and (not first_seen or cand_day < first_seen):
+                first_seen = cand_day
 
     if is_group:
         score_value: int | None = None
@@ -271,7 +282,7 @@ def build_person_card(
         "relationship_label": _text(relationship_label, 40),
         "relationship_score": score_value,
         "relationship_phase": phase_text,
-        "first_seen": dates[0] if dates else "",
+        "first_seen": first_seen,
         "last_seen": dates[-1] if dates else "",
         "memory_count": len(rows),
         "memory_total": max(len(rows), total_value),

@@ -1203,6 +1203,544 @@
     };
   }
 
+  const SHORT_TERM_DEFAULTS = {
+    cross_window_recent_continuity_enabled: true,
+    cross_window_recent_minutes: 120,
+    cross_window_recent_event_limit: 6,
+    cross_window_group_to_private_enabled: true,
+    cross_window_group_to_group_enabled: true,
+    trusted_group_recent_private_mode: "off",
+    trusted_group_recent_private_owner_only: true,
+    trusted_group_recent_private_redact: true,
+    companion_v2_linked: false,
+    companion_v2_handles_model_memory: false,
+    companion_v2_dedup_enabled: true,
+    companion_v2_dedup_strategy: "standalone",
+    roles: {
+      companion: "我会永远陪着你 · 负责陪伴在场感、关系推进与多窗关系信号",
+      memory: "我会牢牢记住你 · 负责长期记忆沉淀 + 近窗跨窗口短期上下文衔接（按覆盖度协商去重）",
+    },
+  };
+
+  const TRUSTED_PRIVATE_MODE_LABELS = {
+    off: "关闭（最安全）",
+    summary_only: "仅安全摘要",
+    recent_turns: "近期完整轮次",
+  };
+
+  const TRUSTED_OWNER_ONLY_RISK_ZH =
+    "关闭后，信任群内其他成员发言时也可能触发你（主人）近期私聊上下文的承接，在多人公开群中存在私聊信息被旁人套出或外泄的风险。仅建议在纯个人测试群或极度信任的亲友小群中关闭。";
+
+  const TRUSTED_REDACT_RISK_ZH =
+    "关闭后，私聊中的手机号、身份证号、邮箱或密钥令牌等敏感内容将原样作为短期上下文带入信任群，Bot 回复时可能不慎复述隐私信息。请确认该信任群环境绝对安全后再关闭。";
+
+  function normalizeShortTermContext(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    const rawMode = compact(src.trusted_group_recent_private_mode || "off").toLowerCase();
+    const mode = rawMode === "summary_only" || rawMode === "recent_turns" ? rawMode : "off";
+    const rawMins = src.cross_window_recent_minutes;
+    const mins = rawMins === "" || rawMins === null || rawMins === undefined ? NaN : Number(rawMins);
+    const rawLim = src.cross_window_recent_event_limit;
+    const lim = rawLim === "" || rawLim === null || rawLim === undefined ? NaN : Number(rawLim);
+    return {
+      cross_window_recent_continuity_enabled:
+        typeof src.cross_window_recent_continuity_enabled === "boolean"
+          ? src.cross_window_recent_continuity_enabled
+          : SHORT_TERM_DEFAULTS.cross_window_recent_continuity_enabled,
+      cross_window_recent_minutes: Number.isFinite(mins) ? Math.max(0, Math.min(1440, Math.round(mins))) : SHORT_TERM_DEFAULTS.cross_window_recent_minutes,
+      cross_window_recent_event_limit: Number.isFinite(lim) ? Math.max(1, Math.min(64, Math.round(lim))) : SHORT_TERM_DEFAULTS.cross_window_recent_event_limit,
+      cross_window_group_to_private_enabled:
+        typeof src.cross_window_group_to_private_enabled === "boolean"
+          ? src.cross_window_group_to_private_enabled
+          : SHORT_TERM_DEFAULTS.cross_window_group_to_private_enabled,
+      cross_window_group_to_group_enabled:
+        typeof src.cross_window_group_to_group_enabled === "boolean"
+          ? src.cross_window_group_to_group_enabled
+          : SHORT_TERM_DEFAULTS.cross_window_group_to_group_enabled,
+      trusted_group_recent_private_mode: mode,
+      trusted_group_recent_private_owner_only:
+        typeof src.trusted_group_recent_private_owner_only === "boolean"
+          ? src.trusted_group_recent_private_owner_only
+          : true,
+      trusted_group_recent_private_redact:
+        typeof src.trusted_group_recent_private_redact === "boolean"
+          ? src.trusted_group_recent_private_redact
+          : true,
+      companion_v2_linked: Boolean(src.companion_v2_linked),
+      companion_v2_handles_model_memory: Boolean(src.companion_v2_handles_model_memory),
+      companion_v2_dedup_enabled:
+        typeof src.companion_v2_dedup_enabled === "boolean" ? src.companion_v2_dedup_enabled : true,
+      companion_v2_dedup_strategy: compact(src.companion_v2_dedup_strategy) || "standalone",
+      roles:
+        src.roles && typeof src.roles === "object"
+          ? {
+              companion: compact(src.roles.companion) || SHORT_TERM_DEFAULTS.roles.companion,
+              memory: compact(src.roles.memory) || SHORT_TERM_DEFAULTS.roles.memory,
+            }
+          : SHORT_TERM_DEFAULTS.roles,
+    };
+  }
+
+  function mergeAclPlans(plans) {
+    const upsertRuleMap = new Map();
+    const deleteRuleSet = new Set();
+    const upsertPolicyMap = new Map();
+    const deletePolicyMap = new Map();
+    (Array.isArray(plans) ? plans : []).forEach((plan) => {
+      if (!plan || typeof plan !== "object") return;
+      (plan.delete_rule_ids || []).forEach((id) => {
+        const clean = compact(id);
+        if (clean) deleteRuleSet.add(clean);
+      });
+      (plan.upsert_rules || []).forEach((rule) => {
+        if (!rule) return;
+        const rk =
+          winKey(rule.owner_scope, rule.owner_id) + ">" + winKey(rule.reader_scope, rule.reader_id);
+        upsertRuleMap.set(rk, rule);
+      });
+      (plan.upsert_policies || []).forEach((pol) => {
+        if (!pol) return;
+        const pk = winKey(pol.window_scope, pol.window_id);
+        upsertPolicyMap.set(pk, pol);
+        deletePolicyMap.delete(pk);
+      });
+      (plan.delete_policies || []).forEach((pol) => {
+        if (!pol) return;
+        const pk = winKey(pol.window_scope, pol.window_id);
+        if (!upsertPolicyMap.has(pk)) deletePolicyMap.set(pk, pol);
+      });
+    });
+    return {
+      upsert_rules: Array.from(upsertRuleMap.values()),
+      delete_rule_ids: Array.from(deleteRuleSet),
+      upsert_policies: Array.from(upsertPolicyMap.values()),
+      delete_policies: Array.from(deletePolicyMap.values()),
+    };
+  }
+
+  function detectActiveScenePreset(model) {
+    const st = normalizeShortTermContext(model && model.data && model.data.short_term_context);
+    const summary = model && model.data && model.data.diagnostics && model.data.diagnostics.strategy;
+    const p = summary || computeStrategyPostures(model);
+    const g2pAllOpen = p.g2pTotal > 0 && p.g2pAllowed === p.g2pTotal;
+    const g2pAllOff = p.g2pTotal > 0 && p.g2pAllowed === 0;
+    const p2gSafe = p.p2gTotal === 0 || p.p2gAllowed === 0;
+    const g2gAllIso = p.g2gTotal === 0 || p.g2gAllowed === 0;
+    const hasTrustedP2G = p.p2gAllowed > 0;
+
+    if (
+      g2pAllOff &&
+      p2gSafe &&
+      g2gAllIso &&
+      !st.cross_window_recent_continuity_enabled &&
+      st.trusted_group_recent_private_mode === "off"
+    ) {
+      return "strict_isolated";
+    }
+    if (
+      hasTrustedP2G &&
+      st.cross_window_recent_continuity_enabled &&
+      st.trusted_group_recent_private_mode !== "off"
+    ) {
+      return "trusted_circle";
+    }
+    if (
+      (p.g2pTotal === 0 || g2pAllOpen) &&
+      p2gSafe &&
+      st.cross_window_recent_continuity_enabled &&
+      st.cross_window_group_to_private_enabled &&
+      st.trusted_group_recent_private_mode === "off"
+    ) {
+      return "recommended";
+    }
+    return "custom";
+  }
+
+  function buildScenePresetBundle(sceneId, params) {
+    const data = (params && params.data) || {};
+    const vis = data.visibility_defaults || {};
+    const rules = Array.isArray(data.rules) ? data.rules : [];
+    const part = partitionWindows(data.windows || [], rules);
+
+    if (sceneId === "recommended") {
+      const stCur = normalizeShortTermContext(data.short_term_context);
+      const minsLabel =
+        stCur.cross_window_recent_minutes > 0
+          ? stCur.cross_window_recent_minutes
+          : SHORT_TERM_DEFAULTS.cross_window_recent_minutes;
+      const aclPlan = mergeAclPlans([
+        buildPresetPlan("global_private_read_all_groups", { data }),
+        buildPresetPlan("global_block_private_to_groups", { data }),
+      ]);
+      const shortTermValues = {
+        cross_window_recent_continuity_enabled: true,
+        cross_window_group_to_private_enabled: true,
+        trusted_group_recent_private_mode: "off",
+      };
+      return {
+        sceneId: "recommended",
+        title: "推荐方案：群 → 私单向全通，私 → 群严格隔离",
+        descZh: "私聊可自然承接全部群聊的长期与近 " + minsLabel + " 分钟短期记忆，同时所有群聊均不可见私聊内容。",
+        aclPlan,
+        shortTermValues,
+        summaryLines: [
+          "长期记忆：私聊可读全部真实群聊公开记忆；所有群聊不可见私聊记忆",
+          "短期上下文：开启跨窗口近窗衔接（群 → 私放行，私 → 群保持关闭）",
+        ],
+        riskWarnings: [],
+      };
+    }
+
+    if (sceneId === "trusted_circle") {
+      const groupKeys = Array.isArray(params && params.groupKeys) ? params.groupKeys : [];
+      const rawMode = compact((params && params.privateMode) || "summary_only").toLowerCase();
+      const privateMode = rawMode === "recent_turns" ? "recent_turns" : rawMode === "off" ? "off" : "summary_only";
+      const ownerOnly = params && typeof params.ownerOnly === "boolean" ? params.ownerOnly : true;
+      const redact = params && typeof params.redact === "boolean" ? params.redact : true;
+
+      // 1. Private -> trusted groups ALLOW, other groups blocked
+      const p2gPlan = buildPresetPlan("global_pick_private_to_groups", { data, groupKeys });
+      // 2. Ensure trusted groups -> private is also readable (bidirectional for chosen circle)
+      const g2pUpserts = [];
+      const g2pDeletes = [];
+      const ruleMap = indexRules(rules);
+      const allowKeySet = new Set(groupKeys);
+      part.realPrivates.forEach((priv) => {
+        const pId = compact(priv.id);
+        const pKey = winKey("private", pId);
+        part.realGroups.forEach((grp) => {
+          const gId = compact(grp.id);
+          const gKey = winKey("group", gId);
+          if (!allowKeySet.has(gKey)) return;
+          const existing = ruleMap[gKey + ">" + pKey];
+          if (vis.allow_group_public_in_private) {
+            if (existing && compact(existing.effect) === "deny" && compact(existing.id)) {
+              g2pDeletes.push(compact(existing.id));
+            }
+          } else if (!existing || compact(existing.effect) !== "allow") {
+            g2pUpserts.push({
+              owner_scope: "group",
+              owner_id: gId,
+              reader_scope: "private",
+              reader_id: pId,
+              effect: "allow",
+              enabled: true,
+            });
+          }
+        });
+      });
+
+      const aclPlan = mergeAclPlans([
+        p2gPlan,
+        { upsert_rules: g2pUpserts, delete_rule_ids: g2pDeletes, upsert_policies: [], delete_policies: [] },
+      ]);
+      const shortTermValues = {
+        cross_window_recent_continuity_enabled: true,
+        cross_window_group_to_private_enabled: true,
+        trusted_group_recent_private_mode: groupKeys.length ? privateMode : "off",
+        trusted_group_recent_private_owner_only: ownerOnly,
+        trusted_group_recent_private_redact: redact,
+      };
+      const riskWarnings = [];
+      if (groupKeys.length && privateMode !== "off") {
+        if (!ownerOnly) riskWarnings.push("已关闭「仅限主人本人发言时承接近期私聊」：" + TRUSTED_OWNER_ONLY_RISK_ZH);
+        if (!redact) riskWarnings.push("已关闭「承接近期私聊时自动脱敏隐私信息」：" + TRUSTED_REDACT_RISK_ZH);
+      }
+      return {
+        sceneId: "trusted_circle",
+        title: "亲友小群：选定群长短期双向互通",
+        descZh: groupKeys.length
+          ? "已选定 " + groupKeys.length + " 个亲友信任群开启私聊 ↔ 群聊双向互通，其余未勾选群仍与私聊严格隔离。"
+          : "未勾选任何信任群，将收口全部私聊 → 群聊规则并关闭信任群近期私聊承接。",
+        aclPlan,
+        shortTermValues,
+        summaryLines: [
+          "长期记忆：放行私聊 ↔ 已勾选的 " + groupKeys.length + " 个信任群双向读取，未勾选群禁止读取私聊",
+          "短期上下文：信任群私 → 群档位设为「" + (TRUSTED_PRIVATE_MODE_LABELS[shortTermValues.trusted_group_recent_private_mode] || "关闭") + "」",
+          "隐私护栏：仅主人本人触发 = " + (ownerOnly ? "开启（推荐）" : "已关闭（高风险）") + " · 自动脱敏 = " + (redact ? "开启（推荐）" : "已关闭（高风险）"),
+        ],
+        riskWarnings,
+      };
+    }
+
+    if (sceneId === "strict_isolated") {
+      const aclPlan = mergeAclPlans([
+        buildPresetPlan("global_groups_all_isolated", { data }),
+        buildPresetPlan("global_private_read_no_groups", { data }),
+        buildPresetPlan("global_block_private_to_groups", { data }),
+      ]);
+      const shortTermValues = {
+        cross_window_recent_continuity_enabled: false,
+        cross_window_group_to_private_enabled: false,
+        cross_window_group_to_group_enabled: false,
+        trusted_group_recent_private_mode: "off",
+      };
+      return {
+        sceneId: "strict_isolated",
+        title: "严格全隔离：群聊私聊互不串味",
+        descZh: "所有群聊彼此隔离，私聊与群聊长短期记忆完全互不相通，每个聊天窗口彻底独立。",
+        aclPlan,
+        shortTermValues,
+        summaryLines: [
+          "长期记忆：群 ↔ 群全部隔离，群 → 私全部屏蔽，私 → 群全部撤回（保留原有捕获/召回三态）",
+          "短期上下文：关闭跨窗口近窗衔接、群 → 私与私 → 群短期承接",
+        ],
+        riskWarnings: [],
+      };
+    }
+
+    return {
+      sceneId: compact(sceneId),
+      title: "自定义场景",
+      descZh: "",
+      aclPlan: { upsert_rules: [], delete_rule_ids: [], upsert_policies: [], delete_policies: [] },
+      shortTermValues: {},
+      summaryLines: [],
+      riskWarnings: [],
+    };
+  }
+
+  function renderScenePresetsDeck(model, host) {
+    const st = normalizeShortTermContext(model.data && model.data.short_term_context);
+    const summary = model.data && model.data.diagnostics && model.data.diagnostics.strategy;
+    const p = summary || computeStrategyPostures(model);
+    const activeScene = detectActiveScenePreset(model);
+    const badgeFn = host.badge;
+
+    // Long-term track status summary
+    let ltTone = "ok";
+    let ltText = "暂无足够窗口对照";
+    if (p.groupCount >= 1 && p.privateCount >= 1) {
+      const g2pTxt = p.g2pAllowed === p.g2pTotal ? "群→私全通" : p.g2pAllowed === 0 ? "群→私隔离" : "群→私部分(" + p.g2pAllowed + "/" + p.g2pTotal + ")";
+      const p2gTxt = p.p2gAllowed === 0 ? "私→群严格隔离" : "私→群已开 " + p.p2gAllowed + " 群";
+      ltTone = p.p2gAllowed > 0 ? "warn" : p.g2pAllowed === 0 ? "accent" : "ok";
+      ltText = g2pTxt + " · " + p2gTxt;
+    } else if (p.groupCount >= 2) {
+      ltTone = p.g2gAllowed === 0 ? "accent" : "ok";
+      ltText = p.g2gAllowed === 0 ? "群间已全部隔离" : "群间可互通 " + p.g2gAllowed + "/" + p.g2gTotal + " 对";
+    }
+
+    // Short-term track status summary
+    let stTone = "ok";
+    let stText = "";
+    if (!st.cross_window_recent_continuity_enabled || st.cross_window_recent_minutes <= 0) {
+      stTone = "muted";
+      stText = "跨窗近窗衔接已关闭";
+    } else {
+      const p2gMode = st.trusted_group_recent_private_mode;
+      const g2pShort = st.cross_window_group_to_private_enabled ? "群→私已开" : "群→私已关";
+      if (p2gMode === "off") {
+        stTone = "ok";
+        stText = "近 " + st.cross_window_recent_minutes + " 分钟 · " + g2pShort + " · 私→群关闭";
+      } else {
+        const modeZh = p2gMode === "recent_turns" ? "完整轮次" : "仅摘要";
+        const guardBits = [];
+        guardBits.push(st.trusted_group_recent_private_owner_only ? "仅主人触发" : "⚠全员可触发");
+        guardBits.push(st.trusted_group_recent_private_redact ? "自动脱敏" : "⚠未脱敏");
+        stTone = (!st.trusted_group_recent_private_owner_only || !st.trusted_group_recent_private_redact) ? "warn" : "accent";
+        stText = "近 " + st.cross_window_recent_minutes + " 分钟 · 信任群私→群(" + modeZh + " · " + guardBits.join(" · ") + ")";
+      }
+    }
+
+    const pluginTrackHtml = st.companion_v2_linked
+      ? '<div class="acl-dual-track-item" data-track="plugin">' +
+          '<i class="acl-track-dot" data-tone="accent" aria-hidden="true"></i>' +
+          '<span class="acl-track-label">双插件协作</span>' +
+          '<strong class="acl-track-val">双插件已协同 · 按覆盖度协商去重</strong>' +
+        "</div>"
+      : "";
+
+    const dualRoleNoteHtml = st.companion_v2_linked
+      ? '<div class="acl-dual-role-note">' +
+          "<span><b>分工说明：</b>" + escHtml(st.roles.companion) + "；" + escHtml(st.roles.memory) + "。</span>" +
+        "</div>"
+      : "";
+
+    const sceneCards = [
+      {
+        id: "recommended",
+        icon: "🌿",
+        tone: "ok",
+        tag: activeScene === "recommended" ? "当前生效" : "新手首选",
+        tagTone: activeScene === "recommended" ? "ok" : "accent",
+        title: "推荐：群 → 私单向全通，私 → 群严格隔离",
+        flow: "群聊 ──► 私聊 放行 · 私聊 ──✕ 群聊 隔离",
+        longDesc: "私聊可读全部群聊公开记忆；所有群聊均不可见私聊记忆",
+        shortDesc: "开启群 → 私近窗短期衔接（刚才在群里聊的事，回私聊接着聊）；私 → 群保持关闭",
+        btnLabel: activeScene === "recommended" ? "✓ 当前方案 · 重新校准" : "一键应用推荐方案",
+        primary: activeScene !== "recommended",
+      },
+      {
+        id: "trusted_circle",
+        icon: "🤝",
+        tone: "accent",
+        tag: activeScene === "trusted_circle" ? "当前生效" : "亲友/主群",
+        tagTone: activeScene === "trusted_circle" ? "ok" : "warn",
+        title: "亲友小群：选定群长短期双向互通",
+        flow: "私聊 ◄──► 指定信任群 · 其他群 ──✕ 隔离",
+        longDesc: "仅对勾选的亲友信任群放行私聊 ↔ 群聊双向记忆，其他群照常隔离",
+        shortDesc: "可按需开启信任群私 → 群短期承接（仅摘要/完整轮次），并自由配置「仅主人触发」「自动脱敏」",
+        btnLabel: activeScene === "trusted_circle" ? "调整亲友群与护栏…" : "选择亲友群并配置…",
+        primary: false,
+      },
+      {
+        id: "strict_isolated",
+        icon: "🔒",
+        tone: "private",
+        tag: activeScene === "strict_isolated" ? "当前生效" : "最高隐私",
+        tagTone: activeScene === "strict_isolated" ? "ok" : "",
+        title: "严格全隔离：群聊私聊互不串味",
+        flow: "群聊 ✕ 群聊 · 群聊 ✕ 私聊 全向独立",
+        longDesc: "所有群聊彼此隔离，私聊不读任何群，群聊不可见任何私聊记忆",
+        shortDesc: "关闭跨窗口近窗短期衔接与私 → 群承接，每个聊天窗口彻底独立",
+        btnLabel: activeScene === "strict_isolated" ? "✓ 当前方案 · 重新校准" : "一键启用严格全隔离",
+        primary: false,
+      },
+    ];
+
+    const sceneCardsHtml = sceneCards
+      .map((card) => {
+        const isCurrent = activeScene === card.id;
+        return (
+          '<article class="acl-scene-card' + (isCurrent ? " is-current" : "") + '" data-scene-preset="' + card.id + '">' +
+            '<div class="acl-scene-card-head">' +
+              '<span class="acl-scene-icon" data-tone="' + card.tone + '" aria-hidden="true">' + card.icon + "</span>" +
+              '<div class="acl-scene-title-wrap">' +
+                "<strong>" + escHtml(card.title) + "</strong>" +
+                '<span class="acl-scene-flow">' + escHtml(card.flow) + "</span>" +
+              "</div>" +
+              badgeFn(card.tag, card.tagTone) +
+            "</div>" +
+            '<dl class="acl-scene-tracks">' +
+              "<div><dt>长期记忆</dt><dd>" + escHtml(card.longDesc) + "</dd></div>" +
+              "<div><dt>短期上下文</dt><dd>" + escHtml(card.shortDesc) + "</dd></div>" +
+            "</dl>" +
+            '<div class="acl-scene-foot">' +
+              '<button class="acl-scene-btn' + (card.primary ? " is-primary" : "") + (isCurrent ? " is-active" : "") + '" type="button" data-acl-scene="' + card.id + '">' +
+                escHtml(card.btnLabel) +
+              "</button>" +
+            "</div>" +
+          "</article>"
+        );
+      })
+      .join("");
+
+    const shortTermOpen =
+      st.trusted_group_recent_private_mode !== "off" ||
+      !st.trusted_group_recent_private_owner_only ||
+      !st.trusted_group_recent_private_redact ||
+      p.p2gAllowed > 0;
+
+    const ownerRiskHidden = st.trusted_group_recent_private_owner_only ? " hidden" : "";
+    const redactRiskHidden = st.trusted_group_recent_private_redact ? " hidden" : "";
+
+    const shortTermPanelHtml =
+      '<details class="acl-details acl-shortterm-details"' + (shortTermOpen ? " open" : "") + ">" +
+        "<summary>" +
+          "<div>" +
+            '<b style="font-size:13px;color:var(--text)">🧭 短期跨窗上下文与信任群隐私护栏（独立可调）</b>' +
+            '<div style="font-size:11.5px;color:var(--text-3);margin-top:2px">长期记忆靠下方拓扑规则控制；「刚才聊到的事」短期衔接与信任群护栏可在此精细开关。</div>' +
+          "</div>" +
+          '<div class="acl-shortterm-summary-badges">' +
+            badgeFn(st.cross_window_recent_continuity_enabled ? "近窗衔接：开" : "近窗衔接：关", st.cross_window_recent_continuity_enabled ? "ok" : "") +
+            badgeFn("私→群：" + (TRUSTED_PRIVATE_MODE_LABELS[st.trusted_group_recent_private_mode] || "关闭"), st.trusted_group_recent_private_mode === "off" ? "" : "accent") +
+          "</div>" +
+        "</summary>" +
+        '<div class="acl-details-body acl-shortterm-body">' +
+          '<div class="acl-shortterm-row">' +
+            '<label class="acl-toggle-row">' +
+              '<input type="checkbox" id="aclStEnabled" data-st-field="cross_window_recent_continuity_enabled"' + (st.cross_window_recent_continuity_enabled ? " checked" : "") + " />" +
+              "<span><strong>开启跨窗口近期上下文衔接</strong><small>刚在群里/私聊聊完切窗口时，自然承接近窗短期对话（仅走临时区，零 KV-Cache 失效）</small></span>" +
+            "</label>" +
+            '<label class="acl-toggle-row">' +
+              '<input type="checkbox" id="aclStG2P" data-st-field="cross_window_group_to_private_enabled"' + (st.cross_window_group_to_private_enabled ? " checked" : "") + " />" +
+              "<span><strong>允许群聊 → 私聊近窗承接</strong><small>支持只读直窥 5 分钟未落库静默缓冲，群里刚说完切私聊立刻接得上</small></span>" +
+            "</label>" +
+            '<label class="acl-toggle-row">' +
+              '<input type="checkbox" id="aclStG2G" data-st-field="cross_window_group_to_group_enabled"' + (st.cross_window_group_to_group_enabled ? " checked" : "") + " />" +
+              "<span><strong>允许群聊 → 群聊近窗承接</strong><small>仅对已在拓扑中显式允许跨群读取的群生效</small></span>" +
+            "</label>" +
+            '<label class="acl-minutes-field">' +
+              '<span class="acl-minutes-copy"><strong>近窗回溯时间（分钟）</strong><small>0 = 禁用，默认 ' + SHORT_TERM_DEFAULTS.cross_window_recent_minutes + '，支持 0–1440</small></span>' +
+              '<span class="acl-minutes-control">' +
+                '<input class="acl-minutes-input" type="number" min="0" max="1440" step="5" id="aclStMinutes" data-st-field="cross_window_recent_minutes" value="' + escHtml(String(st.cross_window_recent_minutes)) + '" />' +
+                '<span class="acl-unit">分钟</span>' +
+              "</span>" +
+            "</label>" +
+          "</div>" +
+
+          '<div class="acl-trusted-guard-box">' +
+            '<div class="acl-trusted-guard-head">' +
+              "<div>" +
+                "<strong>信任群承接近期私聊档位（私 → 群短期上下文）</strong>" +
+                "<small>仅对已在拓扑中显式授权「私聊 → 群聊 ALLOW」的信任群生效；未授权群永远不会读到私聊。</small>" +
+              "</div>" +
+              '<div class="acl-shortterm-seg" role="radiogroup" aria-label="信任群承接近期私聊档位" data-st-mode-group>' +
+                '<button class="acl-shortterm-seg-btn' + (st.trusted_group_recent_private_mode === "off" ? " is-active" : "") + '" type="button" role="radio" aria-checked="' + (st.trusted_group_recent_private_mode === "off" ? "true" : "false") + '" data-st-mode="off">关闭</button>' +
+                '<button class="acl-shortterm-seg-btn' + (st.trusted_group_recent_private_mode === "summary_only" ? " is-active" : "") + '" type="button" role="radio" aria-checked="' + (st.trusted_group_recent_private_mode === "summary_only" ? "true" : "false") + '" data-st-mode="summary_only" data-tone="accent">仅安全摘要</button>' +
+                '<button class="acl-shortterm-seg-btn' + (st.trusted_group_recent_private_mode === "recent_turns" ? " is-active" : "") + '" type="button" role="radio" aria-checked="' + (st.trusted_group_recent_private_mode === "recent_turns" ? "true" : "false") + '" data-st-mode="recent_turns" data-tone="warn">近期完整轮次</button>' +
+              "</div>" +
+            "</div>" +
+
+            '<div class="acl-guard-switches">' +
+              '<div class="acl-guard-item">' +
+                '<label class="acl-toggle-row">' +
+                  '<input type="checkbox" id="aclStOwnerOnly" data-st-field="trusted_group_recent_private_owner_only"' + (st.trusted_group_recent_private_owner_only ? " checked" : "") + " />" +
+                  "<span><strong>仅限主人本人发言时承接近期私聊</strong><small>默认开启（推荐）：只有私聊主人本人在信任群发言时，才承接该主人的近期私聊上下文。</small></span>" +
+                "</label>" +
+                '<div class="acl-risk-callout" id="aclStOwnerRisk" role="alert"' + ownerRiskHidden + ">" +
+                  "<strong>⚠️ 风险提示：</strong>" + escHtml(TRUSTED_OWNER_ONLY_RISK_ZH) +
+                "</div>" +
+              "</div>" +
+              '<div class="acl-guard-item">' +
+                '<label class="acl-toggle-row">' +
+                  '<input type="checkbox" id="aclStRedact" data-st-field="trusted_group_recent_private_redact"' + (st.trusted_group_recent_private_redact ? " checked" : "") + " />" +
+                  "<span><strong>承接近期私聊时自动脱敏隐私信息</strong><small>默认开启（推荐）：带入信任群前自动脱敏手机号、身份证号、邮箱与密钥令牌。</small></span>" +
+                "</label>" +
+                '<div class="acl-risk-callout" id="aclStRedactRisk" role="alert"' + redactRiskHidden + ">" +
+                  "<strong>⚠️ 风险提示：</strong>" + escHtml(TRUSTED_REDACT_RISK_ZH) +
+                "</div>" +
+              "</div>" +
+            "</div>" +
+
+            '<div class="acl-shortterm-actions">' +
+              '<span class="acl-shortterm-hint">修改上方短期衔接或护栏设置后，点击保存立即热生效（无需重启）。</span>' +
+              '<button class="btn is-primary acl-save-st-btn" type="button" id="aclShortTermSave">保存短期上下文设置</button>' +
+            "</div>" +
+          "</div>" +
+        "</div>" +
+      "</details>";
+
+    return (
+      '<section class="acl-scene-deck" aria-label="一键场景预设与双轨状态">' +
+        '<div class="acl-scene-header">' +
+          '<div class="acl-scene-header-copy">' +
+            "<h3>✨ 萌新向导 · 一键场景预设</h3>" +
+            "<span>长期记忆管「过往印象与总结」，短期上下文管「刚才聊到的事」——选好场景，长短期规则一次配齐。</span>" +
+          "</div>" +
+        "</div>" +
+
+        '<div class="acl-dual-track-strip' + (st.companion_v2_linked ? "" : " is-two-col") + '" role="status" aria-label="长短期双轨状态">' +
+          '<div class="acl-dual-track-item" data-track="long">' +
+            '<i class="acl-track-dot" data-tone="' + ltTone + '" aria-hidden="true"></i>' +
+            '<span class="acl-track-label">长期记忆</span>' +
+            '<strong class="acl-track-val">' + escHtml(ltText) + "</strong>" +
+          "</div>" +
+          '<div class="acl-dual-track-item" data-track="short">' +
+            '<i class="acl-track-dot" data-tone="' + stTone + '" aria-hidden="true"></i>' +
+            '<span class="acl-track-label">短期上下文</span>' +
+            '<strong class="acl-track-val">' + escHtml(stText) + "</strong>" +
+          "</div>" +
+          pluginTrackHtml +
+        "</div>" +
+        dualRoleNoteHtml +
+
+        '<div class="acl-scene-grid">' + sceneCardsHtml + "</div>" +
+        shortTermPanelHtml +
+      "</section>"
+    );
+  }
+
   function renderStrategyDeck(model, host) {
     const p = computeStrategyPostures(model);
     const badgeFn = host.badge;
@@ -2135,6 +2673,7 @@
       '<div class="acl-root">' +
         modeBar +
         kpiRow +
+        renderScenePresetsDeck(model, host) +
         renderStrategyDeck(model, host) +
         renderBaselineBar(data.visibility_defaults || {}, host.badge) +
         renderDiagnosticsBanner(diag) +
@@ -2490,6 +3029,218 @@
     }
   }
 
+  async function runSceneBundleConfirm(bundle, host) {
+    const plan = bundle.aclPlan || { upsert_rules: [], delete_rule_ids: [], upsert_policies: [], delete_policies: [] };
+    const stValues = bundle.shortTermValues || {};
+    const totalAclOps =
+      (plan.upsert_rules || []).length +
+      (plan.delete_rule_ids || []).length +
+      (plan.upsert_policies || []).length +
+      (plan.delete_policies || []).length;
+    const hasStOps = Object.keys(stValues).length > 0;
+    if (totalAclOps === 0 && !hasStOps) {
+      host.toast("当前已经是目标方案，无需修改", "ok");
+      return;
+    }
+
+    let preview = null;
+    if (totalAclOps > 0) {
+      try {
+        preview = await host.withBusy("正在生成场景变更预览…", () =>
+          host.api.aclBatch(Object.assign({ dry_run: true }, plan))
+        );
+      } catch (err) {
+        host.toast("预览失败：" + (err && err.message ? err.message : "未知错误"), "error");
+        return;
+      }
+    }
+
+    const sum = (preview && preview.summary) || {};
+    const pairs = Array.isArray(preview && preview.affected_pairs) ? preview.affected_pairs : [];
+    const diffHtml = totalAclOps > 0
+      ? pairs.length
+        ? '<div class="acl-diff-list">' +
+            pairs
+              .map(
+                (p) =>
+                  '<div class="acl-diff-row">' +
+                    "<span><b>" + escHtml(p.reader_name) + "</b> ← " + escHtml(p.owner_name) + "</span>" +
+                    "<span>" +
+                      (p.before_allowed ? "✅ 可读" : "🚫 不可读") + " → " +
+                      (p.after_allowed ? "<b>✅ 可读</b>" : "<b>🚫 不可读</b>") +
+                    "</span>" +
+                  "</div>"
+              )
+              .join("") +
+          "</div>"
+        : '<div class="acl-posture-box">长期记忆规则已处于一致状态，本次将同步更新短期上下文设置。</div>'
+      : '<div class="acl-posture-box">长期记忆规则无需变动，本次仅应用短期上下文与隐私护栏设置。</div>';
+
+    const linesHtml = (bundle.summaryLines || []).length
+      ? '<ul class="acl-scene-preview-list">' +
+          bundle.summaryLines.map((line) => "<li>" + escHtml(line) + "</li>").join("") +
+        "</ul>"
+      : "";
+
+    const warnHtml = (bundle.riskWarnings || []).length
+      ? '<div class="acl-risk-callout" role="alert">' +
+          bundle.riskWarnings.map((w) => "<div><b>⚠️ 风险确认：</b>" + escHtml(w) + "</div>").join("") +
+        "</div>"
+      : "";
+
+    const body =
+      '<div style="font-size:12.5px;color:var(--text-2);line-height:1.6">' + escHtml(bundle.descZh || "") + "</div>" +
+      linesHtml +
+      warnHtml +
+      '<div class="pill-row">' +
+        host.badge("规则变更 " + ((sum.upsert_rules || 0) + (sum.delete_rules || 0)) + " 条", "accent") +
+        host.badge("单窗策略 " + (sum.upsert_policies || 0) + " 个", "") +
+        host.badge("互通变化 " + (sum.effective_access_changes || 0) + " 对", sum.effective_access_changes ? "ok" : "") +
+        host.badge("短期配置 " + Object.keys(stValues).length + " 项", hasStOps ? "accent" : "") +
+      "</div>" +
+      diffHtml;
+
+    const foot =
+      '<button class="btn is-sm is-ghost" type="button" data-modal-close>取消</button>' +
+      '<button class="btn is-sm is-primary" type="button" id="aclConfirmSceneApply">确认应用此场景方案</button>';
+
+    openModal("场景方案预览 · " + (bundle.title || ""), body, foot, (overlay, close) => {
+      const btn = overlay.querySelector("#aclConfirmSceneApply");
+      if (!btn) return;
+      btn.addEventListener("click", async () => {
+        close();
+        try {
+          await host.withBusy("正在应用长短期场景方案…", async () => {
+            if (totalAclOps > 0) {
+              await host.api.aclBatch(Object.assign({ dry_run: false }, plan));
+            }
+            if (hasStOps && host.api && typeof host.api.updateShortTermConfig === "function") {
+              await host.api.updateShortTermConfig(stValues);
+            }
+            host.toast("场景方案已生效", "ok");
+            await host.refreshInPlace();
+          });
+        } catch (err) {
+          host.toast("应用方案失败：" + ((err && err.message) || "请稍后重试"), "error");
+        }
+      });
+    });
+  }
+
+  function openScenePresetAction(sceneId, model, host) {
+    const { data, part, effMap } = model;
+    if (sceneId === "recommended" || sceneId === "strict_isolated") {
+      const bundle = buildScenePresetBundle(sceneId, { data });
+      runSceneBundleConfirm(bundle, host);
+      return;
+    }
+
+    if (sceneId === "trusted_circle") {
+      const st = normalizeShortTermContext(data.short_term_context);
+      const groups = part.realGroups;
+      const privates = part.realPrivates;
+      const initMode = st.trusted_group_recent_private_mode === "recent_turns" ? "recent_turns" : "summary_only";
+      const checks = groups.length
+        ? groups
+            .map((g) => {
+              const gk = winKey("group", g.id);
+              const anyAllowed = privates.some((p) => {
+                const pk = winKey("private", p.id);
+                const v = effMap[pk + ">" + gk];
+                return Boolean(v && v.effective_allowed);
+              });
+              return (
+                '<label class="acl-check-card"><input type="checkbox" name="aclSceneTrustedGrp" value="' + escHtml(gk) + '"' + (anyAllowed ? " checked" : "") + " />" +
+                  "<span>" + escHtml(windowDisplayName(g)) + "</span></label>"
+              );
+            })
+            .join("")
+        : '<div class="acl-posture-box">当前暂无真实群聊窗口；仍可先预设信任群短期承接档位与隐私护栏，日后加群授权后即自动生效。</div>';
+
+      const modalBody =
+        '<div style="font-size:12.5px;color:var(--text-2);line-height:1.6">勾选信任的亲友小群：将放行<b>私聊 ↔ 信任群</b>长短期双向记忆，未勾选的群继续与私聊严格隔离。</div>' +
+        '<div class="acl-check-grid">' + checks + "</div>" +
+        '<div class="acl-trusted-guard-box">' +
+          '<div class="acl-trusted-guard-head">' +
+            "<div><strong>信任群短期承接近期私聊档位</strong><small>选择在信任群聊天时如何带入你刚才的私聊上下文</small></div>" +
+            '<div class="acl-shortterm-seg" role="radiogroup" aria-label="亲友群短期私聊档位" data-modal-st-mode-group>' +
+              '<button class="acl-shortterm-seg-btn' + (initMode === "off" ? " is-active" : "") + '" type="button" role="radio" aria-checked="' + (initMode === "off" ? "true" : "false") + '" data-modal-st-mode="off">仅长期</button>' +
+              '<button class="acl-shortterm-seg-btn' + (initMode === "summary_only" ? " is-active" : "") + '" type="button" role="radio" aria-checked="' + (initMode === "summary_only" ? "true" : "false") + '" data-modal-st-mode="summary_only" data-tone="accent">仅安全摘要</button>' +
+              '<button class="acl-shortterm-seg-btn' + (initMode === "recent_turns" ? " is-active" : "") + '" type="button" role="radio" aria-checked="' + (initMode === "recent_turns" ? "true" : "false") + '" data-modal-st-mode="recent_turns" data-tone="warn">近期完整轮次</button>' +
+            "</div>" +
+          "</div>" +
+          '<div class="acl-guard-switches">' +
+            '<div class="acl-guard-item">' +
+              '<label class="acl-toggle-row">' +
+                '<input type="checkbox" id="aclModalOwnerOnly"' + (st.trusted_group_recent_private_owner_only ? " checked" : "") + " />" +
+                "<span><strong>仅限主人本人发言时承接近期私聊</strong><small>默认开启（推荐）：仅当主人本人在群内发言时才承接近期私聊。</small></span>" +
+              "</label>" +
+              '<div class="acl-risk-callout" id="aclModalOwnerRisk" role="alert"' + (st.trusted_group_recent_private_owner_only ? " hidden" : "") + ">" +
+                "<strong>⚠️ 风险提示：</strong>" + escHtml(TRUSTED_OWNER_ONLY_RISK_ZH) +
+              "</div>" +
+            "</div>" +
+            '<div class="acl-guard-item">' +
+              '<label class="acl-toggle-row">' +
+                '<input type="checkbox" id="aclModalRedact"' + (st.trusted_group_recent_private_redact ? " checked" : "") + " />" +
+                "<span><strong>承接近期私聊时自动脱敏隐私信息</strong><small>默认开启（推荐）：自动脱敏手机号、证件号、邮箱与密钥。</small></span>" +
+              "</label>" +
+              '<div class="acl-risk-callout" id="aclModalRedactRisk" role="alert"' + (st.trusted_group_recent_private_redact ? " hidden" : "") + ">" +
+                "<strong>⚠️ 风险提示：</strong>" + escHtml(TRUSTED_REDACT_RISK_ZH) +
+              "</div>" +
+            "</div>" +
+          "</div>" +
+        "</div>";
+
+      openModal(
+        "配置亲友小群双向互通",
+        modalBody,
+        '<button class="btn is-sm is-ghost" type="button" data-modal-close>取消</button>' +
+          '<button class="btn is-sm is-primary" type="button" id="aclSceneTrustedNext">下一步：查看变更预览 ›</button>',
+        (overlay, close) => {
+          let chosenMode = initMode;
+          const modeBtns = Array.from(overlay.querySelectorAll("[data-modal-st-mode]"));
+          modeBtns.forEach((btn) => {
+            btn.addEventListener("click", () => {
+              chosenMode = btn.dataset.modalStMode || "summary_only";
+              modeBtns.forEach((b) => {
+                const active = b === btn;
+                b.classList.toggle("is-active", active);
+                b.setAttribute("aria-checked", active ? "true" : "false");
+              });
+            });
+          });
+          const ownerCb = overlay.querySelector("#aclModalOwnerOnly");
+          const ownerRisk = overlay.querySelector("#aclModalOwnerRisk");
+          if (ownerCb && ownerRisk) {
+            ownerCb.addEventListener("change", () => { ownerRisk.hidden = ownerCb.checked; });
+          }
+          const redactCb = overlay.querySelector("#aclModalRedact");
+          const redactRisk = overlay.querySelector("#aclModalRedactRisk");
+          if (redactCb && redactRisk) {
+            redactCb.addEventListener("change", () => { redactRisk.hidden = redactCb.checked; });
+          }
+          const nextBtn = overlay.querySelector("#aclSceneTrustedNext");
+          if (nextBtn) {
+            nextBtn.addEventListener("click", () => {
+              const picked = Array.from(overlay.querySelectorAll('input[name="aclSceneTrustedGrp"]:checked')).map((i) => i.value);
+              const ownerOnly = ownerCb ? ownerCb.checked : true;
+              const redact = redactCb ? redactCb.checked : true;
+              close();
+              const bundle = buildScenePresetBundle("trusted_circle", {
+                data,
+                groupKeys: picked,
+                privateMode: chosenMode,
+                ownerOnly,
+                redact,
+              });
+              runSceneBundleConfirm(bundle, host);
+            });
+          }
+        }
+      );
+    }
+  }
+
   function openStrategyAction(actionId, model, host) {
     const { data, part, effMap, policyMap } = model;
 
@@ -2713,6 +3464,81 @@
         if (target) openPresetWizard("isolate_window", Object.assign({}, model, { selected: target }), host);
       });
     });
+
+    // Top one-click scene preset cards
+    $$("[data-acl-scene]", node).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        openScenePresetAction(btn.dataset.aclScene, model, host);
+      });
+    });
+
+    // Inline short-term cross-window & trusted-group guardrail controls
+    const stInitial = normalizeShortTermContext(data.short_term_context);
+    let currentStMode = stInitial.trusted_group_recent_private_mode;
+    const stModeBtns = $$("[data-st-mode]", node);
+    stModeBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        currentStMode = btn.dataset.stMode || "off";
+        stModeBtns.forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle("is-active", active);
+          b.setAttribute("aria-checked", active ? "true" : "false");
+        });
+      });
+    });
+    const stOwnerCb = $("#aclStOwnerOnly", node);
+    const stOwnerRisk = $("#aclStOwnerRisk", node);
+    if (stOwnerCb && stOwnerRisk) {
+      stOwnerCb.addEventListener("change", () => {
+        stOwnerRisk.hidden = stOwnerCb.checked;
+      });
+    }
+    const stRedactCb = $("#aclStRedact", node);
+    const stRedactRisk = $("#aclStRedactRisk", node);
+    if (stRedactCb && stRedactRisk) {
+      stRedactCb.addEventListener("change", () => {
+        stRedactRisk.hidden = stRedactCb.checked;
+      });
+    }
+    const stSaveBtn = $("#aclShortTermSave", node);
+    if (stSaveBtn) {
+      stSaveBtn.addEventListener("click", async () => {
+        const enabledEl = $("#aclStEnabled", node);
+        const g2pEl = $("#aclStG2P", node);
+        const g2gEl = $("#aclStG2G", node);
+        const minsEl = $("#aclStMinutes", node);
+        const rawMinsText = minsEl ? String(minsEl.value == null ? "" : minsEl.value).trim() : "";
+        const fallbackMins = Number.isFinite(stInitial.cross_window_recent_minutes)
+          ? stInitial.cross_window_recent_minutes
+          : SHORT_TERM_DEFAULTS.cross_window_recent_minutes;
+        const rawMins = rawMinsText === "" ? fallbackMins : Number(rawMinsText);
+        const clampedMins = Number.isFinite(rawMins)
+          ? Math.max(0, Math.min(1440, Math.round(rawMins)))
+          : SHORT_TERM_DEFAULTS.cross_window_recent_minutes;
+        const values = {
+          cross_window_recent_continuity_enabled: enabledEl ? enabledEl.checked : stInitial.cross_window_recent_continuity_enabled,
+          cross_window_group_to_private_enabled: g2pEl ? g2pEl.checked : stInitial.cross_window_group_to_private_enabled,
+          cross_window_group_to_group_enabled: g2gEl ? g2gEl.checked : stInitial.cross_window_group_to_group_enabled,
+          cross_window_recent_minutes: clampedMins,
+          trusted_group_recent_private_mode: currentStMode,
+          trusted_group_recent_private_owner_only: stOwnerCb ? stOwnerCb.checked : true,
+          trusted_group_recent_private_redact: stRedactCb ? stRedactCb.checked : true,
+        };
+        if (!host.api || typeof host.api.updateShortTermConfig !== "function") {
+          host.toast("当前面板版本不支持保存短期上下文设置", "error");
+          return;
+        }
+        try {
+          await host.withBusy("正在保存短期上下文与隐私护栏设置…", async () => {
+            await host.api.updateShortTermConfig(values);
+            host.toast("短期上下文设置已保存并热生效", "ok");
+            await host.refreshInPlace();
+          });
+        } catch (err) {
+          host.toast("保存短期上下文设置失败：" + ((err && err.message) || "请稍后重试"), "error");
+        }
+      });
+    }
 
     // Top quick strategy cards
     $$("[data-acl-strategy]", node).forEach((btn) => {
@@ -3256,6 +4082,9 @@
     triStateToValue,
     effectiveBadgeMeta,
     computeStrategyPostures,
+    normalizeShortTermContext,
+    detectActiveScenePreset,
+    buildScenePresetBundle,
     buildPresetPlan,
     render,
     mount,

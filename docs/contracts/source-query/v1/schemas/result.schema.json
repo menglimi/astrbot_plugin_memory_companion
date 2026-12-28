@@ -234,7 +234,10 @@
           "minLength": 1
         },
         "source_kind": {
-          "const": "stored_message"
+          "enum": [
+            "stored_message",
+            "buffered_group_message"
+          ]
         },
         "speaker_role": {
           "enum": [
@@ -313,7 +316,11 @@
       ],
       "properties": {
         "scope": {
-          "const": "current_session_only"
+          "enum": [
+            "current_session_only",
+            "authorized_groups",
+            "authorized_all"
+          ]
         },
         "time_basis": {
           "const": "message_observation"
@@ -342,6 +349,7 @@
           "enum": [
             "literal_terms_any",
             "range",
+            "recent",
             "context",
             "read"
           ]
@@ -377,6 +385,7 @@
             "fts5_trigram",
             "partition_substring",
             "time_range",
+            "recent_sources",
             "source_context",
             "source_read"
           ]
@@ -438,10 +447,20 @@
           "enum": [
             "search",
             "range",
+            "recent",
             "context",
             "read"
           ],
           "default": "search"
+        },
+        "target_scope": {
+          "type": "string",
+          "enum": [
+            "current",
+            "authorized_groups",
+            "authorized_all"
+          ],
+          "default": "current"
         },
         "terms": {
           "type": "array",

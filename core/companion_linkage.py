@@ -42,6 +42,7 @@ from .latency import (
 from .laya_turn_bundle import evaluate_shared_recall_bundle
 from .memory_revision import current_memory
 from .models import SearchResult, SessionContext
+from .companion_vision_bridge import attach_companion_vision_listener, detach_companion_vision_listener
 
 REGISTRY_ATTRIBUTE = "_private_companion_memory_providers"
 PROVIDER_API_VERSION = "companion.external-memory.v1"
@@ -475,6 +476,7 @@ class CompanionMemoryLinkage:
         self._registry = registry
         self._unregister_attr = unregister_attr
         self._bind_service_linkage()
+        attach_companion_vision_listener(self)
         logger.info(
             "[MemoryCompanion] 已向 private_companion 注册外部记忆 provider id=%s",
             PROVIDER_ID,
@@ -482,6 +484,7 @@ class CompanionMemoryLinkage:
         return True
 
     def unregister(self) -> None:
+        detach_companion_vision_listener(self)
         registry, registration_id = self._registry, self._registration_id
         unregister_attr = getattr(self, "_unregister_attr", "unregister")
         self._registry = None

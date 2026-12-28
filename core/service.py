@@ -3392,7 +3392,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         window = getattr(self, "_group_capture_window", None)
         if window is None:
             return False
-        return window.record_silent_message(
+        ok = window.record_silent_message(
             session_id=ctx.session_id,
             platform=ctx.platform,
             bot_id=ctx.bot_id,
@@ -3403,7 +3403,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             message_id=ctx.message_id,
             message_text=message_text,
             observed_at=self._event_source_occurred_at(event, observed_at),
+            persona_id=clean_text(getattr(ctx, "persona_id", ""), 96),
         )
+        if ok:
+            from .cross_window_bridge import get_cross_scope_activity_cache
+            get_cross_scope_activity_cache(self).record(
+                bot_id=ctx.bot_id, platform=ctx.platform, persona_id=ctx.persona_id,
+                user_id=ctx.user_id, scope="group", session_id=ctx.session_id,
+            )
+        return ok
 
     def _engage_group_capture_window(self, ctx: SessionContext) -> list[BufferedGroupMessage]:
         window = getattr(self, "_group_capture_window", None)
@@ -6176,8 +6184,18 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         return clean_text(f"[引用链上下文] {reply_context}", 2000)
 
     def _cross_window_event_metadata(self, ctx: SessionContext) -> dict[str, str]:
+        owner_bot_id = clean_text(self._bot_subject_id(ctx), 120)
+        from .cross_window_bridge import get_cross_scope_activity_cache
+        get_cross_scope_activity_cache(self).record(
+            bot_id=owner_bot_id,
+            platform=clean_text(ctx.platform, 80),
+            persona_id=clean_text(ctx.persona_id, 96),
+            user_id=clean_text(ctx.user_id, 120),
+            scope=clean_text(ctx.scope, 24),
+            session_id=clean_text(ctx.session_id, 200),
+        )
         return {
-            "owner_bot_id": clean_text(self._bot_subject_id(ctx), 120),
+            "owner_bot_id": owner_bot_id,
             "persona_id": clean_text(ctx.persona_id, 96),
             "platform": clean_text(ctx.platform, 80),
             "participant_user_id": clean_text(ctx.user_id, 120),
@@ -15547,10 +15565,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
         platform = clean_text(getattr(ctx, "platform", ""), 40)
         bot_id = self._bot_subject_id(ctx)
+        persona_id = clean_text(getattr(ctx, "persona_id", ""), 120)
         current = await self.store.person_weight(
             user_id=user_id,
             platform=platform,
             bot_id=bot_id,
+            persona_id=persona_id,
         )
         try:
             current_weight = int(current.get("weight") or 0)
@@ -15588,7 +15608,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     user_id=user_id, correction=0, platform=platform, bot_id=bot_id
                 )
                 info = await self.store.person_weight(
-                    user_id=user_id, platform=platform, bot_id=bot_id, max_age_seconds=0
+                    user_id=user_id,
+                    platform=platform,
+                    bot_id=bot_id,
+                    max_age_seconds=0,
+                    persona_id=persona_id,
                 )
             else:
                 info = await self.store.set_person_weight(
@@ -17732,6 +17756,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return {"ok": False, "code": "user_required"}
         platform = clean_text(getattr(ctx, "platform", ""), 40)
         bot_id = clean_text(getattr(ctx, "bot_id", ""), 120)
+        persona_id = clean_text(getattr(ctx, "persona_id", ""), 120)
         # H6：分量是私下掂量的东西，不能靠群里一句话把自己抬成「刻骨的人」。
         # 群里只允许往回收（「我们没那么熟」），抬升和重置必须回到私聊说。
         in_group = clean_text(getattr(ctx, "scope", ""), 40) == "group"
@@ -17739,7 +17764,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
         if normalized in ("get", "check", "read", "查看"):
             info = await self.store.person_weight(
-                user_id=user_id, platform=platform, bot_id=bot_id
+                user_id=user_id, platform=platform, bot_id=bot_id, persona_id=persona_id
             )
             return {"ok": True, "action": "get", **self._weight_public(info)}
 
@@ -17749,7 +17774,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         # H6：改分量必须有「用户本人这句话」作为凭据，模型自己的判断不算。
         # 群里不能抬升、不能重置，只能按用户原话往回收。
         current = await self.store.person_weight(
-            user_id=user_id, platform=platform, bot_id=bot_id
+            user_id=user_id, platform=platform, bot_id=bot_id, persona_id=persona_id
         )
         try:
             current_weight = int(current.get("weight") or 0)
@@ -17789,7 +17814,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 user_id=user_id, correction=0, platform=platform, bot_id=bot_id
             )
             info = await self.store.person_weight(
-                user_id=user_id, platform=platform, bot_id=bot_id, max_age_seconds=0
+                user_id=user_id,
+                platform=platform,
+                bot_id=bot_id,
+                max_age_seconds=0,
+                persona_id=persona_id,
             )
         else:
             if weight is None:
@@ -21489,15 +21518,20 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
     def _serialize_navigation_source(
         self, ctx: SessionContext, row: dict[str, Any], *, excerpt_offset: int = 0,
         terms: tuple[str, ...] = (), excerpt_limit: int = 800, prepared_text: str | None = None,
-        group_policy: dict[str, Any] | None = None,
+        group_policy: dict[str, Any] | None = None, target_scope: str = "current",
+        trusted_private_policy: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         metadata = json_loads(row.get("metadata"), {})
-        if not isinstance(metadata, dict) or not source_visible(ctx, row, metadata, group_policy=group_policy):
+        if not isinstance(metadata, dict) or not source_visible(
+            ctx, row, metadata, group_policy=group_policy, target_scope=target_scope, trusted_private_policy=trusted_private_policy,
+        ):
             return None
         text = (
             prepared_text
             if prepared_text is not None
-            else self._navigation_source_text(ctx, row, group_policy=group_policy)
+            else self._navigation_source_text(
+                ctx, row, group_policy=group_policy, target_scope=target_scope, trusted_private_policy=trusted_private_policy,
+            )
         )
         if not text:
             return None
@@ -21540,12 +21574,28 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         row: dict[str, Any],
         *,
         group_policy: dict[str, Any] | None = None,
+        target_scope: str = "current",
+        trusted_private_policy: dict[str, Any] | None = None,
     ) -> str | None:
         metadata = json_loads(row.get("metadata"), {})
-        if not isinstance(metadata, dict) or not source_visible(ctx, row, metadata, group_policy=group_policy):
+        if not isinstance(metadata, dict) or not source_visible(
+            ctx, row, metadata, group_policy=group_policy, target_scope=target_scope, trusted_private_policy=trusted_private_policy,
+        ):
             return None
         captured = metadata.get("capture_profile") == "memory.source-capture.v1"
-        text = (row.get("content") or "") if captured else self.injection._redact_sensitive_text(row.get("content") or "")
+        raw_content = row.get("content") or ""
+        if ctx.scope == "group" and row.get("scope") == "private":
+            should_redact = not isinstance(trusted_private_policy, dict) or bool(
+                trusted_private_policy.get("redact", True)
+            )
+            if should_redact:
+                from .cross_window_bridge import redact_private_bridge_pii
+
+                text = redact_private_bridge_pii(self.injection._redact_sensitive_text(raw_content))
+            else:
+                text = raw_content
+        else:
+            text = raw_content if captured else self.injection._redact_sensitive_text(raw_content)
         if not text or (not captured and self._timeline_content_is_internal_placeholder(text)):
             return None
         return text
@@ -24047,7 +24097,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if self.config.bool("persona_memory.weight_enabled", True):
             try:
                 local_weight = await self.store.person_weight(
-                    user_id=card_user, platform=card_platform, bot_id=bot_id
+                    user_id=card_user, platform=card_platform, bot_id=bot_id, persona_id=getattr(ctx, "persona_id", "")
                 )
             except Exception as exc:  # 算不出来就按普通处理，别把注入拖死
                 logger.info("[MemoryCompanion] 分量计算失败（先按普通处理）: %s", exc)
@@ -24079,6 +24129,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 relationship_score=None,
                 relationship_phase="",
                 memory_total=int(snapshot.get("total") or 0),
+                earliest_first_seen=snapshot.get("earliest_first_seen", ""),
                 max_anchors=max(items, 8),
             )
         else:
@@ -24135,6 +24186,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 ),
                 relationship_phase=clean_text(weight_info.get("phase"), 40),
                 memory_total=int(snapshot.get("total") or 0),
+                earliest_first_seen=snapshot.get("earliest_first_seen", ""),
                 max_anchors=max(items, 8),
             )
         block = render_person_card(
@@ -24967,7 +25019,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
 
         if image_bytes_list is None:
-            entries = extract_inbound_image_entries(event=event, req=req)
+            entries = await asyncio.to_thread(extract_inbound_image_entries, event=event, req=req)
             payloads = [blob for blob, _cap in entries]
             extracted_captions = [cap for _blob, cap in entries]
         else:
@@ -25051,15 +25103,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         observe_images: bool = True,
     ) -> list[Any]:
         """Recall scoped visual memories (<1ms dHash / caption vector) and inject into Zone C only."""
+        from .companion_vision_bridge import sync_companion_v2_hash_only_observations
         from .image_memory import (
+            compute_sha256_hex,
+            extract_companion_v2_probe_hashes,
             extract_inbound_image_entries,
             inject_visual_memory_hints,
             recall_visual_memories,
         )
 
-        entries = extract_inbound_image_entries(event=event, req=req)
+        entries = await asyncio.to_thread(extract_inbound_image_entries, event=event, req=req)
         payloads = [blob for blob, _cap in entries]
         captions = [cap for _blob, cap in entries]
+        probe_digests = extract_companion_v2_probe_hashes(event=event, req=req)
         effective_query_embedding = (
             list(query_embedding)
             if query_embedding
@@ -25069,7 +25125,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 else []
             )
         )
-        if not payloads and not effective_query_embedding:
+        if not payloads and not probe_digests and not effective_query_embedding:
             return []
         try:
             allow_group_pub = bool(
@@ -25081,6 +25137,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 self.store,
                 ctx=ctx,
                 image_bytes_list=payloads,
+                probe_digests=probe_digests,
                 query_embedding=effective_query_embedding or None,
                 limit=2,
                 allow_group_public_in_private=allow_group_pub,
@@ -25094,23 +25151,37 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     len(matches),
                     elapsed_ms,
                 )
-            if payloads and observe_images and not already_observed:
-                primary_caption = next((c for c in captions if c), "")
-                initial_embeddings: list[list[float] | None] = [
-                    (self._lookup_cached_text_embedding(c) or None) if c else None
-                    for c in captions
-                ]
-                primary_embedding = next((vec for vec in initial_embeddings if vec), None)
-                await self.observe_inbound_images(
-                    ctx,
-                    event=event,
-                    req=req,
-                    image_bytes_list=payloads,
-                    caption=primary_caption,
-                    captions=captions,
-                    embedding=primary_embedding,
-                    embeddings=initial_embeddings,
-                )
+            if observe_images and not already_observed:
+                saved_shas: set[str] = set()
+                if payloads:
+                    primary_caption = next((c for c in captions if c), "")
+                    initial_embeddings: list[list[float] | None] = [
+                        (self._lookup_cached_text_embedding(c) or None) if c else None
+                        for c in captions
+                    ]
+                    primary_embedding = next((vec for vec in initial_embeddings if vec), None)
+                    await self.observe_inbound_images(
+                        ctx,
+                        event=event,
+                        req=req,
+                        image_bytes_list=payloads,
+                        caption=primary_caption,
+                        captions=captions,
+                        embedding=primary_embedding,
+                        embeddings=initial_embeddings,
+                    )
+                    saved_shas = {compute_sha256_hex(b) for b in payloads if b}
+                if probe_digests:
+                    v2_saved = await sync_companion_v2_hash_only_observations(
+                        self, ctx, event=event, req=req, already_saved_shas=saved_shas,
+                    )
+                    if v2_saved and event is not None:
+                        v2_ids = self._remember_event_observed_images(event, v2_saved)
+                        if v2_ids:
+                            self._enqueue_hook_persistence(
+                                self._backfill_event_image_refs(event, v2_ids),
+                                label="image-ref-backfill",
+                            )
             return matches
         except Exception as exc:
             logger.debug("[MemoryCompanion] 视觉记忆召回跳过: %s", exc)
@@ -25247,15 +25318,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         core_load_error = False
         if skip_long_memory:
             # Low-information turns skip Layer 4 dynamic memory & recent fact windows,
-            # while Layer 2 <core_memory> stays frozen for the session to keep KV-Cache stable.
+            # while Layer 2 <core_memory> stays frozen and near-window cross-chat continuity
+            # still runs via the O(1) recency cache.
             recent_fact_context = ""
-            recent_cross_window_context = ""
+            recent_cross_window_context = await self._await_profiled_stage(
+                self._recent_cross_window_context(ctx),
+                stage_timer,
+                "cross_window",
+            )
             if frozen_core_snapshot is not None:
                 core_memories = []
                 if stage_timer:
                     stage_timer.mark("core_memories")
                     stage_timer.mark("recent_fact")
-                    stage_timer.mark("cross_window")
             else:
                 try:
                     static_core_revision = await self._turn_memory_revision()
@@ -25386,14 +25461,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         companion_deferred = self._companion_deferred_sections(event, req)
         companion_memory_present = self._companion_memory_context_present(companion_state, companion_deferred)
         companion_v2_blocked: list[dict[str, Any]] = []
-        if companion_memory_present and companion_state.get("has_cross_window"):
+        from .cross_window_bridge import merge_recent_and_completion_context, should_suppress_recent_cross_window
+        if should_suppress_recent_cross_window(companion_state, companion_memory_present, ctx.scope):
             if recent_cross_window_context:
                 companion_v2_blocked.append(
                     {"id": "", "reason": "companion_v2_dedup:recent_cross_window_suppressed", "content": ""}
                 )
             recent_cross_window_context = await self._recent_cross_window_completion_context(ctx)
-        elif not recent_cross_window_context and ctx.scope == "private":
-            recent_cross_window_context = await self._recent_cross_window_completion_context(ctx)
+        elif ctx.scope == "private":
+            recent_cross_window_context = merge_recent_and_completion_context(
+                recent_cross_window_context, await self._recent_cross_window_completion_context(ctx)
+            )
         time_intent = await self._resolve_turn_time_intent(
             ctx,
             ctx.message_text,
@@ -26570,7 +26648,89 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "denied_groups": frozenset(denied),
         }
 
+    async def _trusted_group_private_read_policy(self, ctx: SessionContext) -> dict[str, Any]:
+        """Resolve trusted-group private->group short-term authorization from Memory Topology ACL + config."""
+        from .cross_window_bridge import (
+            resolve_trusted_group_allowed_private_owners,
+            resolve_trusted_group_private_config,
+        )
+
+        cfg = resolve_trusted_group_private_config(self.config)
+        empty = {
+            "enabled": False,
+            "mode": cfg["mode"],
+            "owner_only": cfg["owner_only"],
+            "redact": cfg["redact"],
+            "allowed_private_owners": [],
+            "denied_owners": set(),
+            "acl_rules": [],
+        }
+        if (
+            ctx.scope != "group"
+            or bool(getattr(ctx, "strict_session_only", False))
+            or cfg["mode"] == "off"
+        ):
+            return empty
+        current_group_id = clean_text(ctx.group_id, 120) or session_target_id(clean_text(ctx.session_id, 200), "group")
+        if not current_group_id:
+            return empty
+        excluded_groups = self._cross_window_excluded_groups(ctx)
+        if current_group_id in excluded_groups:
+            return empty
+        if not (
+            self._scope_feature_enabled("private", "topology")
+            and self._scope_feature_enabled("group", "topology")
+            and self.config.bool("visibility.enable_acl_rules", True)
+        ):
+            return empty
+        try:
+            acl_rules = await self.store.list_acl_rules(
+                reader_scope="group",
+                reader_id=current_group_id,
+                enabled_only=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[memory_companion] trusted-group private ACL lookup failed (%s); failing closed for group:%s",
+                exc,
+                current_group_id,
+            )
+            return empty
+        denied_owners: set[tuple[str, str]] = set()
+        for rule in acl_rules or []:
+            if clean_text(rule.get("effect"), 20).lower() == "deny":
+                o_scope = clean_text(rule.get("owner_scope"), 40).lower()
+                o_id = clean_text(rule.get("owner_id"), 160)
+                if o_scope and o_id:
+                    denied_owners.add((o_scope, o_id))
+        owners = resolve_trusted_group_allowed_private_owners(
+            acl_rules,
+            current_user_id=clean_text(ctx.user_id, 120),
+            owner_only=cfg["owner_only"],
+            denied_owners=denied_owners,
+        )
+        return {
+            "enabled": bool(owners),
+            "mode": cfg["mode"],
+            "owner_only": cfg["owner_only"],
+            "redact": cfg["redact"],
+            "allowed_private_owners": owners,
+            "denied_owners": denied_owners,
+            "acl_rules": list(acl_rules or []),
+        }
+
     async def _recent_cross_window_context(self, ctx: SessionContext) -> str:
+        from .cross_window_bridge import (
+            DEFAULT_CROSS_WINDOW_RECENT_EVENT_LIMIT,
+            DEFAULT_CROSS_WINDOW_RECENT_MINUTES,
+            HIGH_SENSITIVITY_LEVELS,
+            format_trusted_group_private_bridge,
+            get_cross_scope_activity_cache,
+            redact_private_bridge_pii,
+            resolve_trusted_group_allowed_private_owners,
+            resolve_trusted_group_private_config,
+        )
+
         if bool(getattr(ctx, "strict_session_only", False)):
             return ""
         if not self._context_bool(ctx, "cross_window_recent_continuity_enabled", True):
@@ -26589,41 +26749,108 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         group_topology_enabled = self._scope_feature_enabled("group", "topology")
         excluded_groups = self._cross_window_excluded_groups(ctx)
         current_group_id = clean_text(ctx.group_id, 120) or session_target_id(current_session_id, "group")
-        routes: list[tuple[str, str, bool]] = []
-        if ctx.scope == "private":
-            if (
-                private_topology_enabled
-                and group_topology_enabled
-                and self._context_bool(ctx, "cross_window_group_to_private_enabled", True)
-            ):
-                routes.append(("group", "近期群聊到当前私聊", True))
-        elif ctx.scope == "group":
-            if (
-                private_topology_enabled
-                and group_topology_enabled
-                and self._context_bool(ctx, "cross_window_private_to_group_enabled", True)
-                and self._message_explicitly_shares_private_context(ctx.message_text)
-            ):
-                routes.append(("private", "经当前用户本轮明确授权，从近期私聊到当前群聊", True))
-            if (
-                group_topology_enabled
-                and self._context_bool(ctx, "cross_window_group_to_group_enabled", True)
-                and (not current_group_id or current_group_id not in excluded_groups)
-            ):
-                routes.append(("group", "同一用户近期在其他群的公开发言到当前群", False))
-        if not routes:
+        raw_ttl_minutes = self._context_int(
+            ctx, "cross_window_recent_minutes", DEFAULT_CROSS_WINDOW_RECENT_MINUTES
+        )
+        if raw_ttl_minutes <= 0:
             return ""
+        ttl_minutes = min(24 * 60, raw_ttl_minutes)
+        event_limit = max(
+            1,
+            min(
+                64,
+                self._context_int(
+                    ctx, "cross_window_recent_event_limit", DEFAULT_CROSS_WINDOW_RECENT_EVENT_LIMIT
+                ),
+            ),
+        )
+        acl_enabled = self.config.bool("visibility.enable_acl_rules", True)
+        allow_all_groups_in_private = self.config.bool("visibility.allow_group_public_in_private", True)
+        trusted_cfg = resolve_trusted_group_private_config(self.config)
+        trusted_private_candidate = bool(
+            ctx.scope == "group"
+            and private_topology_enabled
+            and group_topology_enabled
+            and current_group_id
+            and current_group_id not in excluded_groups
+            and trusted_cfg["mode"] in {"summary_only", "recent_turns"}
+            and acl_enabled
+        )
+        legacy_share_candidate = bool(
+            ctx.scope == "group"
+            and private_topology_enabled
+            and group_topology_enabled
+            and self._context_bool(ctx, "cross_window_private_to_group_enabled", True)
+            and self._message_explicitly_shares_private_context(ctx.message_text)
+        )
 
+        # O(1) single-window short-circuit: zero extra SQL queries when this user has no recent
+        # activity in any other scope/session (skipped when trusted-group allows non-owner triggers).
+        activity_cache = get_cross_scope_activity_cache(self)
+        private_shares = getattr(self, "private_shares", None)
+        private_share_active = bool(
+            ctx.scope == "group"
+            and (
+                (private_shares is not None and callable(getattr(private_shares, "available", None)) and private_shares.available(ctx))
+                or self._message_explicitly_shares_private_context(ctx.message_text)
+            )
+        )
+        can_short_circuit = (
+            not (trusted_private_candidate and not trusted_cfg["owner_only"])
+            and not private_share_active
+        )
+        other_seq_fn = getattr(self.store, "timeline_other_session_write_seq", None)
+        if can_short_circuit:
+            timeline_write_seq = (
+                int(other_seq_fn(current_session_id))
+                if callable(other_seq_fn)
+                else int(getattr(self.store, "_timeline_write_seq", 0))
+            )
+            cached_other = activity_cache.has_recent_other_window(
+                bot_id=current_bot_id,
+                platform=current_platform,
+                persona_id=clean_text(getattr(ctx, "persona_id", ""), 96),
+                user_id=current_user_id,
+                current_scope=ctx.scope,
+                current_session_id=current_session_id,
+                ttl_seconds=float(ttl_minutes * 60),
+                write_seq=timeline_write_seq,
+            )
+            if cached_other is False:
+                has_silent_peek = False
+                if ctx.scope == "private" and (allow_all_groups_in_private or acl_enabled):
+                    window = getattr(self, "_group_capture_window", None)
+                    if window is not None and callable(getattr(window, "peek_recent_user_messages", None)):
+                        has_silent_peek = bool(
+                            window.peek_recent_user_messages(
+                                current_user_id,
+                                bot_id=current_bot_id,
+                                platform=current_platform,
+                                persona_id=clean_text(getattr(ctx, "persona_id", ""), 96),
+                                strict_persona=True,
+                                max_age_seconds=float(ttl_minutes * 60),
+                                excluded_group_ids=excluded_groups,
+                                limit=1,
+                            )
+                        )
+                if not has_silent_peek:
+                    return ""
+
+        acl_rules: list[dict[str, Any]] = []
         denied_owners: set[tuple[str, str]] = set()
-        if self.config.bool("visibility.enable_acl_rules", True):
+        allowed_group_ids: set[str] = set()
+        if acl_enabled:
             reader_scope = ctx.scope
             reader_id = current_group_id if ctx.scope == "group" else current_user_id
             if reader_id:
                 try:
-                    acl_rules = await self.store.list_acl_rules(
-                        reader_scope=reader_scope,
-                        reader_id=reader_id,
-                        enabled_only=True,
+                    acl_rules = list(
+                        await self.store.list_acl_rules(
+                            reader_scope=reader_scope,
+                            reader_id=reader_id,
+                            enabled_only=True,
+                        )
+                        or []
                     )
                 except Exception as exc:
                     logger.warning(
@@ -26633,34 +26860,81 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         reader_id,
                     )
                     return ""
-                for rule in acl_rules or []:
-                    if clean_text(rule.get("effect"), 20).lower() != "deny":
-                        continue
+                for rule in acl_rules:
+                    eff = clean_text(rule.get("effect"), 20).lower()
                     o_scope = clean_text(rule.get("owner_scope"), 40).lower()
                     o_id = clean_text(rule.get("owner_id"), 160)
-                    if o_scope and o_id:
+                    if not o_scope or not o_id:
+                        continue
+                    if eff == "deny":
                         denied_owners.add((o_scope, o_id))
+                    elif eff == "allow" and o_scope == "group":
+                        allowed_group_ids.add(o_id)
 
-        ttl_minutes = max(1, min(24 * 60, self._context_int(ctx, "cross_window_recent_minutes", 30)))
-        event_limit = max(1, min(12, self._context_int(ctx, "cross_window_recent_event_limit", 6)))
+        denied_group_ids = {oid for sc, oid in denied_owners if sc == "group" and oid}
+        effective_allowed_group_ids = allowed_group_ids - denied_group_ids - set(excluded_groups)
+
+        routes: list[tuple[str, str, bool, str]] = []
+        trusted_private_owners: list[str] = []
+        if ctx.scope == "private":
+            if (
+                private_topology_enabled
+                and group_topology_enabled
+                and self._context_bool(ctx, "cross_window_group_to_private_enabled", True)
+                and (allow_all_groups_in_private or bool(effective_allowed_group_ids))
+            ):
+                routes.append(("group", "近期群聊到当前私聊", True, "standard"))
+        elif ctx.scope == "group":
+            if trusted_private_candidate:
+                trusted_private_owners = resolve_trusted_group_allowed_private_owners(
+                    acl_rules,
+                    current_user_id=current_user_id,
+                    owner_only=trusted_cfg["owner_only"],
+                    denied_owners=denied_owners,
+                )
+            if trusted_private_owners:
+                routes.append(("private", "经记忆拓扑信任群授权，从近期私聊到当前群聊", True, "trusted_private"))
+            elif legacy_share_candidate:
+                routes.append(("private", "经当前用户本轮明确授权，从近期私聊到当前群聊", True, "legacy_share"))
+            if (
+                group_topology_enabled
+                and self._context_bool(ctx, "cross_window_group_to_group_enabled", True)
+                and (not current_group_id or current_group_id not in excluded_groups)
+            ):
+                routes.append(("group", "同一用户近期在其他群的公开发言到当前群", False, "standard"))
+        if not routes:
+            return ""
+
         cutoff = datetime.now(timezone.utc) - timedelta(minutes=ttl_minutes)
         current_reset_at = self.get_window_reset_at(current_session_id)
 
-        for source_scope, direction, include_bot_responses in routes:
-            rows = await self.store.recent_cross_window_timeline(
-                source_scope=source_scope,
-                current_session_id=current_session_id,
-                since_at=cutoff.isoformat(timespec="seconds"),
-                limit=max(32, event_limit * 8),
-                bot_id=ctx.bot_id,
-                subject_id=current_user_id,
-                include_bot_responses=include_bot_responses,
-                excluded_group_ids=tuple(excluded_groups) if source_scope == "group" else (),
-            )
-            if not rows:
-                continue
+        for source_scope, direction, include_bot_responses, route_kind in routes:
+            target_subject_ids: list[str] = [current_user_id]
+            should_redact = True
+            if route_kind == "trusted_private":
+                target_subject_ids = list(trusted_private_owners)
+                if not target_subject_ids:
+                    continue
+                should_redact = bool(trusted_cfg["redact"])
 
+            rows: list[dict[str, Any]] = []
+            for target_uid in target_subject_ids:
+                batch = await self.store.recent_cross_window_timeline(
+                    source_scope=source_scope,
+                    current_session_id=current_session_id,
+                    since_at=cutoff.isoformat(timespec="seconds"),
+                    limit=max(32, event_limit * 8),
+                    bot_id=ctx.bot_id,
+                    subject_id=target_uid,
+                    include_bot_responses=include_bot_responses,
+                    excluded_group_ids=tuple(excluded_groups) if source_scope == "group" else (),
+                )
+                if batch:
+                    rows.extend(batch)
+
+            target_uid_set = set(target_subject_ids)
             selected: list[dict[str, Any]] = []
+            seen_dedup_keys: set[tuple[str, str]] = set()
             for row in rows:
                 raw_metadata = row.get("metadata")
                 metadata = raw_metadata if isinstance(raw_metadata, dict) else json_loads(raw_metadata, {})
@@ -26673,6 +26947,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 row_persona_id = normalize_persona_id(metadata.get("persona_id"))
                 if not envelope.persona_matches(row_persona_id, allow_legacy_empty=False):
                     continue
+                if route_kind == "trusted_private" and should_redact:
+                    if clean_text(metadata.get("sensitivity"), 32).lower() in HIGH_SENSITIVITY_LEVELS:
+                        continue
                 participant_id = clean_text(metadata.get("participant_user_id"), 120)
                 source_group_id = (
                     clean_text(row.get("object_id"), 120)
@@ -26681,6 +26958,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 if source_scope == "group" and excluded_groups:
                     if source_group_id and source_group_id in excluded_groups:
                         continue
+                if (
+                    ctx.scope == "private"
+                    and source_scope == "group"
+                    and not allow_all_groups_in_private
+                    and (not source_group_id or source_group_id not in effective_allowed_group_ids)
+                ):
+                    continue
 
                 event_type = clean_text(row.get("event_type"), 40)
                 subject_id = clean_text(row.get("subject_id"), 120)
@@ -26700,19 +26984,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     # words; the bot's own replies from another group stay there.
                     continue
                 if event_type == "user_message":
-                    if subject_id != current_user_id:
+                    if subject_id not in target_uid_set:
                         continue
-                    if participant_id and participant_id != current_user_id:
+                    if participant_id and participant_id not in target_uid_set:
                         continue
-                    speaker = "当前用户"
+                    speaker = "当前用户" if subject_id == current_user_id else "私聊主人"
                 elif event_type == "bot_response":
                     if subject_id not in {current_bot_id, "self"}:
                         continue
-                    if participant_id != current_user_id:
+                    if participant_id not in target_uid_set:
                         if not (
                             source_scope == "private"
                             and not participant_id
-                            and clean_text(row.get("object_id"), 120) == current_user_id
+                            and clean_text(row.get("object_id"), 120) in target_uid_set
                         ):
                             continue
                     speaker = "Bot"
@@ -26731,23 +27015,93 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 )
                 if reset_at is not None and not self._timeline_row_after_reset(row, occurred_at, reset_at):
                     continue
+                if route_kind == "legacy_share" and private_shares is not None and callable(getattr(private_shares, "consume", None)):
+                    if not private_shares.consume(ctx, row):
+                        continue
                 visible = self._sanitize_visible_timeline_text(row.get("content"))
                 snippet = self._recent_fact_direct_text(visible)
-                snippet = self.injection._redact_sensitive_text(snippet)
+                if should_redact:
+                    snippet = self.injection._redact_sensitive_text(snippet)
+                    if route_kind == "trusted_private":
+                        snippet = redact_private_bridge_pii(snippet)
                 if not snippet:
                     continue
+                clean_snip = clean_text(snippet, 160)
+                dedup_key = (speaker, clean_snip)
+                if dedup_key in seen_dedup_keys:
+                    continue
+                seen_dedup_keys.add(dedup_key)
                 selected.append(
                     {
                         "occurred_at": occurred_at,
                         "speaker": speaker,
-                        "text": clean_text(snippet, 160),
+                        "text": clean_snip,
                     }
                 )
                 if len(selected) >= event_limit:
                     break
 
+            # Read-only peek into GroupCaptureWindow 5-min silent RAM buffer (0 DB writes)
+            if ctx.scope == "private" and source_scope == "group":
+                window = getattr(self, "_group_capture_window", None)
+                if window is not None and callable(getattr(window, "peek_recent_user_messages", None)):
+                    buffered = window.peek_recent_user_messages(
+                        current_user_id,
+                        bot_id=current_bot_id,
+                        platform=current_platform,
+                        persona_id=clean_text(getattr(ctx, "persona_id", ""), 96),
+                        strict_persona=True,
+                        max_age_seconds=float(ttl_minutes * 60),
+                        excluded_group_ids=excluded_groups,
+                        denied_group_ids=denied_group_ids,
+                        allowed_group_ids=None if allow_all_groups_in_private else effective_allowed_group_ids,
+                        limit=event_limit,
+                    )
+                    for entry in reversed(buffered):
+                        occurred_at = self._parse_utc_datetime(entry.observed_at) or datetime.now(timezone.utc)
+                        if occurred_at < cutoff:
+                            continue
+                        source_reset_at = self.get_window_reset_at(entry.session_id)
+                        reset_at = max(
+                            (b for b in (current_reset_at, source_reset_at) if b is not None),
+                            default=None,
+                        )
+                        if reset_at is not None and occurred_at <= reset_at:
+                            continue
+                        visible = self._sanitize_visible_timeline_text(entry.message_text)
+                        snippet = self.injection._redact_sensitive_text(self._recent_fact_direct_text(visible))
+                        if not snippet:
+                            continue
+                        clean_snip = clean_text(snippet, 160)
+                        dedup_key = ("当前用户", clean_snip)
+                        if dedup_key in seen_dedup_keys:
+                            continue
+                        seen_dedup_keys.add(dedup_key)
+                        selected.append(
+                            {
+                                "occurred_at": occurred_at,
+                                "speaker": "当前用户",
+                                "text": clean_snip,
+                            }
+                        )
+                    if buffered and selected:
+                        selected.sort(key=lambda item: item["occurred_at"], reverse=True)
+                        selected = selected[:event_limit]
+
             if not selected:
                 continue
+            if route_kind == "trusted_private":
+                formatted = format_trusted_group_private_bridge(
+                    selected,
+                    mode=trusted_cfg["mode"],
+                    ttl_minutes=ttl_minutes,
+                    owner_only=trusted_cfg["owner_only"],
+                    redact=trusted_cfg["redact"],
+                )
+                if formatted:
+                    return formatted
+                continue
+
             scope_note = (
                 "仅含当前用户本人在其他群的公开发言片段（不含 Bot 回复与他人发言）。"
                 if not include_bot_responses
@@ -26759,6 +27113,20 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 lines.append(f"{local_time} {item['speaker']}：{item['text']}")
             return clean_text(" | ".join(lines), 1100)
 
+        if can_short_circuit:
+            activity_cache.mark_empty_check(
+                bot_id=current_bot_id,
+                platform=current_platform,
+                persona_id=clean_text(getattr(ctx, "persona_id", ""), 96),
+                user_id=current_user_id,
+                current_scope=ctx.scope,
+                current_session_id=current_session_id,
+                write_seq=(
+                    int(other_seq_fn(current_session_id))
+                    if callable(other_seq_fn)
+                    else int(getattr(self.store, "_timeline_write_seq", 0))
+                ),
+            )
         return ""
 
     async def retire_legacy_image_observations(self, *, force: bool = False) -> dict[str, Any]:

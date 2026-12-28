@@ -2324,27 +2324,27 @@
       },
       "cross_window_recent_minutes": {
         "description": "跨窗口衔接有效分钟",
-        "hint": "只读取该分钟数内相反会话类型的近期消息，过期内容不会进入跨窗口上下文。",
+        "hint": "只读取该分钟数内相反会话类型的近期消息，过期内容不会进入跨窗口上下文（支持 0–1440 分钟）。",
         "type": "int",
         "default": 120,
         "min": 0,
-        "max": 500,
+        "max": 1440,
         "slider": {
           "min": 0,
-          "max": 500,
+          "max": 1440,
           "step": 1
         }
       },
       "cross_window_recent_event_limit": {
         "description": "跨窗口衔接片段数",
-        "hint": "每轮最多提供多少条当前用户与同一 Bot 的近期往返片段。默认 6 条，避免把原始历史整段塞给模型。",
+        "hint": "每轮最多提供多少条当前用户与同一 Bot 的近期往返片段。默认 6 条（支持 1–64），避免把原始历史整段塞给模型。",
         "type": "int",
         "default": 6,
         "min": 1,
-        "max": 20,
+        "max": 64,
         "slider": {
           "min": 1,
-          "max": 20,
+          "max": 64,
           "step": 1
         }
       },
@@ -2353,6 +2353,49 @@
         "hint": "开启后，当前用户参与的近期群聊内容可在其私聊中作为语义续接参考。",
         "type": "bool",
         "default": true
+      },
+      "trusted_group_recent_private_mode": {
+        "description": "信任群承接近期私聊档位",
+        "hint": "控制已在「记忆拓扑」中显式允许「私聊 → 群聊（ALLOW）」的信任群是否承接近期私聊短期上下文。off=关闭（默认，严格隔离）；summary_only=仅高层主题摘要（信任群推荐，不吐原话）；recent_turns=近期往返轮次（亲友小群可选）。未授权的群始终零承接。",
+        "type": "string",
+        "default": "off",
+        "options": [
+          "off",
+          "summary_only",
+          "recent_turns"
+        ],
+        "labels": [
+          "关闭（默认严格隔离）",
+          "仅高层安全摘要（信任群推荐）",
+          "近期完整往返轮次（亲友小群可选）"
+        ],
+        "search_aliases": [
+          "conversation_memory.trusted_group_recent_private_mode",
+          "信任群承接近期私聊",
+          "私聊到群聊短期上下文"
+        ]
+      },
+      "trusted_group_recent_private_owner_only": {
+        "description": "仅限主人本人发言时承接近期私聊",
+        "hint": "安全默认开启：仅当授权该信任群的私聊主人本人发言时才触发承接，群内他人发言绝不触发。⚠️ 风险提示：若关闭此项，群内其他成员发言时也可能触发承接该私聊上下文，在多人公开群中存在私聊信息被他人套话或旁路泄露的风险，仅建议在完全互信的亲友小群中按需关闭。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "conversation_memory.trusted_group_recent_private_owner_only",
+          "仅主人本人触发",
+          "require_owner_trigger"
+        ]
+      },
+      "trusted_group_recent_private_redact": {
+        "description": "承接近期私聊时自动脱敏隐私信息",
+        "hint": "安全默认开启：承接近期私聊到信任群前自动脱敏手机号、邮箱、密钥、证件号等隐私字段并跳过高敏记录。⚠️ 风险提示：若关闭此项，近期私聊原始文本将按原样进入信任群当轮上下文，存在将私密细节或敏感字段带入群聊的风险，请仅在完全信任的亲友小群中谨慎关闭。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "conversation_memory.trusted_group_recent_private_redact",
+          "内容脱敏",
+          "redact_sensitive_content"
+        ]
       },
       "cross_window_private_to_group_enabled": {
         "description": "允许私聊授权后衔接群聊",

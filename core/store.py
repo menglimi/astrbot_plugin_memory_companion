@@ -12381,48 +12381,26 @@ class MemoryStore(SummaryBatchStore):
         entity: EntityRef,
         envelope: ScopeEnvelope,
     ) -> dict[str, Any]:
+        from .cross_platform_identity import resolve_private_identity_relation
+
         entity_id = clean_text(getattr(entity, "id", ""), 120) or "unknown"
         kind = clean_text(getattr(entity, "kind", "user"), 40) or "user"
         clean_platform = clean_text(platform or envelope.platform, 40)
         owner_bot_id, persona_id, scope, group_id = envelope.relation_bucket_tuple()
         with self._read_conn_sync() as conn:
-            row = conn.execute(
-                """
-                SELECT relation_label, relation_address, relation_note,
-                       relation_source, relation_seen_at
-                FROM identity_relations
-                WHERE platform=? AND entity_kind=? AND entity_id=?
-                  AND owner_bot_id=? AND persona_id=? AND scope=? AND group_id=?
-                LIMIT 1
-                """,
-                (clean_platform, kind, entity_id, owner_bot_id, persona_id, scope, group_id),
-            ).fetchone()
-            if row is not None:
-                return {
-                    key: clean_text(row[key], 120)
-                    for key in self._IDENTITY_RELATION_KEYS
-                    if clean_text(row[key], 120)
-                }
-            # 群聊永远不回退到全局 identities.profile，彻底切断私聊关系泄露。
-            if envelope.is_group:
-                return {}
-            # 仅兼容升级前单人格私聊旧库（persona_id 为空时才可读取历史全局关系字段）。
-            if envelope.is_private and not persona_id:
-                legacy_row = conn.execute(
-                    "SELECT profile FROM identities "
-                    "WHERE platform=? AND entity_kind=? AND entity_id=? "
-                    "ORDER BY updated_at DESC LIMIT 1",
-                    (clean_platform, kind, entity_id),
-                ).fetchone()
-                if legacy_row is not None:
-                    legacy_profile = json_loads(legacy_row["profile"], {})
-                    if isinstance(legacy_profile, dict):
-                        return {
-                            key: clean_text(legacy_profile.get(key), 120)
-                            for key in self._IDENTITY_RELATION_KEYS
-                            if clean_text(legacy_profile.get(key), 120)
-                        }
-        return {}
+            return resolve_private_identity_relation(
+                conn,
+                entity_id=entity_id,
+                kind=kind,
+                platform=clean_platform,
+                owner_bot_id=owner_bot_id,
+                persona_id=persona_id,
+                scope=scope,
+                group_id=group_id,
+                is_group=envelope.is_group,
+                is_private=bool(envelope.is_private and not envelope.strict_session_only),
+                relation_keys=self._IDENTITY_RELATION_KEYS,
+            )
 
     async def identity_profile(
         self,
@@ -12616,26 +12594,36 @@ class MemoryStore(SummaryBatchStore):
         bot_id = clean_text(bot_id or env.owner_bot_id, 120)
         scope = clean_text(scope or env.scope, 40)
         group_id = clean_text(group_id or env.group_id, 120)
+        from .cross_platform_identity import (
+            query_earliest_first_seen,
+            resolve_private_subject_alias_ids,
+            resolve_snapshot_identity_row,
+        )
+
+        allow_xplat = bool(env.is_private and not env.is_group and not env.strict_session_only)
+        _canon_uid, subject_alias_ids = resolve_private_subject_alias_ids(
+            user_id, allow_cross_platform=allow_xplat
+        )
+        denied_private_ids: set[str] = set()
+        denied_group_ids: set[str] = set()
+        allowed_group_ids: set[str] = set()
         with self._read_conn_sync() as conn:
-            identity_sql = (
-                "SELECT * FROM identities WHERE entity_kind='user' AND entity_id=?"
+            identity_row, uses_private_card = resolve_snapshot_identity_row(
+                conn,
+                user_id=user_id,
+                platform=platform,
+                allow_cross_platform=allow_xplat,
+                env=env,
             )
-            identity_params: list[Any] = [user_id]
-            if platform:
-                identity_sql += " AND platform=?"
-                identity_params.append(platform)
-            identity_sql += " ORDER BY confidence DESC, updated_at DESC LIMIT 1"
-            linked_identity = None
-            if not self._read_only or self._table_exists_sync("private_card_links", conn=conn):
-                linked_identity = private_card_identity(conn, env, user_id)
-            identity_row = linked_identity or conn.execute(identity_sql, identity_params).fetchone()
 
             if env.strict_session_only and not env.session_id:
                 return {
                     "identity": dict(identity_row) if identity_row else None,
+                    "uses_private_card": uses_private_card,
                     "memories": [],
                     "total": 0,
                     "imprint_count": 0,
+                    "earliest_first_seen": "",
                 }
 
             visibility_sql, visibility_params = self._person_snapshot_visibility_sql(
@@ -12643,8 +12631,10 @@ class MemoryStore(SummaryBatchStore):
             )
             # 和 VisibilityPolicy / MemoryLifecycle 同口径：严格仅取 active、非 restricted、
             # 同平台家族、同 persona、遵循私聊 session_id / strict_session_only、bot 归属与 ACL deny。
+            subj_marks = ",".join("?" for _ in subject_alias_ids)
+            subj_clause = f"subject_id IN ({subj_marks})" if len(subject_alias_ids) > 1 else "subject_id=?"
             where = (
-                "subject_id=? AND lifecycle!='archived' "
+                f"{subj_clause} AND lifecycle!='archived' "
                 "AND COALESCE(validity_status, 'active') = 'active' "
                 "AND COALESCE(sensitivity, 'internal') != 'restricted' "
                 f"AND ({visibility_sql})"
@@ -12653,7 +12643,7 @@ class MemoryStore(SummaryBatchStore):
                 where += " AND COALESCE(review_status, '') != 'pending'"
             if not include_raw_events:
                 where += " AND COALESCE(lifecycle, '') != 'raw_event'"
-            params: list[Any] = [user_id, *visibility_params]
+            params: list[Any] = [*subject_alias_ids, *visibility_params]
             plat_values = self._platform_family_sql_values(platform or env.platform_family)
             plat_marks = ",".join("?" for _ in plat_values)
             where += f" AND LOWER(COALESCE(platform, '')) IN ({plat_marks})"
@@ -12681,28 +12671,33 @@ class MemoryStore(SummaryBatchStore):
                 elif env.is_private and user_id:
                     reader = ("private", user_id)
                 if reader is not None:
-                    deny_rows = conn.execute(
+                    acl_rows = conn.execute(
                         """
-                        SELECT owner_scope, owner_id
+                        SELECT owner_scope, owner_id, lower(effect) AS eff
                         FROM memory_acl_rules
                         WHERE enabled=1
-                          AND lower(effect)='deny'
                           AND reader_scope=?
                           AND reader_id=?
                         """,
                         reader,
                     ).fetchall()
-                    for deny_row in deny_rows:
-                        d_scope = clean_text(deny_row["owner_scope"], 40).casefold()
-                        d_id = clean_text(deny_row["owner_id"], 160)
+                    for acl_row in acl_rows:
+                        d_scope = clean_text(acl_row["owner_scope"], 40).casefold()
+                        d_id = clean_text(acl_row["owner_id"], 160)
+                        d_eff = clean_text(acl_row["eff"], 20).casefold()
                         if not d_scope or not d_id or (d_scope, d_id) == reader:
                             continue
-                        if d_scope == "group":
-                            where += " AND NOT (COALESCE(scope, '')='group' AND COALESCE(group_id, '')=?)"
-                            params.append(d_id)
-                        elif d_scope == "private":
-                            where += " AND NOT (COALESCE(scope, '')='private' AND COALESCE(subject_id, '')=?)"
-                            params.append(d_id)
+                        if d_eff == "deny":
+                            if d_scope == "group":
+                                denied_group_ids.add(d_id)
+                                where += " AND NOT (COALESCE(scope, '')='group' AND COALESCE(group_id, '')=?)"
+                                params.append(d_id)
+                            elif d_scope == "private":
+                                denied_private_ids.add(d_id)
+                                where += " AND NOT (COALESCE(scope, '')='private' AND COALESCE(subject_id, '')=?)"
+                                params.append(d_id)
+                        elif d_eff == "allow" and d_scope == "group":
+                            allowed_group_ids.add(d_id)
             fetch_limit = max(1, int(limit or 1))
             sql_limit = min(max(fetch_limit * 3, fetch_limit), 200)
             rows = conn.execute(
@@ -12725,8 +12720,33 @@ class MemoryStore(SummaryBatchStore):
                 params + [sql_limit],
             ).fetchall()
             total_row = conn.execute(
-                f"SELECT COUNT(*) AS total FROM memories WHERE {where}", params
+                f"SELECT COUNT(*) AS total, MIN(COALESCE(NULLIF(occurred_at, ''), created_at)) AS earliest_at FROM memories WHERE {where}",
+                params,
             ).fetchone()
+            earliest_first_seen = query_earliest_first_seen(
+                conn,
+                local_earliest=(total_row["earliest_at"] if total_row else ""),
+                alias_ids=subject_alias_ids,
+                allow_cross_platform=allow_xplat,
+                persona_clause=persona_clause,
+                persona_params=persona_params,
+                hide_pending=hide_pending,
+                include_raw_events=include_raw_events,
+                denied_private_ids=denied_private_ids,
+                denied_group_ids=denied_group_ids,
+                linked_entity_id=(
+                    clean_text(identity_row.get("entity_id"), 120)
+                    if uses_private_card and identity_row
+                    else ""
+                ),
+                allow_group_public_in_private=allow_group_public_in_private,
+                allowed_group_ids=allowed_group_ids - denied_group_ids,
+                bot_id=bot_id,
+                bot_clause=bot_clause,
+                bot_params=bot_params,
+                platform_match_values=plat_values,
+                persona_id=env.persona_id,
+            )
             expired_valid_to = 0
             valid_to_rows = conn.execute(
                 f"SELECT valid_to, validity_status, lifecycle FROM memories WHERE {where} AND COALESCE(valid_to, '') != ''",
@@ -12846,10 +12866,11 @@ class MemoryStore(SummaryBatchStore):
         )
         return {
             "identity": dict(identity_row) if identity_row else None,
-            "uses_private_card": linked_identity is not None,
+            "uses_private_card": uses_private_card,
             "memories": memories,
             "total": total_count,
             "imprint_count": imprint_count,
+            "earliest_first_seen": earliest_first_seen,
         }
 
     PERSON_WEIGHT_CACHE_SECONDS = 6 * 3600
@@ -12860,11 +12881,12 @@ class MemoryStore(SummaryBatchStore):
         user_id: str,
         platform: str = "",
         bot_id: str = "",
+        persona_id: str = "",
         max_age_seconds: int | None = None,
     ) -> dict[str, Any]:
         """这个人现在在她心里有多重（缓存过旧就重算）。"""
         return await self._run_sync(
-            self._person_weight_sync, user_id, platform, bot_id, max_age_seconds
+            self._person_weight_sync, user_id, platform, bot_id, max_age_seconds, persona_id
         )
 
     @staticmethod
@@ -12889,20 +12911,18 @@ class MemoryStore(SummaryBatchStore):
         user_id: str,
         platform: str = "",
         bot_id: str = "",
+        persona_id: str = "",
     ) -> list[dict[str, Any]]:
-        match_values = self._person_weight_platform_match_values(platform)
-        if match_values:
-            placeholders = ",".join("?" for _ in match_values)
-            rows = conn.execute(
-                f"SELECT * FROM person_weights WHERE bot_id=? AND user_id=? AND platform IN ({placeholders})",
-                [bot_id, user_id, *match_values],
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM person_weights WHERE bot_id=? AND user_id=?",
-                (bot_id, user_id),
-            ).fetchall()
-        return [dict(row) for row in rows]
+        from .cross_platform_identity import query_person_weight_alias_rows
+
+        return query_person_weight_alias_rows(
+            conn,
+            user_id=user_id,
+            platform_match_values=self._person_weight_platform_match_values(platform),
+            bot_id=bot_id,
+            platform=platform,
+            persona_id=persona_id,
+        )
 
     @classmethod
     def _select_best_person_weight_row(
@@ -12962,11 +12982,13 @@ class MemoryStore(SummaryBatchStore):
         platform: str = "",
         bot_id: str = "",
         max_age_seconds: int | None = None,
+        persona_id: str = "",
     ) -> dict[str, Any]:
         user_id = clean_text(user_id, 120)
         raw_platform = clean_text(platform, 40)
         canon_platform = self._canonical_weight_platform(raw_platform)
         bot_id = clean_text(bot_id, 120)
+        persona_id = clean_text(persona_id, 120)
         if not user_id:
             return self._empty_person_weight("")
         max_age = (
@@ -12980,6 +13002,7 @@ class MemoryStore(SummaryBatchStore):
                 user_id=user_id,
                 platform=raw_platform,
                 bot_id=bot_id,
+                persona_id=persona_id,
             )
         best_existing = self._select_best_person_weight_row(
             family_rows,
@@ -13004,7 +13027,11 @@ class MemoryStore(SummaryBatchStore):
             )
             if fallback is not None:
                 return fallback
-        return refreshed
+        from .cross_platform_identity import prefer_linked_alias_weight
+
+        return prefer_linked_alias_weight(
+            best_existing, refreshed, to_dict_fn=self._person_weight_to_dict
+        )
 
     def _best_existing_person_weight_fallback_sync(
         self,
@@ -18764,7 +18791,31 @@ class MemoryStore(SummaryBatchStore):
                 # the uncommitted random ID as a successful capture receipt.
                 if cur.rowcount == 0:
                     return ""
+            self._timeline_write_seq = int(getattr(self, "_timeline_write_seq", 0)) + 1
+            session_seqs = getattr(self, "_timeline_session_write_seqs", None)
+            if not isinstance(session_seqs, dict):
+                session_seqs = {}
+                self._timeline_session_write_seqs = session_seqs
+            if session_id:
+                session_seqs[session_id] = int(session_seqs.get(session_id, 0)) + 1
+                if len(session_seqs) > 1024:
+                    session_seqs.pop(next(iter(session_seqs)), None)
         return row_id
+
+    def timeline_other_session_write_seq(self, session_id: str) -> int:
+        """Count timeline inserts targeting sessions other than ``session_id``.
+
+        Keeps single-window negative cache hits intact across turns in the same
+        session while invalidating immediately on any write to another session.
+        """
+        clean_sid = clean_text(session_id, 200)
+        with self._lock:
+            total = int(getattr(self, "_timeline_write_seq", 0))
+            if not clean_sid:
+                return total
+            session_seqs = getattr(self, "_timeline_session_write_seqs", None)
+            own = int(session_seqs.get(clean_sid, 0)) if isinstance(session_seqs, dict) else 0
+            return max(0, total - own)
 
     async def add_historical_timeline_events(self, rows: list[dict[str, Any]]) -> dict[str, str]:
         inserted, _ = await self._run_sync(self._add_historical_timeline_events_sync, rows)
@@ -18839,6 +18890,15 @@ class MemoryStore(SummaryBatchStore):
                     )
                     if cursor.rowcount > 0:
                         newly_inserted.add(message_id)
+                        self._timeline_write_seq = int(getattr(self, "_timeline_write_seq", 0)) + 1
+                        session_seqs = getattr(self, "_timeline_session_write_seqs", None)
+                        if not isinstance(session_seqs, dict):
+                            session_seqs = {}
+                            self._timeline_session_write_seqs = session_seqs
+                        if session_id:
+                            session_seqs[session_id] = int(session_seqs.get(session_id, 0)) + 1
+                            if len(session_seqs) > 1024:
+                                session_seqs.pop(next(iter(session_seqs)), None)
                     existing = self._conn.execute(
                         "SELECT id FROM timeline WHERE dedupe_key=?",
                         (dedupe_key,),
@@ -20514,17 +20574,24 @@ class MemoryStore(SummaryBatchStore):
         self, ctx: Any, query: SourceQuery, *, limit: int,
         boundary: list[Any] | None = None, expected_revision: str | None = None,
         group_policy: dict[str, Any] | None = None,
+        trusted_private_policy: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return await self._run_recoverable_database_operation(
-            self._query_source_page_sync, ctx, query, limit, boundary, expected_revision, group_policy,
+            self._query_source_page_sync, ctx, query, limit, boundary, expected_revision, group_policy, trusted_private_policy,
         )
 
     def _query_source_page_sync(
         self, ctx: Any, query: SourceQuery, limit: int,
         boundary: list[Any] | None, expected_revision: str | None,
         group_policy: dict[str, Any] | None = None,
+        trusted_private_policy: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        partition, owner_params = source_partition(ctx, group_policy=group_policy)
+        partition, owner_params = source_partition(
+            ctx,
+            group_policy=group_policy,
+            target_scope=getattr(query, "target_scope", "current"),
+            trusted_private_policy=trusted_private_policy,
+        )
         limit = max(1, min(int(limit), 12))
         conn, lock = self._read_connection_for_bundle()
         with lock:
@@ -20619,7 +20686,10 @@ class MemoryStore(SummaryBatchStore):
                     anchor_key = key(anchor_dict)
                     context_session = (
                         clean_text(anchor_dict.get("session_id"), 200)
-                        if isinstance(group_policy, dict) and group_policy.get("enabled")
+                        if (
+                            (isinstance(group_policy, dict) and group_policy.get("enabled"))
+                            or (isinstance(trusted_private_policy, dict) and trusted_private_policy.get("enabled"))
+                        )
                         else ""
                     )
                     if query.action == "read":

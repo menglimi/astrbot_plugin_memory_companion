@@ -4779,9 +4779,11 @@ class PluginPageApi:
                 snap["windows"],
                 eval_ctx,
             )
+            from .core.panel_topology_api import build_short_term_topology_snapshot
             return self._ok({
                 "scope_control": snap["scope_control"],
                 "visibility_defaults": snap["visibility_defaults"],
+                "short_term_context": build_short_term_topology_snapshot(self.plugin),
                 "windows": snap["windows"],
                 "rules": snap["rules"],
                 "policies": snap["policies"],
