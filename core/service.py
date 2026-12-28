@@ -71,6 +71,7 @@ from .capture_runtime import (
     get_incoming_capture_receipt,
     get_incoming_capture_receipts,
     has_outgoing_capture_receipt,
+    is_non_whitelisted_group_read_only_isolated,
 )
 from .evidence_sanitize import sanitize_protocol_markup
 from .bot_personal_dto import (
@@ -2303,6 +2304,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             self.identity.resolve_event_context(event), "identity"
         )
         stage_timer.mark("identity")
+        read_only_isolated = is_non_whitelisted_group_read_only_isolated(
+            event, scope=ctx.scope
+        )
         try:
             req._memory_companion_fallback_context = (id(event), ctx)
         except (AttributeError, TypeError):
@@ -2325,6 +2329,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
         if (
             (checkpoint_id or has_context_checkpoint_signal or rollback_hint)
+            and not read_only_isolated
             and not self._private_companion_internal_generation_event(event)
             and not is_command_event
             and self._scope_feature_enabled(ctx, "capture")
@@ -2344,7 +2349,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
             stage_timer.mark("checkpoint_reconcile")
         capture_runtime = getattr(self, "capture", None)
-        if capture_runtime is not None and not is_command_event:
+        if capture_runtime is not None and not read_only_isolated and not is_command_event:
             source_receipt = await await_hook_stage(
                 capture_runtime.incoming(event, ctx), "capture_incoming"
             )
@@ -2403,7 +2408,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 remember_source_reads(event, ctx, committed_receipts)
             stage_timer.mark("capture_incoming")
         self._sanitize_session_context_message_text(ctx)
-        if ctx.scope == "group" and ctx.group_id and ctx.user_id:
+        if ctx.scope == "group" and ctx.group_id and ctx.user_id and not read_only_isolated:
             try:
                 self.group_roster.patch_member_from_context(
                     platform=ctx.platform,
@@ -2417,21 +2422,22 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 pass
         self._apply_companion_relationship_projection(ctx, event=event, req=req)
         self._apply_companion_expression_decision(ctx, event=event, req=req)
-        relation_started = time.perf_counter_ns()
-        try:
-            await self._absorb_relation_hints(ctx, req=req)
-        except Exception as exc:  # 吸收失败绝不影响这一轮开口
-            stage_timer.record_duration(
-                "relation_hints_failed", time.perf_counter_ns() - relation_started
-            )
-            self._emit_hook_stage_timing(
-                stage_timer, ctx, note="failed:relation_hints", force=True
-            )
-            logger.info(
-                "[MemoryCompanion] 关系提示吸收失败（跳过本轮）: session=%s error=%s",
-                getattr(ctx, "session_id", ""),
-                exc,
-            )
+        if not read_only_isolated:
+            relation_started = time.perf_counter_ns()
+            try:
+                await self._absorb_relation_hints(ctx, req=req)
+            except Exception as exc:  # 吸收失败绝不影响这一轮开口
+                stage_timer.record_duration(
+                    "relation_hints_failed", time.perf_counter_ns() - relation_started
+                )
+                self._emit_hook_stage_timing(
+                    stage_timer, ctx, note="failed:relation_hints", force=True
+                )
+                logger.info(
+                    "[MemoryCompanion] 关系提示吸收失败（跳过本轮）: session=%s error=%s",
+                    getattr(ctx, "session_id", ""),
+                    exc,
+                )
         stage_timer.mark("context_projection")
         self._ensure_reconstruction_turn_token(event, ctx)
         self._apply_private_companion_preferred_address(ctx, req=req, event=event)
@@ -2462,7 +2468,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
         stage_timer.mark("decorate")
 
-        capture_enabled = self._scope_feature_enabled(ctx, "capture")
+        capture_enabled = self._scope_feature_enabled(ctx, "capture") and not read_only_isolated
         stage_timer.mark("scope_gate")
         # note_identity（身份双写）已移入 _capture_async 后台执行，不阻塞请求关键路径。
         stage_timer.mark("note_identity")
@@ -2662,7 +2668,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         """
         observed_at = event_capture_observed_at(event)
         try:
-            if self._event_is_stopped(event) or self._is_recently_withdrawn_message(ctx.session_id, ctx.message_id):
+            if (
+                is_non_whitelisted_group_read_only_isolated(event, scope=ctx.scope)
+                or self._event_is_stopped(event)
+                or self._is_recently_withdrawn_message(ctx.session_id, ctx.message_id)
+            ):
                 return
             # 身份双写（user+group）合并单事务，随采集链一并移入后台，不阻塞请求关键路径。
             await self.note_identity(ctx)
@@ -3054,6 +3064,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         forwards_extracted = False
 
         if scope == "group":
+            if is_non_whitelisted_group_read_only_isolated(event, scope=scope):
+                return
             if not self.config.bool("conversation_memory.capture_group_messages", True):
                 return
             if not self._scope_feature_enabled(ctx, "capture"):
@@ -5632,8 +5644,24 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         for key in to_remove:
             store.pop(key, None)
 
+    @staticmethod
+    def _non_whitelisted_read_only_write_blocked(
+        event: Any,
+        *,
+        scope: str = "",
+    ) -> dict[str, Any] | None:
+        if is_non_whitelisted_group_read_only_isolated(event, scope=scope):
+            return {
+                "ok": False,
+                "code": "non_whitelisted_group_read_only",
+                "message": "当前非白名单群处于只读隔离模式，本次不写入长期记忆",
+            }
+        return None
+
     async def handle_llm_response(self, event: Any, resp: Any) -> None:
         response_dt = datetime.now(timezone.utc)
+        if is_non_whitelisted_group_read_only_isolated(event):
+            return
         if self._event_turn_is_suppressed(event):
             return
         if has_outgoing_capture_receipt(event):
@@ -5666,6 +5694,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return
 
         ctx = await self.identity.resolve_event_context(event)
+        if is_non_whitelisted_group_read_only_isolated(event, scope=ctx.scope):
+            return
         if self._is_recently_withdrawn_message(ctx.session_id, ctx.message_id):
             return
         if not self._scope_feature_enabled(ctx, "capture"):
@@ -5832,12 +5862,16 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
     async def handle_decorating_result(self, event: Any) -> bool:
         """Observe AstrBot's ``_clean_group_context_session`` marker and record a window reset boundary."""
+        if is_non_whitelisted_group_read_only_isolated(event):
+            return False
         if not event_indicates_context_reset(event):
             return False
         session_id = clean_text(getattr(event, "unified_msg_origin", "") or "", 200)
         if not session_id:
             try:
                 ctx = await self.identity.resolve_event_context(event, resolve_persona=False)
+                if is_non_whitelisted_group_read_only_isolated(event, scope=ctx.scope):
+                    return False
                 session_id = clean_text(ctx.session_id, 200)
             except Exception:
                 session_id = ""
@@ -17738,10 +17772,20 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         normalized = clean_text(action, 24).lower() or "get"
 
         if normalized in ("get", "check", "read", "查看"):
-            info = await self.store.person_weight(
-                user_id=user_id, platform=platform, bot_id=bot_id
-            )
+            read_only = is_non_whitelisted_group_read_only_isolated(event, scope=ctx.scope)
+            if read_only:
+                info = await self.store.person_weight(
+                    user_id=user_id, platform=platform, bot_id=bot_id, read_only=True
+                )
+            else:
+                info = await self.store.person_weight(
+                    user_id=user_id, platform=platform, bot_id=bot_id
+                )
             return {"ok": True, "action": "get", **self._weight_public(info)}
+
+        ro_blocked = self._non_whitelisted_read_only_write_blocked(event, scope=ctx.scope)
+        if ro_blocked is not None:
+            return ro_blocked
 
         if normalized not in ("set", "reset", "correct", "改", "纠正", "重置"):
             return {"ok": False, "code": "unknown_action"}
@@ -17861,6 +17905,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not self.config.bool("core_memory.llm_management_enabled", True):
             return {"ok": False, "code": "llm_management_disabled"}
         ctx = self._normalized_session_context(await self.identity.resolve_event_context(event))
+        if clean_text(action, 24).lower() not in {"list", "get", "查看"}:
+            ro_blocked = self._non_whitelisted_read_only_write_blocked(event, scope=ctx.scope)
+            if ro_blocked is not None:
+                return ro_blocked
         if ctx.scope != "private" or not ctx.user_id:
             return {"ok": False, "code": "private_scope_required"}
 
@@ -19727,6 +19775,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             }
         ctx = self._normalized_session_context(await self.identity.resolve_event_context(event))
         op_mode = clean_text(mode, 24).lower() or "preview"
+        if op_mode != "preview":
+            ro_blocked = self._non_whitelisted_read_only_write_blocked(event, scope=ctx.scope)
+            if ro_blocked is not None:
+                return ro_blocked
         coordinator = self._correction_cascade_coordinator()
         if op_mode == "preview":
             return await coordinator.preview(self, ctx, instruction)
@@ -19769,6 +19821,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         ctx = None
         try:
             ctx = await self.identity.resolve_event_context(event)
+            ro_blocked = self._non_whitelisted_read_only_write_blocked(event, scope=ctx.scope)
+            if ro_blocked is not None:
+                return ro_blocked
             if not self._scope_feature_enabled(ctx, "capture"):
                 return {
                     "ok": False,
@@ -20185,10 +20240,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             DEFAULT_PEOPLE_LIMIT,
             MAX_PEOPLE_LIMIT,
             MAX_PEOPLE_PAYLOAD_BYTES,
+            GroupRosterSnapshot,
             RosterMember,
             compact_member_summary,
             enforce_people_payload_budget,
             format_member_detail,
+            normalize_platform_family,
             role_rank,
             sanitize_roster_text,
             score_candidate_match,
@@ -20200,6 +20257,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         ctx = self._normalized_session_context(await query_context(self, event))
         if ctx.scope != "group" or not ctx.group_id:
             return {"ok": False, "error": "group_scope_required"}
+        read_only_isolated = is_non_whitelisted_group_read_only_isolated(event, scope=ctx.scope)
+        if read_only_isolated:
+            fresh = False
 
         group_id = clean_text(ctx.group_id, 120)
         bot_id = self._bot_subject_id(ctx)
@@ -20247,16 +20307,37 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
         # Layer A: CEP shared warm roster first (zero duplicate platform API calls),
         # else standalone MIT GroupRosterProvider (Tier-1/2/3).
+        # Under read_only_isolated, skip external CEP roster calls so dual-plugin mode stays
+        # strictly on the hermetic local read-only cache without triggering live probes.
         probe_uid = clean_uid if act == "member" and clean_uid else ""
-        cep_snap, cep_probed_member, cep_probed_in_group = await self._read_optional_cep_group_roster(
-            event,
-            fresh=bool(fresh),
-            user_id=probe_uid,
-        )
+        if read_only_isolated:
+            cep_snap, cep_probed_member, cep_probed_in_group = None, None, None
+        else:
+            cep_snap, cep_probed_member, cep_probed_in_group = await self._read_optional_cep_group_roster(
+                event,
+                fresh=bool(fresh),
+                user_id=probe_uid,
+            )
         probed_member: RosterMember | None = cep_probed_member
         probed_in_group: bool | None = cep_probed_in_group
         if cep_snap is not None:
             snap = cep_snap
+        elif read_only_isolated:
+            cached_snap = self.group_roster._cache.get(
+                self.group_roster._cache_key(ctx.platform, bot_id, group_id)
+            )
+            if cached_snap is not None:
+                snap = cached_snap
+            else:
+                raw_plat = clean_text(ctx.platform, 40).casefold()
+                snap = GroupRosterSnapshot(
+                    platform_family=normalize_platform_family(raw_plat) or raw_plat or "unknown",
+                    group_id=group_id,
+                    group_name=sanitize_roster_text(ctx.group_name or "", 48),
+                    completeness="none",
+                    source="read_only_isolated",
+                    platform_roster_supported=False,
+                )
         else:
             if probe_uid and not fresh:
                 # Try O(1) probe first when cache isn't warm or platform is partial (e.g. Telegram).
@@ -21738,6 +21819,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
     async def tool_note_create(self, event: Any, title: str, content: str = "") -> dict[str, Any]:
         ctx = await self.identity.resolve_event_context(event)
+        ro_blocked = self._non_whitelisted_read_only_write_blocked(event, scope=ctx.scope)
+        if ro_blocked is not None:
+            return ro_blocked
         title = clean_text(title, 120)
         content = clean_text(content or title, 3000)
         if not title and not content:
@@ -21841,6 +21925,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         title: str = "",
     ) -> dict[str, Any]:
         ctx = await self.identity.resolve_event_context(event)
+        ro_blocked = self._non_whitelisted_read_only_write_blocked(event, scope=ctx.scope)
+        if ro_blocked is not None:
+            return ro_blocked
         memory_id = clean_text(memory_id, 120)
         title = clean_text(title, 120)
         if not memory_id and not title:
@@ -23858,8 +23945,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
     ) -> str:
         """先摆上"这个人是谁"，再摆"想起了什么"。"""
         body = await self._compose_memory_injection_core(ctx, **kwargs)
+        read_only = is_non_whitelisted_group_read_only_isolated(
+            kwargs.get("event"), scope=ctx.scope
+        )
         try:
-            card = await self._compose_person_card_block(ctx)
+            card = (
+                await self._compose_person_card_block(ctx, read_only=True)
+                if read_only
+                else await self._compose_person_card_block(ctx)
+            )
         except Exception as exc:  # 人卡坏了不能把整条注入拖死
             logger.warning("[MemoryCompanion] 人卡拼装失败: %s", exc)
             card = ""
@@ -23959,6 +24053,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         *,
         max_chars: int | None = None,
         max_items: int | None = None,
+        read_only: bool = False,
     ) -> str:
         if not self.config.bool("persona_memory.enabled", True):
             return ""
@@ -24046,9 +24141,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         local_weight: dict[str, Any] = {}
         if self.config.bool("persona_memory.weight_enabled", True):
             try:
-                local_weight = await self.store.person_weight(
-                    user_id=card_user, platform=card_platform, bot_id=bot_id
-                )
+                if read_only:
+                    local_weight = await self.store.person_weight(
+                        user_id=card_user,
+                        platform=card_platform,
+                        bot_id=bot_id,
+                        read_only=True,
+                    )
+                else:
+                    local_weight = await self.store.person_weight(
+                        user_id=card_user,
+                        platform=card_platform,
+                        bot_id=bot_id,
+                    )
             except Exception as exc:  # 算不出来就按普通处理，别把注入拖死
                 logger.info("[MemoryCompanion] 分量计算失败（先按普通处理）: %s", exc)
         if envelope.is_group:
@@ -24143,10 +24248,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             max_items=items,
             max_item_chars=self.config.int("persona_memory.max_item_chars", 90),
         )
-        cache[cache_key] = (now, block, address)
-        if len(cache) > 256:
-            for key in list(cache.keys())[:64]:
-                cache.pop(key, None)
+        if not read_only:
+            cache[cache_key] = (now, block, address)
+            if len(cache) > 256:
+                for key in list(cache.keys())[:64]:
+                    cache.pop(key, None)
         return block
 
     async def _compose_memory_injection_core(
@@ -24164,6 +24270,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         companion_bot_energy: float = 0.0,
     ) -> str:
         ctx = self._normalized_session_context(ctx)
+        read_only_isolated = is_non_whitelisted_group_read_only_isolated(event, scope=ctx.scope)
         core_memory_max_chars = self.config.int("core_memory.max_chars", DEFAULT_CORE_MEMORY_CHARS)
         (
             core_memories,
@@ -24248,7 +24355,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 note=f"{note}:route_suppressed",
                 retrieval_info=retrieval_path_info,
             )
-            if write_log and self.config.bool("memory_injection.enable_injection_logs", True):
+            if write_log and not read_only_isolated and self.config.bool("memory_injection.enable_injection_logs", True):
                 await self.store.add_injection_log(
                     session_id=ctx.session_id,
                     scope=ctx.scope,
@@ -24287,7 +24394,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 note="empty_retrieval_query",
                 retrieval_info=retrieval_path_info,
             )
-            if write_log and self.config.bool("memory_injection.enable_injection_logs", True):
+            if write_log and not read_only_isolated and self.config.bool("memory_injection.enable_injection_logs", True):
                 await self.store.add_injection_log(
                     session_id=ctx.session_id,
                     scope=ctx.scope,
@@ -24449,21 +24556,22 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             slot_map,
             recent_fact_context=(recent_fact_context if "<recent_fact_context>" in injection else ""),
         )
-        await self._detect_and_queue_emotional_events(
-            ctx, results,
-            companion_bot_mood=merged_bot_mood,
-            companion_bot_energy=merged_bot_energy,
-            emotional_tone=getattr(turn_signal, "emotional_tone", "neutral"),
-        )
-        self._maybe_record_persona_touch(
-            ctx,
-            results,
-            emotional_tone=getattr(turn_signal, "emotional_tone", "neutral"),
-            intimacy_level=getattr(turn_signal, "intimacy_level", 0.0),
-            companion_state=companion_state,
-            event=event,
-            req=req,
-        )
+        if not read_only_isolated:
+            await self._detect_and_queue_emotional_events(
+                ctx, results,
+                companion_bot_mood=merged_bot_mood,
+                companion_bot_energy=merged_bot_energy,
+                emotional_tone=getattr(turn_signal, "emotional_tone", "neutral"),
+            )
+            self._maybe_record_persona_touch(
+                ctx,
+                results,
+                emotional_tone=getattr(turn_signal, "emotional_tone", "neutral"),
+                intimacy_level=getattr(turn_signal, "intimacy_level", 0.0),
+                companion_state=companion_state,
+                event=event,
+                req=req,
+            )
         self._log_injection_debug(
             ctx=ctx,
             intent=intent,
@@ -24476,7 +24584,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             note=note if injection else f"{note}:no_injection_body",
             retrieval_info=retrieval_path_info,
         )
-        if write_log and self.config.bool(
+        if write_log and not read_only_isolated and self.config.bool(
             "memory_injection.enable_injection_logs", True
         ):
             await self.store.add_injection_log(
@@ -24960,6 +25068,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         compute_embedding: bool = True,
     ) -> list[dict[str, Any]]:
         """Persist perceptual dHash signatures, real captions, and async embeddings within ScopeEnvelope."""
+        if is_non_whitelisted_group_read_only_isolated(event, scope=ctx.scope):
+            return []
         from .image_memory import (
             extract_inbound_image_captions,
             extract_inbound_image_entries,
@@ -25094,7 +25204,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     len(matches),
                     elapsed_ms,
                 )
-            if payloads and observe_images and not already_observed:
+            if (
+                payloads
+                and observe_images
+                and not already_observed
+                and not is_non_whitelisted_group_read_only_isolated(event, scope=ctx.scope)
+            ):
                 primary_caption = next((c for c in captions if c), "")
                 initial_embeddings: list[list[float] | None] = [
                     (self._lookup_cached_text_embedding(c) or None) if c else None
@@ -25194,7 +25309,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             )
             return
         self._sanitize_request_history_for_companion(ctx, req)
-        visual_matches = await self.recall_and_inject_visual_hints(ctx, req, event=event)
+        read_only_isolated = is_non_whitelisted_group_read_only_isolated(event, scope=ctx.scope)
+        visual_matches = await self.recall_and_inject_visual_hints(
+            ctx, req, event=event, observe_images=not read_only_isolated
+        )
         shared_bundle = self._extract_optional_laya_turn_bundle(event, req)
         turn_signal = analyze_turn_signal(
             ctx.message_text,
@@ -25497,6 +25615,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 await self._merge_core_memory_publication(
                     event, req, slot_map={}, core_ids=core_ids, core_refs=core_refs,
                     layer4_published=published, actual_injected_memory_ids=actual_injected_memory_ids,
+                    read_only_isolated=read_only_isolated,
                 )
                 published = True
             total_injected_chars = (
@@ -25504,7 +25623,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 + (core_prefix_chars if core_published else 0)
                 + (reg_prefix_chars if _reg_pub else 0)
             )
-            if self.config.bool("memory_injection.enable_injection_logs", True):
+            if not read_only_isolated and self.config.bool("memory_injection.enable_injection_logs", True):
                 self._enqueue_hook_persistence(
                     self.store.add_injection_log(
                         session_id=ctx.session_id,
@@ -25833,22 +25952,24 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             slot_map,
             recent_fact_context=(recent_fact_context if "<recent_fact_context>" in injection else ""),
         )
-        pending_emotion_events = self._collect_and_queue_emotional_events(
-            ctx,
-            results,
-            companion_bot_mood=_bot_mood,
-            companion_bot_energy=_bot_energy,
-            emotional_tone=getattr(turn_signal, "emotional_tone", "neutral"),
-        )
-        self._maybe_record_persona_touch(
-            ctx,
-            results,
-            emotional_tone=getattr(turn_signal, "emotional_tone", "neutral"),
-            intimacy_level=getattr(turn_signal, "intimacy_level", 0.0),
-            companion_state=companion_state,
-            event=event,
-            req=req,
-        )
+        pending_emotion_events: list[dict[str, Any]] = []
+        if not read_only_isolated:
+            pending_emotion_events = self._collect_and_queue_emotional_events(
+                ctx,
+                results,
+                companion_bot_mood=_bot_mood,
+                companion_bot_energy=_bot_energy,
+                emotional_tone=getattr(turn_signal, "emotional_tone", "neutral"),
+            )
+            self._maybe_record_persona_touch(
+                ctx,
+                results,
+                emotional_tone=getattr(turn_signal, "emotional_tone", "neutral"),
+                intimacy_level=getattr(turn_signal, "intimacy_level", 0.0),
+                companion_state=companion_state,
+                event=event,
+                req=req,
+            )
         if stage_timer:
             stage_timer.mark("emotion")
         self._log_injection_debug(
@@ -25888,6 +26009,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             await self._merge_core_memory_publication(
                 event, req, slot_map=slot_map, core_ids=core_ids, core_refs=core_refs,
                 layer4_published=layer4_published, actual_injected_memory_ids=actual_injected_memory_ids,
+                read_only_isolated=read_only_isolated,
             )
             published = True
         if stage_timer:
@@ -25912,7 +26034,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "chars": int(reg_prefix_chars or 0),
         }
         log_kwargs: dict[str, Any] | None = None
-        if self.config.bool("memory_injection.enable_injection_logs", True):
+        if not read_only_isolated and self.config.bool("memory_injection.enable_injection_logs", True):
             log_kwargs = {
                 "session_id": ctx.session_id,
                 "scope": ctx.scope,
@@ -25942,6 +26064,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         core_refs: list[dict[str, str]],
         layer4_published: bool,
         actual_injected_memory_ids: list[str],
+        read_only_isolated: bool = False,
     ) -> None:
         """Record hoisted Layer 2 core memory IDs/refs in injection state & usage metrics."""
         for mid in core_ids:
@@ -25970,13 +26093,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 slot_map=slot_map,
                 memory_refs=list(core_refs),
             )
-        if "_mark_injected_memories" in self.__dict__:
-            await self._mark_injected_memories(list(core_ids))
-        elif core_ids:
-            self._enqueue_hook_persistence(
-                self._mark_injected_memories(list(core_ids)),
-                label="mark-injected-core-memories",
-            )
+        if not (read_only_isolated or is_non_whitelisted_group_read_only_isolated(event)):
+            if "_mark_injected_memories" in self.__dict__:
+                await self._mark_injected_memories(list(core_ids))
+            elif core_ids:
+                self._enqueue_hook_persistence(
+                    self._mark_injected_memories(list(core_ids)),
+                    label="mark-injected-core-memories",
+                )
 
     async def _validate_reply_memory_refs(
         self, ctx: SessionContext, refs: list[dict[str, str]], slot_map: dict[str, list[Any]],
@@ -26255,14 +26379,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 role_sources.published(ctx, req, event, injection, refs, timeline_reads, role_before)
             except Exception as exc:
                 logger.warning("[MemoryCompanion] Role input receipt unavailable: %s", type(exc).__name__)
-        injected_ids = [ref["id"] for ref in refs]
-        if "_mark_injected_memories" in self.__dict__:
-            await self._mark_injected_memories(injected_ids)
-        elif injected_ids:
-            self._enqueue_hook_persistence(
-                self._mark_injected_memories(injected_ids),
-                label="mark-injected",
-            )
+        if not is_non_whitelisted_group_read_only_isolated(event, scope=ctx.scope):
+            injected_ids = [ref["id"] for ref in refs]
+            if "_mark_injected_memories" in self.__dict__:
+                await self._mark_injected_memories(injected_ids)
+            elif injected_ids:
+                self._enqueue_hook_persistence(
+                    self._mark_injected_memories(injected_ids),
+                    label="mark-injected",
+                )
         info = retrieval_info or {}
         logger.info(
             "[MemoryCompanion] 已注入当前轮记忆: session=%s snapshot=%s count=%s chars=%s slots=%s limits=%s capped=%s",

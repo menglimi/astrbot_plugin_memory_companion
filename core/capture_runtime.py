@@ -10,7 +10,11 @@ import time
 from typing import Any
 
 from .astrbot_compat import event_capture_observed_at, logger
-from .identity import event_looks_like_command, is_synthetic_wakeup_event
+from .identity import (
+    event_looks_like_command,
+    is_synthetic_wakeup_event,
+    parse_scope_from_session,
+)
 from .models import SessionContext, clean_text
 from .source_capture import SourceCapture, digest
 from .forward_extractor import (
@@ -30,6 +34,56 @@ OUTGOING_CAPTURE_RECEIPT_ATTR = "_memory_outgoing_capture_receipt"
 LEGACY_CAPTURE_RECEIPT_ATTR = "_memory_capture_receipt"
 LEGACY_CAPTURE_RECEIPTS_ATTR = "_memory_capture_receipts"
 OUTGOING_SEGMENTS_EXTRA_KEY = "_memory_outgoing_segments"
+COMPANION_GROUP_ACCESS_ORIGIN_EXTRA = "companion_group_access_origin"
+COMPANION_NON_WHITELISTED_MEMORY_MODE_EXTRA = "companion_non_whitelisted_memory_mode"
+_NON_WHITELISTED_GROUP_ORIGINS = frozenset({"admin_bypass", "unmanaged", "non_whitelisted"})
+_READ_ONLY_ISOLATED_MEMORY_MODE = "read_only_isolated"
+
+
+def is_non_whitelisted_group_read_only_isolated(
+    event: Any,
+    *,
+    scope: str = "",
+) -> bool:
+    """Return True when soft host/companion extras mark a group turn read-only isolated.
+
+    Zero-coupling contract: reads only optional ``event`` extras without importing
+    any sibling plugin. Accepted ``companion_group_access_origin`` values are
+    ``admin_bypass``, ``unmanaged``, and ``non_whitelisted`` paired with
+    ``companion_non_whitelisted_memory_mode="read_only_isolated"``. When either
+    extra is absent, the mode is not ``read_only_isolated`` (e.g.
+    ``follow_memory_plugin``), or the event is not a group turn, returns False so
+    existing behavior stays 100% unchanged.
+    """
+    if event is None:
+        return False
+    norm_scope = clean_text(scope, 40).lower()
+    if norm_scope:
+        if norm_scope != "group":
+            return False
+    else:
+        inferred_group = False
+        group_getter = getattr(event, "get_group_id", None)
+        if callable(group_getter):
+            try:
+                if clean_text(group_getter() or "", 120):
+                    inferred_group = True
+            except Exception:
+                pass
+        if not inferred_group:
+            session_id = clean_text(getattr(event, "unified_msg_origin", "") or "", 200)
+            parsed_scope, _ = parse_scope_from_session(session_id)
+            if parsed_scope != "group":
+                return False
+    origin = clean_text(
+        _read_event_extra_or_attr(event, COMPANION_GROUP_ACCESS_ORIGIN_EXTRA), 64
+    ).lower()
+    if origin not in _NON_WHITELISTED_GROUP_ORIGINS:
+        return False
+    mode = clean_text(
+        _read_event_extra_or_attr(event, COMPANION_NON_WHITELISTED_MEMORY_MODE_EXTRA), 64
+    ).lower()
+    return mode == _READ_ONLY_ISOLATED_MEMORY_MODE
 
 
 def _read_event_extra_or_attr(event: Any, key: str) -> Any:
@@ -272,6 +326,8 @@ class CaptureRuntime:
                 or is_synthetic_wakeup_event(event)):
             return None
         ctx=ctx or s._normalized_session_context(await s.identity.resolve_event_context(event))
+        if is_non_whitelisted_group_read_only_isolated(event, scope=getattr(ctx, "scope", "")):
+            return None
         obj=getattr(event,'message_obj',None)
         explicit_id=str(getattr(obj,'message_id','') or ctx.message_id or '')
         raw_id=explicit_id or ('observed:'+secrets.token_hex(24))
