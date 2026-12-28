@@ -1416,7 +1416,7 @@ UI_VIEW_ENDPOINTS = {
         "/atlas/pending-intent",
         "/atlas/rebuild",
     ),
-    "microscope": ("/search", "/search/blocked-items", "/memory/remediate"),
+    "microscope": ("/search", "/search/blocked-items", "/memory/remediate", "/recall-traces", "/memory/lineage"),
     "archive": (
         "/core-memory",
         "/core-memory/distill/preview",
@@ -1430,6 +1430,7 @@ UI_VIEW_ENDPOINTS = {
         "/operations/diagnostics",
         "/operations/preset",
         "/performance/tuning",
+        "/performance/auto-tune",
         "/maintenance",
         "/maintenance/db_health",
         "/maintenance/db_optimize",
@@ -1531,6 +1532,9 @@ UI_ENDPOINT_EXPOSURE = {
     "/maintenance/mutation-ledger": {"exposure": "visible", "reason": "管理员在维护与迁移面板查看近 30 天记忆时光机时间轴与可回滚状态"},
     "/maintenance/mutation-ledger/rollback": {"exposure": "visible", "reason": "管理员在维护与迁移面板将记忆时光机中的批量变更一键幂等放回记忆里"},
     "/performance/tuning": {"exposure": "visible", "reason": "在性能调优面板选择性能档位并微调数据库与检索性能参数"},
+    "/performance/auto-tune": {"exposure": "visible", "reason": "在性能调优面板执行带 1% 退化拦截红线的一键检索自动调优与回滚"},
+    "/memory/lineage": {"exposure": "visible", "reason": "记忆血缘追踪只读接口，返回修订链、合并来源、原始时间线、Episode、断言与图谱关联"},
+    "/recall-traces": {"exposure": "visible", "reason": "记忆显微镜实时召回瀑布流追踪接口"},
     "/ui/capabilities": {"exposure": "internal", "reason": "前端启动时用于自校验，不作为业务按钮"},
     "/memory/visibility": {"exposure": "compat", "reason": "由统一 memory/update 表单覆盖"},
     "/memory/lifecycle": {"exposure": "compat", "reason": "由统一 memory/update 表单覆盖"},
@@ -1721,6 +1725,9 @@ UI_READ_ENDPOINTS = frozenset(
         # 双方法路由：GET 只读状态，POST 才落盘，按请求方法分档。
         "/operations/preset",
         "/performance/tuning",
+        "/performance/auto-tune",
+        "/memory/lineage",
+        "/recall-traces",
         "/maintenance/sleep",
         "/brand-icon/meta",
         "/brand-icon",
@@ -1802,6 +1809,7 @@ UI_WRITE_ENDPOINTS = frozenset(
         # 双方法路由的写分支（GET 分支只读，见 UI_READ_ENDPOINTS）。
         "/operations/preset",
         "/performance/tuning",
+        "/performance/auto-tune",
         "/maintenance/sleep",
         "/brand-icon",
     }
@@ -1948,6 +1956,8 @@ class PluginPageApi:
             ("/memories", self.memories, ["GET"], "MemoryCompanion Page memories"),
             ("/memories/batch", self.memories_batch, ["POST"], "MemoryCompanion Page batch memory actions"),
             ("/memory", self.memory_detail, ["GET"], "MemoryCompanion Page memory detail"),
+            ("/memory/lineage", self.memory_lineage, ["GET"], "MemoryCompanion unified memory lineage graph"),
+            ("/recall-traces", self.recall_traces, ["GET"], "MemoryCompanion agentic recall trace ring buffer"),
             ("/memory/update", self.memory_update, ["POST"], "MemoryCompanion Page memory update"),
             ("/memory/remediate", self.memory_remediate, ["POST"], "MemoryCompanion Microscope memory remediation"),
             ("/memory/resummarize", self.memory_resummarize, ["POST"], "MemoryCompanion Page one-click resummarize memory from timeline"),
@@ -2004,6 +2014,7 @@ class PluginPageApi:
             ("/coordination/status", self.coordination_status, ["GET"], "MemoryCompanion safe coordination status"),
             ("/operations/preset", self.operations_preset, ["GET", "POST"], "MemoryCompanion operations preset"),
             ("/performance/tuning", self.performance_tuning, ["GET", "POST"], "MemoryCompanion performance tuning profiles"),
+            ("/performance/auto-tune", self.performance_auto_tune, ["GET", "POST"], "MemoryCompanion guardrailed 1-click retrieval auto-tuner"),
             ("/data/export", self.data_export, ["POST"], "MemoryCompanion portable data export"),
             ("/data/import/preview", self.data_import_preview, ["GET"], "MemoryCompanion portable data preview"),
             ("/data/import/run", self.data_import_run, ["POST"], "MemoryCompanion portable data import"),
@@ -3614,13 +3625,15 @@ class PluginPageApi:
         return self._ok(result)
 
     async def stats(self):
+        from .core.panel_diagnostics_api import get_store_wal_health_dict
+
         stats = await self.plugin.service.store.stats()
         stats.pop("pending_review", None)
         stats["summary_progress"] = await self.plugin.service.store.summary_progress()
         drain = getattr(self.plugin.service, "_summary_drain_status", None)
         if isinstance(drain, dict):
             stats["summary_drain"] = dict(drain)
-        return self._ok({"stats": stats})
+        return self._ok({"stats": stats, "wal_health": get_store_wal_health_dict(self.plugin.service)})
 
 
     async def bots(self):
@@ -4007,6 +4020,35 @@ class PluginPageApi:
             return self._err(str(exc), 400)
         except Exception as exc:
             return self._err(f"应用性能调优失败: {exc}", 500)
+
+    async def performance_auto_tune(self):
+        from .core.panel_diagnostics_api import handle_performance_auto_tune
+
+        return await handle_performance_auto_tune(self, getattr(request, "method", "GET"))
+
+    async def memory_lineage(self):
+        from .core.memory_lineage import build_memory_lineage_sync
+
+        memory_id = clean_text(request.args.get("id"), 120)
+        if not memory_id:
+            return self._err("missing id", 400)
+        lineage = await self.plugin.service.store._run_sync(
+            build_memory_lineage_sync, self.plugin.service.store, memory_id
+        )
+        return self._err("memory not found", 404) if lineage is None else self._ok(lineage)
+
+    async def recall_traces(self):
+        from .core.recall_trace_buffer import get_service_trace_buffer
+
+        buf = get_service_trace_buffer(self.plugin.service)
+        if (tid := clean_text(request.args.get("id"), 80)):
+            entry = buf.get(tid)
+            return self._err("trace not found", 404) if entry is None else self._ok({"trace": entry.as_dict()})
+        entries = buf.recent(
+            session_id=clean_text(request.args.get("session_id"), 200),
+            limit=self._int(request.args.get("limit"), 12),
+        )
+        return self._ok({"traces": [item.as_dict() for item in entries]})
 
     async def data_export(self):
         try:

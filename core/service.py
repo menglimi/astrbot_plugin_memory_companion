@@ -996,7 +996,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             db_summary = await self._run_store_sync(self._performance_db_summary_sync)
         except Exception:
             db_summary = {}
-        return plan.to_api_payload(db_summary=db_summary)
+        from .panel_diagnostics_api import get_store_wal_health_dict
+
+        payload = plan.to_api_payload(db_summary=db_summary)
+        payload["wal_health"] = get_store_wal_health_dict(self)
+        if isinstance(payload.get("db_summary"), dict) and "wal_health" not in payload["db_summary"]:
+            payload["db_summary"]["wal_health"] = dict(payload["wal_health"])
+        return payload
 
     async def apply_performance_tuning(
         self,
@@ -1024,7 +1030,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             db_summary = await self._run_store_sync(self._performance_db_summary_sync)
         except Exception:
             db_summary = {}
-        return plan.to_api_payload(db_summary=db_summary, hot_reload=hot_reload)
+        from .panel_diagnostics_api import get_store_wal_health_dict
+
+        payload = plan.to_api_payload(db_summary=db_summary, hot_reload=hot_reload)
+        payload["wal_health"] = get_store_wal_health_dict(self)
+        if isinstance(payload.get("db_summary"), dict) and "wal_health" not in payload["db_summary"]:
+            payload["db_summary"]["wal_health"] = dict(payload["wal_health"])
+        return payload
 
     async def _recent_timeline_cached(
         self,
@@ -8986,6 +8998,41 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             stage_timings_ms=stage_timings,
             intent_profile=intent_profile,
         )
+        sq8_stats = path_info.get("sq8")
+        if not isinstance(sq8_stats, dict):
+            engine_sq8 = getattr(engine, "last_sq8_stats", None)
+            sq8_stats = dict(engine_sq8) if isinstance(engine_sq8, dict) else None
+        if isinstance(sq8_stats, dict):
+            path_info["sq8"] = dict(sq8_stats)
+        from .recall_trace_buffer import get_service_trace_buffer, is_auto_recall_trace_suppressed
+
+        if not is_auto_recall_trace_suppressed():
+            trace_extra: dict[str, Any] = {
+                "selected_items": [
+                    {
+                        "id": item.memory.id,
+                        "memory_type": item.memory.memory_type,
+                        "content_preview": clean_text(item.memory.content, 180),
+                        "score": round(float(item.score or 0.0), 4),
+                    }
+                    for item in results[:16]
+                    if getattr(item, "memory", None)
+                ],
+            }
+            if isinstance(sq8_stats, dict):
+                trace_extra["sq8"] = dict(sq8_stats)
+            get_service_trace_buffer(self).record(
+                kind="auto_recall",
+                session_id=ctx.session_id,
+                scope=ctx.scope,
+                query=query,
+                selected_ids=[item.memory.id for item in results if getattr(item, "memory", None)],
+                blocked_count=len(blocked),
+                stage_timings_ms=dict(stage_timings),
+                evt_gate=path_info.get("evt_gate") if isinstance(path_info.get("evt_gate"), dict) else None,
+                error_type=clean_text(path_info.get("candidate_bundle_error_type"), 80),
+                extra=trace_extra,
+            )
         self._set_retrieval_cache(
             cache_key,
             {
@@ -20038,13 +20085,21 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
         limit = max(1, min(10, int(top_k or 5)))
         time_intent = parse_time_intent(query)
-        results, _blocked, slot_map = await self.search_context_slots(
-            query,
-            ctx,
-            limit,
-            time_intent=time_intent if time_intent.active else None,
-            target_filter=target_filter,
-        )
+        from .recall_trace_buffer import suppress_auto_recall_trace
+
+        with suppress_auto_recall_trace():
+            recall_outcome = await self.search_context_slots_with_trace(
+                query,
+                ctx,
+                limit,
+                time_intent=time_intent if time_intent.active else None,
+                target_filter=target_filter,
+            )
+        results = recall_outcome.results
+        _blocked = recall_outcome.blocked
+        slot_map = recall_outcome.slot_map
+        tool_stage_timings = dict(recall_outcome.stage_timings_ms or {})
+        tool_path_info = dict(recall_outcome.path_info or {})
         if slot_map.get("memory_association"):
             # This prompt-only hint must never be serialized as a recall tool fact.
             results = self._flatten_slot_map(slot_map)
@@ -20077,6 +20132,34 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             results,
             max_total_chars=self._RECALL_TOOL_MAX_JSON_CHARS,
             include_memory_ref=self._memory_reconstruction_enabled(ctx),
+        )
+        from .recall_trace_buffer import get_service_trace_buffer
+
+        tool_extra: dict[str, Any] = {
+            "selected_items": [
+                {
+                    "id": item.memory.id,
+                    "memory_type": item.memory.memory_type,
+                    "content_preview": clean_text(item.memory.content, 180),
+                    "score": round(float(item.score or 0.0), 4),
+                }
+                for item in results[:16]
+                if getattr(item, "memory", None)
+            ],
+        }
+        if isinstance(tool_path_info.get("sq8"), dict):
+            tool_extra["sq8"] = dict(tool_path_info["sq8"])
+        get_service_trace_buffer(self).record(
+            kind="tool_recall",
+            session_id=ctx.session_id,
+            scope=ctx.scope,
+            query=query,
+            selected_ids=[item.memory.id for item in results if getattr(item, "memory", None)],
+            blocked_count=len(_blocked),
+            stage_timings_ms=tool_stage_timings,
+            evt_gate=tool_path_info.get("evt_gate") if isinstance(tool_path_info.get("evt_gate"), dict) else None,
+            error_type=clean_text(tool_path_info.get("candidate_bundle_error_type"), 80),
+            extra=tool_extra,
         )
         payload: dict[str, Any] = {
             "ok": True,

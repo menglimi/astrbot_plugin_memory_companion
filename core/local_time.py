@@ -81,6 +81,27 @@ def local_tz() -> tzinfo:
     return _cached_tz
 
 
+def local_timezone() -> tzinfo:
+    """Alias for :func:`local_tz`."""
+    return local_tz()
+
+
+def parse_timestamp(raw: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into a timezone-aware UTC ``datetime``."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 def local_now() -> datetime:
     return datetime.now(local_tz())
 

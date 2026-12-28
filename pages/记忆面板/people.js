@@ -437,16 +437,20 @@ function applyTheme(theme, options) {
   const atomicCommit = () => {
     const token = ++themeSwitchToken;
     if (root && root.classList && typeof root.classList.add === "function") {
-      root.classList.add("mc-theme-switching");
+      root.classList.add("mc-theme-switching", "is-theme-switching");
       commitDom();
       if (typeof root.offsetHeight === "number") void root.offsetHeight;
+      let released = false;
       const release = () => {
+        if (released) return;
+        released = true;
         if (token === themeSwitchToken && root && root.classList && typeof root.classList.remove === "function") {
-          root.classList.remove("mc-theme-switching");
+          root.classList.remove("mc-theme-switching", "is-theme-switching");
         }
       };
       if (typeof requestAnimationFrame === "function") {
         requestAnimationFrame(() => requestAnimationFrame(release));
+        setTimeout(release, 48);
       } else {
         setTimeout(release, 0);
       }
@@ -465,12 +469,21 @@ function applyTheme(theme, options) {
     const cleanup = () => {
       if (token === themeSwitchToken && root && root.classList && typeof root.classList.remove === "function") {
         root.classList.remove("mc-theme-switching");
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+            if (token === themeSwitchToken && root && root.classList && typeof root.classList.remove === "function") {
+              root.classList.remove("is-theme-switching");
+            }
+          }));
+        } else {
+          root.classList.remove("is-theme-switching");
+        }
       }
     };
     try {
       const vt = document.startViewTransition(() => {
         if (root && root.classList && typeof root.classList.add === "function") {
-          root.classList.add("mc-theme-switching");
+          root.classList.add("mc-theme-switching", "is-theme-switching");
         }
         commitDom();
         if (root && typeof root.offsetHeight === "number") void root.offsetHeight;
@@ -1227,6 +1240,31 @@ function personCardSubText(item) {
   return parts.join(" · ");
 }
 
+function normalizeProfileTagList(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < raw.length; i += 1) {
+    const val = String(raw[i] == null ? "" : raw[i]).trim();
+    if (!val || seen.has(val)) continue;
+    seen.add(val);
+    out.push(val);
+  }
+  return out;
+}
+
+function renderCardVibeTagsHtml(item) {
+  const vibes = normalizeProfileTagList(item && item.social_vibe).slice(0, 2);
+  const memes = normalizeProfileTagList(item && item.recurring_memes).slice(0, 2);
+  if (!vibes.length && !memes.length) return "";
+  const pills = vibes
+    .map((tag) => `<span class="vibe-tag is-vibe" title="相处氛围：${esc(tag)}"><span class="vibe-tag-glyph" aria-hidden="true">✦</span>${esc(tag)}</span>`)
+    .concat(
+      memes.map((tag) => `<span class="vibe-tag is-meme" title="标志性旧梗：${esc(tag)}"><span class="vibe-tag-glyph" aria-hidden="true">#</span>${esc(tag)}</span>`)
+    );
+  return `<div class="card-vibe-row" aria-label="熟人相处氛围与标志性旧梗">${pills.join("")}</div>`;
+}
+
 function personCardHtml(item) {
   const pickedQuote = pickCardQuoteEntry(item);
   const bandKey = bandClass(item.band);
@@ -1235,6 +1273,11 @@ function personCardHtml(item) {
   if (item.source === "user") {
     chips.push('<span class="chip chip-anchor" title="已手动设定分量">定锚</span>');
   }
+  const pendingCount = safeInt(item.pending_review_count);
+  if (pendingCount > 0) {
+    chips.push(`<span class="chip chip-pending-review" data-card-pending-badge="1" title="有 ${pendingCount} 条待你确认的新印象">待确认 ${pendingCount}</span>`);
+  }
+  const vibeTagsHtml = renderCardVibeTagsHtml(item);
   // 一张卡代表一个人：这个人要是在多个 bot / 平台下都被记过，点开时
   // 不能再按主行的 bot/平台过滤，不然详情只显示其中一份。
   const spansRows =
@@ -1257,6 +1300,7 @@ function personCardHtml(item) {
       <a class="atlas-link atlas-card-jump" data-atlas-link="1" data-atlas-person="${esc(item.user_id)}" data-atlas-bot="${esc(botId)}" href="${esc(cardAtlasUrl)}" title="在星图中定位" aria-label="在星图中定位"><span class="atlas-glyph" aria-hidden="true">✦</span><span class="sr-only">在星图中定位</span></a>
     </div>
     ${pickedQuote ? `<ul class="memories">${personCardTopHtml(pickedQuote)}</ul>` : ""}
+    ${vibeTagsHtml}
     <div class="card-foot">
       <div class="card-tier-group">
         <div class="chips">${chips.join("")}</div>
@@ -2116,6 +2160,122 @@ async function changePrivateCard(data, button) {
   }
 }
 
+const PENDING_REVIEW_DIM_LABELS = {
+  social_vibe: "相处氛围",
+  recurring_memes: "标志性旧梗",
+  user_preference: "个人偏好",
+  user_habit: "生活习惯",
+  user_profile: "人物印象",
+  personality: "性格特质",
+  relationship: "关系印象",
+  fact: "待确认事实",
+  assertion: "待确认断言",
+};
+
+function pendingReviewDimLabel(item) {
+  if (!item || typeof item !== "object") return "新印象";
+  const explicit = String(item.dimension_label || "").trim();
+  if (explicit) return explicit;
+  const dim = String(item.dimension || item.kind || "").trim().toLowerCase();
+  return PENDING_REVIEW_DIM_LABELS[dim] || (dim || "新印象");
+}
+
+function formatPendingConfidence(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  const pct = n <= 1.0001 ? Math.round(n * 100) : Math.round(n);
+  return `置信度 ${Math.max(1, Math.min(100, pct))}%`;
+}
+
+function renderPendingReviewBarHtml(data) {
+  const items = Array.isArray(data && data.pending_review)
+    ? data.pending_review.filter((it) => it && typeof it === "object" && String(it.id || "").trim())
+    : [];
+  // Zero-Clutter Rule: 0 pending items => render NOTHING (0 ghost DOM).
+  if (!items.length) return "";
+  const rows = items.map((item) => {
+    const id = String(item.id || "").trim();
+    const kind = String(item.kind || "memory").trim();
+    const dimText = pendingReviewDimLabel(item);
+    const confText = formatPendingConfidence(item.confidence);
+    const occurred = String(item.occurred_at || "").trim();
+    const evidence = String(item.evidence_preview || "").trim();
+    return `<li class="pending-review-item" data-review-item="${esc(id)}" data-review-kind="${esc(kind)}">
+      <div class="pr-item-inner">
+        <div class="pr-item-meta">
+          <span class="pr-dim-badge">${esc(dimText)}</span>
+          ${confText ? `<span class="pr-conf-pill">${esc(confText)}</span>` : ""}
+          ${occurred ? `<span class="pr-time">${esc(occurred.slice(0, 16).replace("T", " "))}</span>` : ""}
+        </div>
+        <div class="pr-item-content">${esc(String(item.content || "").trim())}</div>
+        ${evidence ? `<div class="pr-item-evidence">来源摘录：${esc(evidence)}</div>` : ""}
+        <div class="pr-item-actions">
+          <button type="button" class="pr-btn pr-btn--approve" data-review-action="approve" data-review-id="${esc(id)}" data-review-kind="${esc(kind)}">确认记下</button>
+          <button type="button" class="pr-btn pr-btn--dismiss" data-review-action="dismiss" data-review-id="${esc(id)}" data-review-kind="${esc(kind)}">忽略</button>
+        </div>
+      </div>
+    </li>`;
+  }).join("");
+  return `<section class="pending-review-bar" id="pendingReviewBar" aria-label="待你确认的新印象">
+    <div class="pr-head">
+      <div class="pr-head-title">
+        <span class="pr-dot" aria-hidden="true"></span>
+        <h3>待你确认的新印象</h3>
+        <span class="pr-count-badge" id="pendingReviewCount">${items.length} 条</span>
+      </div>
+      <p class="pr-subtitle">她从最近聊天里感应到一些把握还不够高的新印象，确认后才会正式记进档案。</p>
+    </div>
+    <ul class="pending-review-list" id="pendingReviewList">${rows}</ul>
+  </section>`;
+}
+
+function renderDrawerVibeBlockHtml(data) {
+  const profile = data && data.profile && typeof data.profile === "object" ? data.profile : {};
+  const vibes = normalizeProfileTagList(
+    Array.isArray(data && data.social_vibe) ? data.social_vibe : profile.social_vibe
+  );
+  const memes = normalizeProfileTagList(
+    Array.isArray(data && data.recurring_memes) ? data.recurring_memes : profile.recurring_memes
+  );
+  if (!vibes.length && !memes.length) return "";
+  return `<div class="block person-vibe-block" id="personVibeBlock">
+    <h3>熟人相处氛围与标志性旧梗</h3>
+    ${vibes.length ? `<div class="vibe-group">
+      <span class="vibe-group-label">相处氛围</span>
+      <div class="vibe-tags">${vibes.map((t) => `<span class="vibe-tag is-vibe"><span class="vibe-tag-glyph" aria-hidden="true">✦</span>${esc(t)}</span>`).join("")}</div>
+    </div>` : ""}
+    ${memes.length ? `<div class="vibe-group">
+      <span class="vibe-group-label">标志性旧梗</span>
+      <div class="vibe-tags">${memes.map((t) => `<span class="vibe-tag is-meme"><span class="vibe-tag-glyph" aria-hidden="true">#</span>${esc(t)}</span>`).join("")}</div>
+    </div>` : ""}
+  </div>`;
+}
+
+function syncPersonPendingCountInGrid(userId, nextCount) {
+  const uid = String(userId || "");
+  if (!uid) return;
+  const count = Math.max(0, safeInt(nextCount));
+  [state.items, state.allItems].forEach((arr) => {
+    if (!Array.isArray(arr)) return;
+    for (let i = 0; i < arr.length; i += 1) {
+      if (arr[i] && String(arr[i].user_id || "") === uid) {
+        arr[i].pending_review_count = count;
+      }
+    }
+  });
+  if (!grid || typeof grid.querySelectorAll !== "function") return;
+  grid.querySelectorAll(".card").forEach((cardEl) => {
+    if (!cardEl || cardEl.dataset?.user !== uid) return;
+    const existing = cardEl.querySelector?.("[data-card-pending-badge]");
+    if (count <= 0) {
+      if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+    } else if (existing) {
+      existing.textContent = `待确认 ${count}`;
+      existing.setAttribute("title", `有 ${count} 条待你确认的新印象`);
+    }
+  });
+}
+
 function renderDrawer(data) {
   const profile = data.profile && typeof data.profile === "object" ? data.profile : {};
   const weight = data.weight && typeof data.weight === "object" ? data.weight : {};
@@ -2142,13 +2302,17 @@ function renderDrawer(data) {
   const memoryItems = renderDrawerMemoryList(data);
   const atlasUrl = atlasPersonHref(data.user_id, personScope().bot_id || "");
   const drawerTone = avatarTone(data.user_id, name);
+  const pendingReviewHtml = renderPendingReviewBarHtml(data);
+  const vibeBlockHtml = renderDrawerVibeBlockHtml(data);
   drawerBody.innerHTML = `
     <div class="person-head">
       <span class="avatar" data-tone="${esc(drawerTone)}">${esc(initials(name))}</span>
       <div><h2>${esc(name)}</h2><div class="sub">${esc(data.user_id)}${data.platform ? ` · ${esc(data.platform)}` : ""}</div></div>
     </div>
     <div class="chips">${chips.join("")}<a class="atlas-link" id="openAtlasPersonLink" data-atlas-link="1" data-atlas-person="${esc(data.user_id)}" data-atlas-bot="${esc(personScope().bot_id || "")}" href="${esc(atlasUrl)}" title="在记忆星图中查看 TA 的关系脉络">在记忆星图中查看脉络 ↗</a></div>
+    ${pendingReviewHtml}
     ${privateCardOptions(data)}
+    ${vibeBlockHtml}
     <div class="block">
       <h3>她心里的分量</h3>
       <div class="weight-row">
@@ -2193,6 +2357,92 @@ function renderDrawer(data) {
   const weightValue = el("weightValue");
   weightInput.addEventListener("input", () => {
     weightValue.textContent = `${weightInput.value} · ${weightText(weightInput.value)}`;
+  });
+  drawerBody.querySelectorAll("[data-review-action]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      if (state.selected !== data || button.disabled) return;
+      const reviewId = String(button.dataset.reviewId || "").trim();
+      const action = button.dataset.reviewAction === "dismiss" ? "dismiss" : "approve";
+      const kind = String(button.dataset.reviewKind || "memory").trim();
+      if (!reviewId) return;
+      const itemEl = typeof button.closest === "function" ? button.closest("[data-review-item]") : null;
+      const barEl = el("pendingReviewBar");
+      const actionBtns = itemEl && typeof itemEl.querySelectorAll === "function"
+        ? Array.from(itemEl.querySelectorAll("[data-review-action]"))
+        : [button];
+      actionBtns.forEach((b) => { b.disabled = true; });
+
+      const reduced = prefersReducedMotionPeople();
+      if (itemEl && itemEl.style && !reduced) {
+        const measured = itemEl.scrollHeight || itemEl.offsetHeight || 0;
+        if (measured > 0) itemEl.style.maxHeight = `${measured}px`;
+        if (typeof itemEl.offsetHeight === "number") void itemEl.offsetHeight;
+        if (itemEl.classList) itemEl.classList.add("is-collapsing");
+        itemEl.style.maxHeight = "0px";
+      } else if (itemEl && itemEl.classList) {
+        itemEl.classList.add("is-collapsing");
+      }
+
+      try {
+        const res = await request("POST", "person/pending-review", null, {
+          id: reviewId,
+          action,
+          kind,
+          user_id: data.user_id,
+        });
+        if (state.selected !== data) return;
+        const listArr = Array.isArray(data.pending_review) ? data.pending_review : [];
+        const resolvedIdx = listArr.findIndex((it) => String(it && it.id || "") === reviewId);
+        const resolvedItem = resolvedIdx >= 0 ? listArr[resolvedIdx] : null;
+        if (resolvedIdx >= 0) listArr.splice(resolvedIdx, 1);
+        const remaining = res && Number.isFinite(Number(res.remaining_count))
+          ? Math.max(0, Math.min(listArr.length, Number(res.remaining_count)))
+          : listArr.length;
+        syncPersonPendingCountInGrid(data.user_id, remaining);
+
+        if (action === "approve" && resolvedItem && resolvedItem.content) {
+          const dim = String(resolvedItem.dimension || "").trim().toLowerCase();
+          const contentVal = String(resolvedItem.content || "").trim();
+          if (dim === "social_vibe" || dim === "recurring_memes") {
+            const arr = Array.isArray(data[dim]) ? data[dim] : (data[dim] = []);
+            if (contentVal && !arr.includes(contentVal)) arr.push(contentVal);
+            const existingVibe = el("personVibeBlock");
+            const nextVibeHtml = renderDrawerVibeBlockHtml(data);
+            if (existingVibe && nextVibeHtml) {
+              existingVibe.outerHTML = nextVibeHtml;
+            } else if (!existingVibe && nextVibeHtml && drawerBody && typeof drawerBody.querySelector === "function") {
+              const firstBlock = drawerBody.querySelector(".block");
+              if (firstBlock && typeof firstBlock.insertAdjacentHTML === "function") {
+                firstBlock.insertAdjacentHTML("beforebegin", nextVibeHtml);
+              }
+            }
+          }
+        }
+
+        const finishDomRemoval = () => {
+          if (itemEl && itemEl.parentNode) itemEl.parentNode.removeChild(itemEl);
+          const countNode = el("pendingReviewCount");
+          if (listArr.length <= 0) {
+            if (barEl && barEl.parentNode) barEl.parentNode.removeChild(barEl);
+          } else if (countNode) {
+            countNode.textContent = `${listArr.length} 条`;
+          }
+        };
+        if (reduced) {
+          finishDomRemoval();
+        } else {
+          setTimeout(finishDomRemoval, 240);
+        }
+        toast(action === "approve" ? "已确认记下这条新印象" : "已忽略这条待确认印象");
+      } catch (error) {
+        if (itemEl) {
+          if (itemEl.classList) itemEl.classList.remove("is-collapsing");
+          if (itemEl.style) itemEl.style.maxHeight = "";
+        }
+        actionBtns.forEach((b) => { b.disabled = false; });
+        toast(`操作没成功，已恢复：${error && error.message ? error.message : String(error || "请稍后重试")}`);
+      }
+    });
   });
   drawerBody.querySelectorAll("[data-card-link]").forEach((button) => {
     button.addEventListener("click", () => changePrivateCard(data, button));

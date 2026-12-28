@@ -2754,8 +2754,10 @@ html[data-ui-mode="cinema"] .hit-sb-pill {
     flex-direction: row;
     min-width: 0;
   }
-  .micro-prompt-actions .btn {
-    min-height: 38px;
+  .micro-prompt-actions .btn,
+  #microRunBtn,
+  #microClearBtn {
+    min-height: 44px;
   }
   .micro-scope-field {
     width: 100%;
@@ -2766,15 +2768,18 @@ html[data-ui-mode="cinema"] .hit-sb-pill {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .micro-scope-pill {
-    min-height: 36px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
     padding: 0 6px;
     text-align: center;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .micro-example-chip {
-    min-height: 34px;
-    padding: 4px 11px;
+    min-height: 44px;
+    padding: 6px 12px;
     max-width: 100%;
     text-align: left;
   }
@@ -2789,7 +2794,8 @@ html[data-ui-mode="cinema"] .hit-sb-pill {
   .micro-persona-field input,
   .micro-topk-input,
   .micro-topk-step {
-    min-height: 36px;
+    height: auto;
+    min-height: 44px;
   }
   .micro-topk-field {
     margin-left: 0;
@@ -2801,7 +2807,8 @@ html[data-ui-mode="cinema"] .hit-sb-pill {
     width: 100%;
   }
   .micro-topk-step {
-    flex: 1 1 40px;
+    flex: 1 1 44px;
+    min-width: 44px;
   }
   .hit-head {
     flex-wrap: wrap;
@@ -2817,11 +2824,11 @@ html[data-ui-mode="cinema"] .hit-sb-pill {
     width: 48px;
   }
   .block-open-btn {
-    min-height: 36px;
+    min-height: 44px;
     padding: 0 12px;
   }
   .block-acl-link {
-    min-height: 30px;
+    min-height: 44px;
     display: inline-flex;
     align-items: center;
   }
@@ -2859,6 +2866,42 @@ html[data-ui-mode="cinema"] .hit-sb-pill {
   }
   .micro-wf-body {
     padding: 9px 12px 11px;
+  }
+}
+
+@media (max-width: 768px), (pointer: coarse) {
+  .micro-example-chip {
+    min-height: 44px;
+    padding: 6px 12px;
+  }
+  .micro-prompt-actions .btn,
+  #microRunBtn,
+  #microClearBtn {
+    min-height: 44px;
+  }
+  .micro-scope-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+  }
+  .micro-id-field input,
+  .micro-bot-field select,
+  .micro-persona-field input,
+  .micro-topk-input,
+  .micro-topk-step {
+    height: auto;
+    min-height: 44px;
+  }
+  .micro-topk-step {
+    min-width: 44px;
+  }
+  .block-open-btn,
+  .block-open-btn.is-compact,
+  .block-acl-link,
+  .micro-drill-filter,
+  .micro-act-btn {
+    min-height: 44px;
   }
 }
 
@@ -5012,9 +5055,59 @@ html.is-theme-switching *::after {
   .toast { max-width: min(360px, calc(100vw - 24px)); bottom: calc(74px + env(safe-area-inset-bottom)); }
 }
 
-@media (max-width: 350px) {
-  .topbar-actions { gap: 2px; }
-  .topbar-actions .tool-btn { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
+@media (max-width: 390px) {
+  .topbar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "eyebrow eyebrow"
+      "title actions"
+      "hint hint"
+      "search search";
+    align-items: center;
+    padding: 10px 12px 10px;
+    gap: 4px 6px;
+  }
+  .topbar-copy {
+    display: contents;
+  }
+  .topbar-copy .eyebrow {
+    grid-area: eyebrow;
+    font-size: 9.5px;
+    letter-spacing: 0.1em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-bottom: -2px;
+  }
+  .topbar-copy h1 {
+    grid-area: title;
+    font-size: 18px;
+    line-height: 1.2;
+    min-width: 0;
+  }
+  .topbar-hint {
+    grid-area: hint;
+    font-size: 11.5px;
+    line-height: 1.4;
+    margin-top: 0;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+  .topbar-actions {
+    gap: 2px;
+  }
+  .topbar-actions .tool-btn {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
+  }
+  body.is-atlas-active .topbar {
+    grid-template-areas: "title actions";
+    padding: 6px 12px;
+    gap: 6px;
+  }
 }
 
 /* ---------- 5. 总览 KPI 卡片视觉升级（v2.6.2） ---------- */

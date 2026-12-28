@@ -1129,6 +1129,13 @@ class MemoryCompanionPlugin(Star):
         yield event.plain_result(await self.commands.explain(event, query, k))
 
     @permission_type(PermissionType.MEMBER)
+    @mcomp.command("trace", priority=10)
+    async def cmd_mcomp_trace(
+        self, event: AstrMessageEvent, trace_id: str = ""
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        yield event.plain_result(await self.commands.trace(event, trace_id))
+
+    @permission_type(PermissionType.MEMBER)
     @mcomp.command("recent", priority=10)
     async def cmd_mcomp_recent(
         self, event: AstrMessageEvent, limit: int = 10
