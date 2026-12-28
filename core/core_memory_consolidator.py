@@ -647,11 +647,33 @@ async def _invoke_consolidator_llm(
             float(_config_int(service, "memory_summary.provider_timeout_seconds", 180) or 180),
         ),
     )
+    from .structured_llm import (
+        DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS,
+        DEFAULT_SUMMARY_THINKING_MODE,
+        call_structured_json_with_truncation_recovery,
+        normalize_summary_max_output_tokens,
+        normalize_thinking_mode,
+    )
     mode_fn = getattr(service, "_structured_output_mode", None)
     mode = mode_fn() if callable(mode_fn) else "auto"
+    thinking_fn = getattr(service, "_summary_thinking_mode", None)
+    thinking_mode = (
+        normalize_thinking_mode(thinking_fn(), default=DEFAULT_SUMMARY_THINKING_MODE)
+        if callable(thinking_fn)
+        else DEFAULT_SUMMARY_THINKING_MODE
+    )
+    max_out_fn = getattr(service, "_summary_max_output_tokens", None)
+    raw_max_out = (
+        max_out_fn()
+        if callable(max_out_fn)
+        else _config_int(service, "memory_summary.max_output_tokens", DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS)
+    )
+    max_output_tokens = normalize_summary_max_output_tokens(
+        raw_max_out, default=DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS
+    )
     usage_recorder = getattr(service, "_record_token_usage", None)
     try:
-        result = await call_structured_json(
+        result = await call_structured_json_with_truncation_recovery(
             provider,
             task="core_memory_consolidate",
             schema_name="core_memory_consolidate",
@@ -662,9 +684,14 @@ async def _invoke_consolidator_llm(
             mode=mode,
             timeout_seconds=timeout_seconds,
             request_max_retries=1,
+            max_tokens=(max_output_tokens if max_output_tokens > 0 else None),
+            enforce_max_tokens=(max_output_tokens > 0),
+            thinking_mode=thinking_mode,
             max_response_chars=0,
             usage_recorder=usage_recorder if callable(usage_recorder) else None,
             timeout_message=f"核心记忆整理模型在 {timeout_seconds:g} 秒内未返回",
+            caller=call_structured_json,
+            task_label="核心记忆整理",
         )
         if isinstance(result.data, dict):
             return result.data

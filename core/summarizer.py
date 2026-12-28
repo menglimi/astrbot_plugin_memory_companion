@@ -67,11 +67,13 @@ from .prompt_overrides import (
 )
 from .structured_llm import (
     DEFAULT_STRUCTURED_OUTPUT_MODE,
+    DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS,
     DEFAULT_SUMMARY_THINKING_MODE,
     StructuredParseError,
-    THINKING_MODE_INHERIT,
     call_structured_json,
+    call_structured_json_with_truncation_recovery,
     normalize_structured_output_mode,
+    normalize_summary_max_output_tokens,
     normalize_thinking_mode,
     parse_json_object_text,
     resolve_thinking_mode,
@@ -176,14 +178,20 @@ class MemorySummarizer:
         *,
         max_input_chars: int = 6000,
         max_summary_chars: int = 1200,
+        max_output_tokens: int | None = None,
         provider_timeout_seconds: float = 300.0,
         request_max_retries: int = 2,
         prompt_override_provider: Any | None = None,
         structured_output_mode_provider: Any | None = None,
         thinking_mode_provider: Any | None = None,
+        max_output_tokens_provider: Any | None = None,
     ):
         self.max_input_chars = max(1000, int(max_input_chars or 6000))
         self.max_summary_chars = max(300, int(max_summary_chars or 1200))
+        self.max_output_tokens = normalize_summary_max_output_tokens(
+            DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS if max_output_tokens is None else max_output_tokens,
+            default=DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS,
+        )
         self.provider_timeout_seconds = max(0.0, float(provider_timeout_seconds or 0.0))
         # R14：以前写死 1 次——一次网络抖动就让这批摘要永久失败、进隔离区。
         # 现在默认 2 次（可配置），重试发生在 provider 内部，不放大成本。
@@ -191,6 +199,7 @@ class MemorySummarizer:
         self._prompt_override_provider = prompt_override_provider
         self._structured_output_mode_provider = structured_output_mode_provider
         self._thinking_mode_provider = thinking_mode_provider
+        self._max_output_tokens_provider = max_output_tokens_provider
 
     def _structured_output_mode(self) -> str:
         provider = self._structured_output_mode_provider
@@ -213,6 +222,21 @@ class MemorySummarizer:
         if isinstance(provider, str) and provider.strip():
             return normalize_thinking_mode(provider, default=DEFAULT_SUMMARY_THINKING_MODE)
         return DEFAULT_SUMMARY_THINKING_MODE
+
+    def _max_output_tokens(self) -> int | None:
+        provider = self._max_output_tokens_provider
+        raw = self.max_output_tokens
+        if callable(provider):
+            try:
+                raw = provider()
+            except Exception:
+                raw = self.max_output_tokens
+        elif provider is not None:
+            raw = provider
+        normalized = normalize_summary_max_output_tokens(
+            raw, default=self.max_output_tokens
+        )
+        return normalized if normalized > 0 else None
 
     def _compose_system_prompt(self, static_prefix: str) -> str:
         """Place byte-stable rules & schema inside system_prompt for KV cache reuse."""
@@ -262,6 +286,7 @@ class MemorySummarizer:
         active_assertions: list[dict[str, Any]] | None = None,
         structured_output_mode: str = "",
         thinking_mode: str = "",
+        max_output_tokens: int | None = None,
         provider_source: str = "",
         topic_segmentation_enabled: bool = True,
     ) -> dict[str, Any] | None:
@@ -311,13 +336,20 @@ class MemorySummarizer:
             provider=provider,
             provider_source=provider_source,
         )
+        if max_output_tokens is not None:
+            normalized_cap = normalize_summary_max_output_tokens(
+                max_output_tokens, default=DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS
+            )
+            effective_max_tokens: int | None = normalized_cap if normalized_cap > 0 else None
+        else:
+            effective_max_tokens = self._max_output_tokens()
         timeout_msg = (
             f"总结模型在 {self.provider_timeout_seconds:g} 秒内未返回"
             if self.provider_timeout_seconds > 0
             else ""
         )
         try:
-            result = await call_structured_json(
+            result = await call_structured_json_with_truncation_recovery(
                 provider,
                 task=usage_task,
                 schema_name=schema_name,
@@ -328,11 +360,15 @@ class MemorySummarizer:
                 mode=effective_mode,
                 timeout_seconds=self.provider_timeout_seconds,
                 request_max_retries=self.request_max_retries,
+                max_tokens=effective_max_tokens,
+                enforce_max_tokens=(effective_max_tokens is not None),
                 thinking_mode=effective_thinking_mode,
                 provider_source=provider_source,
                 max_response_chars=self._provider_response_limit(),
                 usage_recorder=usage_recorder,
                 timeout_message=timeout_msg,
+                caller=call_structured_json,
+                task_label="总结",
             )
         except StructuredParseError as exc:
             raise SummaryFormatError(exc.raw_text) from exc
