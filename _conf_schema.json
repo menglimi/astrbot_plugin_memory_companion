@@ -1565,6 +1565,48 @@
           "step": 1
         }
       },
+      "sq8_quantization_mode": {
+        "description": "2 阶段 SQ8 标量量化加速",
+        "hint": "纯 NumPy 8-bit 标量量化仅作用于第一阶段粗筛，第二阶段立即执行精确 float32 余弦重排（零精度损失，万条大库向量内存直降约 4 倍）。",
+        "type": "string",
+        "default": "auto",
+        "options": [
+          "off",
+          "auto",
+          "sq8_rerank"
+        ],
+        "labels": [
+          "关闭：始终全量精确浮点扫描（off）",
+          "自动：>=2000 向量自动启用 SQ8 粗筛+精确重排（auto · 推荐）",
+          "强制启用：SQ8 粗筛 → float32 精确重排（sq8_rerank）"
+        ],
+        "search_aliases": [
+          "SQ8",
+          "标量量化",
+          "量化加速",
+          "sq8_rerank",
+          "2 阶段 SQ8 量化加速"
+        ]
+      },
+      "sq8_coarse_top_k": {
+        "description": "SQ8 第一阶段粗筛候选数",
+        "hint": "填 0 自动跟随当前性能档位（省资源 64 / 均衡 128 / 高性能 256）；手动可填 32–2048，送入第二阶段精确 float32 重排。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 2048,
+        "slider": {
+          "min": 0,
+          "max": 2048,
+          "step": 16
+        },
+        "search_aliases": [
+          "SQ8粗筛",
+          "粗筛宽度",
+          "sq8_coarse_top_k",
+          "SQ8 粗筛候选宽度"
+        ]
+      },
       "current_window_candidate_limit": {
         "description": "当前窗口候选保底",
         "hint": "无论全局记忆数量多少，额外读取当前私聊或群聊窗口的候选上限，防止高重要度全局记录挤掉当前上下文。",

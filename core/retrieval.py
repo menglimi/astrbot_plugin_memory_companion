@@ -659,6 +659,8 @@ class RetrievalEngine:
         mad_rrf_k: int = DEFAULT_RRF_K,
         multi_turn_window_enabled: bool = True,
         csls_hubness_enabled: bool = True,
+        sq8_quantization_mode: str = "auto",
+        sq8_coarse_top_k: int = 128,
     ):
         self.store = store
         self.policy = policy
@@ -795,6 +797,11 @@ class RetrievalEngine:
         self.mad_rrf_k = max(1, int(mad_rrf_k or DEFAULT_RRF_K))
         self.multi_turn_window_enabled = bool(multi_turn_window_enabled)
         self.csls_hubness_enabled = bool(csls_hubness_enabled)
+        from .sq8_quantizer import normalize_sq8_mode
+
+        self.sq8_quantization_mode = normalize_sq8_mode(sq8_quantization_mode, default="auto")
+        self.sq8_coarse_top_k = max(32, min(2048, int(sq8_coarse_top_k or 128)))
+        self.last_sq8_stats: dict[str, Any] | None = None
         self.last_ppr_trace: dict[str, Any] = {}
         self._last_ppr_result: PPRDiffusionResult | None = None
         self._last_ppr_seed_labels: list[str] = []
@@ -1145,6 +1152,19 @@ class RetrievalEngine:
             total_ms=(time.perf_counter() - total_started) * 1000.0,
         )
         return selected, blocked
+
+    async def aggregate_recall(
+        self,
+        query: str,
+        ctx: SessionContext,
+        top_k: int = 8,
+        *,
+        time_intent: TimeIntent | None = None,
+    ) -> dict[str, Any]:
+        """3-way concurrent aggregate RRF: ``vector`` + ``fts5_bm25`` + ``episode_kg_ppr``."""
+        from .aggregate_recall import run_aggregate_recall
+
+        return await run_aggregate_recall(self, query, ctx, top_k=top_k, time_intent=time_intent)
 
     @staticmethod
     def is_other_group_memory(memory: MemoryRecord, ctx: SessionContext) -> bool:
@@ -3042,6 +3062,7 @@ class RetrievalEngine:
         self._last_ppr_result = None
         self._last_ppr_seed_labels = []
         self.last_ppr_trace = {}
+        self.last_sq8_stats = None
         bundle_error_type = ""
         fts_ms = 0.0
         vector_ms = 0.0
@@ -4403,6 +4424,7 @@ class RetrievalEngine:
         acl_revision: str | None = None,
         evt_context_out: dict[str, Any] | None = None,
         apply_csls: bool = False,
+        precomputed_vector: Sequence[float] | None = None,
     ) -> tuple[list[MemoryRecord], dict[str, float], dict[str, Any]]:
         info: dict[str, Any] = {
             "embedding_enabled": bool(self.embedding_enabled),
@@ -4424,50 +4446,62 @@ class RetrievalEngine:
             info["embedding_reason"] = "empty_query"
             return [], {}, info
 
-        cached_vec = self._cached_query_vector(query)
-        if cached_vec:
-            query_vector = self._normalize_vector(cached_vec)
-            info["embedding_query_cache_hit"] = True
+        precomputed_norm: list[float] = []
+        if precomputed_vector is not None:
+            raw_pre = (
+                precomputed_vector.tolist()
+                if hasattr(precomputed_vector, "tolist") and callable(precomputed_vector.tolist)
+                else precomputed_vector
+            )
+            precomputed_norm = self._normalize_vector(raw_pre)
+        if precomputed_norm:
+            query_vector = precomputed_norm
+            info["embedding_query_precomputed"] = True
         else:
-            emb_breaker = getattr(self, "embedding_circuit_breaker", None)
-            emb_provider_key = self.embedding_provider_id or "<auto>"
-            emb_obj_id = id(self.embedding_provider) if self.embedding_provider is not None else None
-            self._notify_auth("embedding", emb_provider_key, self.embedding_provider, reload_check_only=True)
-            emb_is_probe = False
-            emb_probe_settled = False
-            if emb_breaker is not None:
-                allowed, emb_is_probe = emb_breaker.allow_request(emb_provider_key, provider_obj_id=emb_obj_id)
-                if not allowed:
-                    info["embedding_reason"] = "embedding_circuit_open"
+            cached_vec = self._cached_query_vector(query)
+            if cached_vec:
+                query_vector = self._normalize_vector(cached_vec)
+                info["embedding_query_cache_hit"] = True
+            else:
+                emb_breaker = getattr(self, "embedding_circuit_breaker", None)
+                emb_provider_key = self.embedding_provider_id or "<auto>"
+                emb_obj_id = id(self.embedding_provider) if self.embedding_provider is not None else None
+                self._notify_auth("embedding", emb_provider_key, self.embedding_provider, reload_check_only=True)
+                emb_is_probe = False
+                emb_probe_settled = False
+                if emb_breaker is not None:
+                    allowed, emb_is_probe = emb_breaker.allow_request(emb_provider_key, provider_obj_id=emb_obj_id)
+                    if not allowed:
+                        info["embedding_reason"] = "embedding_circuit_open"
+                        info["embedding_fallback"] = "local_fts_keyword"
+                        return [], {}, info
+                try:
+                    query_vector, was_leader = await self._call_embedding_provider_with_role(query)
+                    query_vector = self._normalize_vector(query_vector)
+                    if query_vector:
+                        self._notify_auth("embedding", emb_provider_key, self.embedding_provider)
+                    if emb_breaker is not None and query_vector and (was_leader or emb_is_probe):
+                        emb_breaker.record_success(emb_provider_key, provider_obj_id=emb_obj_id)
+                        emb_probe_settled = True
+                except _SharedInflightEmbeddingError as shared_err:
+                    error = shared_err.cause
+                    self._notify_auth("embedding", emb_provider_key, self.embedding_provider, error=error)
+                    info["embedding_reason"] = f"embedding_query_error:{clean_text(self._describe_exception(error), 120)}"
                     info["embedding_fallback"] = "local_fts_keyword"
+                    info["embedding_timeout_ms"] = self.embedding_timeout_ms
                     return [], {}, info
-            try:
-                query_vector, was_leader = await self._call_embedding_provider_with_role(query)
-                query_vector = self._normalize_vector(query_vector)
-                if query_vector:
-                    self._notify_auth("embedding", emb_provider_key, self.embedding_provider)
-                if emb_breaker is not None and query_vector and (was_leader or emb_is_probe):
-                    emb_breaker.record_success(emb_provider_key, provider_obj_id=emb_obj_id)
-                    emb_probe_settled = True
-            except _SharedInflightEmbeddingError as shared_err:
-                error = shared_err.cause
-                self._notify_auth("embedding", emb_provider_key, self.embedding_provider, error=error)
-                info["embedding_reason"] = f"embedding_query_error:{clean_text(self._describe_exception(error), 120)}"
-                info["embedding_fallback"] = "local_fts_keyword"
-                info["embedding_timeout_ms"] = self.embedding_timeout_ms
-                return [], {}, info
-            except Exception as error:
-                self._notify_auth("embedding", emb_provider_key, self.embedding_provider, error=error)
-                if emb_breaker is not None and is_transient_provider_failure(error):
-                    emb_breaker.record_failure(emb_provider_key, is_probe=emb_is_probe, provider_obj_id=emb_obj_id)
-                    emb_probe_settled = True
-                info["embedding_reason"] = f"embedding_query_error:{clean_text(self._describe_exception(error), 120)}"
-                info["embedding_fallback"] = "local_fts_keyword"
-                info["embedding_timeout_ms"] = self.embedding_timeout_ms
-                return [], {}, info
-            finally:
-                if emb_breaker is not None and emb_is_probe and not emb_probe_settled:
-                    emb_breaker.release_probe(emb_provider_key)
+                except Exception as error:
+                    self._notify_auth("embedding", emb_provider_key, self.embedding_provider, error=error)
+                    if emb_breaker is not None and is_transient_provider_failure(error):
+                        emb_breaker.record_failure(emb_provider_key, is_probe=emb_is_probe, provider_obj_id=emb_obj_id)
+                        emb_probe_settled = True
+                    info["embedding_reason"] = f"embedding_query_error:{clean_text(self._describe_exception(error), 120)}"
+                    info["embedding_fallback"] = "local_fts_keyword"
+                    info["embedding_timeout_ms"] = self.embedding_timeout_ms
+                    return [], {}, info
+                finally:
+                    if emb_breaker is not None and emb_is_probe and not emb_probe_settled:
+                        emb_breaker.release_probe(emb_provider_key)
         if not query_vector:
             info["embedding_reason"] = "empty_query_vector"
             return [], {}, info
@@ -4583,9 +4617,21 @@ class RetrievalEngine:
                         search_kwargs["post_filter"] = post_filter
                     if apply_csls and self.csls_hubness_enabled:
                         search_kwargs["csls_hubness_enabled"] = True
-                    memories, scores, diagnostics = await self.store.search_memory_embeddings(
-                        **search_kwargs
-                    )
+                    sq8_kwargs = {
+                        "sq8_mode": self.sq8_quantization_mode,
+                        "sq8_coarse_top_k": self.sq8_coarse_top_k,
+                    }
+                    try:
+                        memories, scores, diagnostics = await self.store.search_memory_embeddings(
+                            **search_kwargs,
+                            **sq8_kwargs,
+                        )
+                    except TypeError:
+                        memories, scores, diagnostics = await self.store.search_memory_embeddings(
+                            **search_kwargs
+                        )
+                    if isinstance(diagnostics, dict) and isinstance(diagnostics.get("sq8"), dict):
+                        self.last_sq8_stats = dict(diagnostics["sq8"])
                 except asyncio.CancelledError:
                     if not getattr(self.store, "_closing", False) and not getattr(self.store, "_closed", False):
                         warmup_key = (

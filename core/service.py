@@ -4771,6 +4771,15 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     else:
                         logger.warning("[MemoryCompanion] 核心记忆自动沉淀失败: %s", exc)
                 try:
+                    from .person_fact_reverify import run_person_fact_reverify_async
+
+                    await run_person_fact_reverify_async(self.store, batch_size=40, max_batches=3)
+                except Exception as exc:
+                    if self._is_maintenance_barrier_error(exc):
+                        self._log_maintenance_barrier_backoff("人物历史事实游标复核", exc)
+                    else:
+                        logger.warning("[MemoryCompanion] 人物历史事实游标复核失败: %s", exc)
+                try:
                     await self.recover_transient_quarantined_batches()
                 except Exception as exc:
                     if self._is_maintenance_barrier_error(exc):
@@ -9136,6 +9145,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             csls_hubness_enabled=self.config.bool(
                 "retrieval.csls_hubness_enabled", True
             ),
+            sq8_quantization_mode=perf_plan.sq8_quantization_mode,
+            sq8_coarse_top_k=perf_plan.sq8_coarse_top_k,
         )
 
     @staticmethod
@@ -15018,6 +15029,47 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     memory_id,
                     fallback_content=content,
                 )
+            if evidence_gate_passed:
+                try:
+                    from .episode_store import upsert_episode_sync
+
+                    ep_mids = (
+                        [seg_rec.id for seg_rec, _srows, _spayload, _seids in segment_entries]
+                        if segment_entries
+                        else [memory_id]
+                    )
+                    ep_topics = [
+                        clean_text(t, 80)
+                        for t in ((payload or {}).get("topics") or [])
+                        if clean_text(t, 80)
+                    ]
+                    ep_title = ep_topics[0] if ep_topics else clean_text(content, 64)
+                    ep_start = clean_text(rows[0].get("occurred_at") or rows[0].get("created_at"), 80) if rows else ""
+                    ep_end = clean_text(rows[-1].get("occurred_at") or rows[-1].get("created_at"), 80) if rows else ""
+                    await self.store._run_sync(
+                        upsert_episode_sync,
+                        self.store._conn,
+                        self.store._lock,
+                        title=ep_title,
+                        summary=content,
+                        scope=ctx.scope,
+                        session_id=ctx.session_id,
+                        platform=ctx.platform,
+                        owner_bot_id=owner_bot_id,
+                        persona_id=effective_persona_id,
+                        group_id=ctx.group_id,
+                        user_id=summary_ctx.user_id if ctx.scope == "private" else "",
+                        start_at=ep_start,
+                        end_at=ep_end,
+                        memory_ids=ep_mids,
+                        metadata={"batch_id": batch_id, "topics": ep_topics[:5]},
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "[MemoryCompanion] 写入 Episode 片段索引失败（不影响主记忆）: session=%s error=%s",
+                        ctx.session_id,
+                        self._describe_exception(exc),
+                    )
             marked = len(rows)
             logger.info(
                 "[MemoryCompanion] 已生成阶段性长期记忆: session=%s memory=%s segments=%s events=%s marked=%s",
@@ -22178,6 +22230,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         raw_retention = await self._run_raw_event_retention()
         legacy_image_retirement = await self.retire_legacy_image_observations()
         knowledge_graph = await self._backfill_knowledge_graph()
+        try:
+            kg_edge_prune = await self.store.lazy_prune_expired_knowledge_edges(limit=200)
+        except Exception as exc:
+            kg_edge_prune = {"error": self._describe_exception(exc)}
         reinforcement_heat_decay = await self._run_reinforcement_heat_decay()
         decay = await self._run_memory_decay()
         if self.config.bool("persona_memory.weight_enabled", True):
@@ -22261,6 +22317,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "raw_retention": raw_retention,
             "legacy_image_retirement": legacy_image_retirement,
             "knowledge_graph": knowledge_graph,
+            "kg_edge_prune": kg_edge_prune,
             "reinforcement_heat_decay": reinforcement_heat_decay,
             "decay": decay,
             "person_weights": person_weights,

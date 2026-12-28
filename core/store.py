@@ -908,6 +908,7 @@ class MemoryStore(SummaryBatchStore):
     ):
         self.db_path = Path(db_path)
         self._read_only = bool(read_only)
+        self._kg_edge_lifecycle_ready: bool = False
         self._performance_plan: MemoryPerformancePlan | None = performance_plan
         self._plugin_version: str = clean_text(plugin_version, 64)
         self._backup_max_total_mb: int = max(0, int(backup_max_total_mb))
@@ -3475,9 +3476,13 @@ class MemoryStore(SummaryBatchStore):
                 )
             self._initialize_summary_batches()
             self._initialize_recallable_memory_view()
+            from .episode_store import ensure_episodes_schema_sync
+            from .kg_edge_lifecycle import ensure_kg_edge_lifecycle_schema_sync
             from .mutation_ledger import ensure_mutation_ledger_schema_sync
 
             ensure_mutation_ledger_schema_sync(self._conn)
+            ensure_episodes_schema_sync(self._conn)
+            self._kg_edge_lifecycle_ready = bool(ensure_kg_edge_lifecycle_schema_sync(self._conn))
             self._conn.commit()
             try:
                 from .proactive_identity_repair import run_startup_auto_heal_sync
@@ -16393,23 +16398,35 @@ class MemoryStore(SummaryBatchStore):
         group_id: str,
         node: str,
     ) -> list[dict[str, Any]]:
+        from .kg_edge_lifecycle import active_edge_sql_filter, has_kg_edge_lifecycle_schema_sync
+
         params: list[Any] = []
-        where = "1=1"
-        if scope:
-            where += " AND e.scope=?"
-            params.append(clean_text(scope, 40))
-        if session_id:
-            where += " AND e.session_id=?"
-            params.append(clean_text(session_id, 200))
-        if group_id:
-            where += " AND e.group_id=?"
-            params.append(clean_text(group_id, 120))
-        node = clean_text(node, 160)
-        if node:
-            where += " AND (s.label LIKE ? ESCAPE '\\' OR t.label LIKE ? ESCAPE '\\')"
-            like = self._like_pattern(node)
-            params.extend([like, like])
         with self._read_conn_sync() as conn:
+            lifecycle_ready = self._kg_edge_lifecycle_ready
+            if not lifecycle_ready:
+                lifecycle_ready = has_kg_edge_lifecycle_schema_sync(conn)
+                if lifecycle_ready:
+                    self._kg_edge_lifecycle_ready = True
+            where, edge_params = active_edge_sql_filter(
+                "e",
+                lifecycle_ready=lifecycle_ready,
+                now_iso=utc_now(),
+            )
+            params.extend(edge_params)
+            if scope:
+                where += " AND e.scope=?"
+                params.append(clean_text(scope, 40))
+            if session_id:
+                where += " AND e.session_id=?"
+                params.append(clean_text(session_id, 200))
+            if group_id:
+                where += " AND e.group_id=?"
+                params.append(clean_text(group_id, 120))
+            node = clean_text(node, 160)
+            if node:
+                where += " AND (s.label LIKE ? ESCAPE '\\' OR t.label LIKE ? ESCAPE '\\')"
+                like = self._like_pattern(node)
+                params.extend([like, like])
             rows = conn.execute(
                 f"""
                 SELECT
@@ -16582,7 +16599,21 @@ class MemoryStore(SummaryBatchStore):
             if priority_cases
             else ""
         )
+        from .kg_edge_lifecycle import active_edge_sql_filter, has_kg_edge_lifecycle_schema_sync
+
         with self._lock:
+            lifecycle_ready = self._kg_edge_lifecycle_ready
+            if not lifecycle_ready:
+                lifecycle_ready = has_kg_edge_lifecycle_schema_sync(self._conn)
+                if lifecycle_ready:
+                    self._kg_edge_lifecycle_ready = True
+            active_clause, active_params = active_edge_sql_filter(
+                "e",
+                lifecycle_ready=lifecycle_ready,
+                now_iso=utc_now(),
+            )
+            clauses.append(active_clause)
+            params.extend(active_params)
             rows = self._conn.execute(
                 f"""
                 SELECT
@@ -17671,6 +17702,18 @@ class MemoryStore(SummaryBatchStore):
             if not nodes:
                 return empty
 
+            from .kg_edge_lifecycle import active_edge_sql_filter, has_kg_edge_lifecycle_schema_sync
+
+            lifecycle_ready = self._kg_edge_lifecycle_ready
+            if not lifecycle_ready:
+                lifecycle_ready = has_kg_edge_lifecycle_schema_sync(conn)
+                if lifecycle_ready:
+                    self._kg_edge_lifecycle_ready = True
+            active_edge_sql, active_edge_params = active_edge_sql_filter(
+                "e",
+                lifecycle_ready=lifecycle_ready,
+                now_iso=utc_now(),
+            )
             edge_rows = conn.execute(
                 f"""
                 SELECT e.source_node_id, e.target_node_id, e.relation_type,
@@ -17688,6 +17731,7 @@ class MemoryStore(SummaryBatchStore):
                 FROM knowledge_edges e
                 LEFT JOIN memories m ON m.id = e.source_memory_id AND e.source_memory_id != ''
                 WHERE 1 = 1 {edge_filter}
+                  AND {active_edge_sql}
                   AND (
                       e.source_memory_id = ''
                       OR (
@@ -17701,7 +17745,7 @@ class MemoryStore(SummaryBatchStore):
                 ORDER BY e.updated_at DESC
                 LIMIT ?
                 """,
-                [*edge_params, edge_cap],
+                [*edge_params, *active_edge_params, edge_cap],
             ).fetchall()
 
             edges: list[dict[str, Any]] = []
@@ -30309,14 +30353,117 @@ class MemoryStore(SummaryBatchStore):
             )
             self._conn.commit()
 
+    async def lazy_prune_expired_knowledge_edges(self, *, limit: int = 200) -> dict[str, int]:
+        """Lazily freeze expired unprotected KG edges and recycle edges from superseded memories."""
+        from .kg_edge_lifecycle import lazy_prune_expired_edges_sync
+
+        return await self._run_sync(
+            lazy_prune_expired_edges_sync,
+            self._conn,
+            self._lock,
+            limit=limit,
+        )
+
+    def load_memory_embedding_vectors_sync(
+        self,
+        provider_id: str,
+        memory_ids: Sequence[str],
+        dimension: int,
+    ) -> dict[str, list[float]]:
+        """Read exact stored embedding vectors for a bounded list of memory IDs via the read pool."""
+        mids = [clean_text(m, 120) for m in (memory_ids or ()) if clean_text(m, 120)]
+        dim = int(dimension or 0)
+        if not mids or dim <= 0:
+            return {}
+        out: dict[str, list[float]] = {}
+        pid = clean_text(provider_id, 160)
+        with self._read_conn_sync() as conn:
+            for start in range(0, len(mids), 500):
+                chunk = mids[start : start + 500]
+                marks = ",".join("?" for _ in chunk)
+                if pid:
+                    rows = conn.execute(
+                        f"SELECT memory_id, vector FROM memory_embeddings WHERE provider_id=? AND memory_id IN ({marks})",
+                        [pid, *chunk],
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"SELECT memory_id, vector FROM memory_embeddings WHERE memory_id IN ({marks})",
+                        chunk,
+                    ).fetchall()
+                for row in rows:
+                    vec = _unpack_embedding_vector(row["vector"], dimension=dim)
+                    if len(vec) == dim:
+                        out[str(row["memory_id"])] = vec
+        return out
+
     async def search_memory_embeddings(self, **kwargs: Any) -> Any:
+        from .sq8_quantizer import (
+            begin_sq8_search_context,
+            build_sq8_diagnostics_for_search,
+            end_sq8_search_context,
+            normalize_sq8_mode,
+        )
         from .vector_search import search_embeddings_sync
 
+        plan = getattr(self, "_performance_plan", None)
+        sq8_mode = normalize_sq8_mode(
+            kwargs.pop("sq8_mode", None)
+            or (getattr(plan, "sq8_quantization_mode", "auto") if plan is not None else "auto"),
+            default="auto",
+        )
+        sq8_coarse_k = int(
+            kwargs.pop("sq8_coarse_top_k", 0)
+            or (getattr(plan, "sq8_coarse_top_k", 128) if plan is not None else 128)
+        )
+        provider_id_arg = clean_text(kwargs.get("provider_id", ""), 160)
         cancelled = threading.Event()
-        try:
-            return await self._run_recoverable_database_operation(
-                lambda: search_embeddings_sync(self, **kwargs, cancelled=cancelled),
+
+        def _sqlite_exact_loader(chosen_ids: Sequence[str], dim: int) -> Any:
+            try:
+                import numpy as np
+            except Exception:
+                return None
+            vec_map = self.load_memory_embedding_vectors_sync(provider_id_arg, chosen_ids, dim)
+            if not vec_map:
+                return None
+            if len(vec_map) == len(chosen_ids):
+                return np.asarray([vec_map[mid] for mid in chosen_ids], dtype=np.float32)
+            return vec_map
+
+        def _run_with_sq8() -> Any:
+            begin_sq8_search_context(
+                sq8_mode,
+                sq8_coarse_k,
+                exact_loader=_sqlite_exact_loader if provider_id_arg else None,
+                compact_dense=(sq8_mode == "sq8_rerank" and bool(provider_id_arg)),
             )
+            try:
+                memories, scores, diagnostics = search_embeddings_sync(
+                    self, **kwargs, cancelled=cancelled
+                )
+            finally:
+                sq8_real = end_sq8_search_context()
+            if isinstance(diagnostics, dict):
+                if sq8_real is not None:
+                    diagnostics["sq8"] = sq8_real
+                else:
+                    total_vecs = int(
+                        diagnostics.get("embedding_snapshot_rows")
+                        or diagnostics.get("embedding_scanned_rows")
+                        or diagnostics.get("compared")
+                        or len(scores or ())
+                    )
+                    diagnostics["sq8"] = build_sq8_diagnostics_for_search(
+                        mode=sq8_mode,
+                        total_vectors=total_vecs,
+                        coarse_top_k=sq8_coarse_k,
+                        actually_ran=False,
+                    )
+            return memories, scores, diagnostics
+
+        try:
+            return await self._run_recoverable_database_operation(_run_with_sq8)
         except asyncio.CancelledError:
             cancelled.set()
             raise
