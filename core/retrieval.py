@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from functools import lru_cache
 import inspect
 import math
@@ -9,7 +11,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, replace
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from .acl_explain import audience_block
 from .astrbot_compat import logger
@@ -31,6 +33,7 @@ from .latency import (
     MAX_MODEL_CALL_TIMEOUT_MS,
     await_with_timeout,
     bounded_model_call_timeout_ms,
+    effective_model_call_timeout_seconds,
     exclude_model_call_wait,
 )
 from .memory_lifecycle import (
@@ -106,7 +109,7 @@ def _ascii_word_pattern(term: str) -> re.Pattern[str]:
 
 
 _TRANSIENT_PROVIDER_ERROR_RE = re.compile(
-    r"(?i)(?:\b(?:502|503|504|429)\b|bad gateway|service unavailable|gateway timeout|timed?\s*out|timeout)"
+    r"(?i)(?:\b(?:502|503|504|429)\b|bad gateway|service unavailable|gateway timeout|temporarily unavailable|too many requests|timed?\s*out|timeout|connection reset|remoteprotocolerror|serverdisconnectederror|ratelimiterror|apitimeouterror|apiconnectionerror)"
 )
 _VEC_SCORE_RE = re.compile(r"(?:^|[;\s,])(?:vector|vec)=([0-9]+(?:\.[0-9]+)?)")
 _BM25_SCORE_RE = re.compile(r"(?:^|[;\s,])(?:bm25|lex|fts)=([0-9]+(?:\.[0-9]+)?)")
@@ -125,6 +128,25 @@ class _SharedInflightEmbeddingError(Exception):
     def __init__(self, cause: Exception) -> None:
         super().__init__(str(cause))
         self.cause = cause
+
+
+class _RecallDeadline(TimeoutError):
+    """The caller's recall budget expired before the upstream timeout."""
+
+    def __init__(self, message: str = "", *, waited_seconds: float = 0.0) -> None:
+        super().__init__(message)
+        self.waited_seconds = waited_seconds
+
+
+@dataclass(slots=True)
+class _RecallBudgetClock:
+    started_at: float | None
+    excluded_seconds: float = 0.0
+
+
+_RECALL_STARTED: ContextVar[tuple[int, _RecallBudgetClock] | None] = ContextVar(
+    "mc_recall_started", default=None
+)
 
 
 _QUERY_EMBEDDING_INFLIGHT_LOCK = threading.Lock()
@@ -677,7 +699,6 @@ class RetrievalEngine:
         # Lowering top_k to go faster removes exactly the context this plugin
         # exists to supply, so the speed has to come from somewhere else.
         self.latency_budget_ms = max(0, int(latency_budget_ms or 0))
-        self._latency_started_at: float | None = None
         self.query_vector_cache_ttl_seconds = max(
             0.0, float(query_vector_cache_ttl_seconds or 0.0)
         )
@@ -1106,16 +1127,16 @@ class RetrievalEngine:
         recent_turns: Sequence[str] | None = None,
     ) -> tuple[list[SearchResult], list[dict[str, str]]]:
         total_started = time.perf_counter()
-        self.start_latency_budget()
         rank_kwargs: dict[str, Any] = {"time_intent": time_intent}
         if target_filter is not None:
             rank_kwargs["target_filter"] = target_filter
         if recent_turns:
             rank_kwargs["recent_turns"] = recent_turns
-        results, blocked = await self._rank_candidates(query, ctx, **rank_kwargs)
-        rerank_started = time.perf_counter()
-        results = await self._maybe_rerank_results(query, results, max(1, int(top_k or 1)))
-        rerank_ms = (time.perf_counter() - rerank_started) * 1000.0
+        with self.latency_budget_scope():
+            results, blocked = await self._rank_candidates(query, ctx, **rank_kwargs)
+            rerank_started = time.perf_counter()
+            results = await self._maybe_rerank_results(query, results, max(1, int(top_k or 1)))
+            rerank_ms = (time.perf_counter() - rerank_started) * 1000.0
         budget_started = time.perf_counter()
         # relax：内容级去重（规范化文本 difflib ratio >= 阈值时只留评分最高者）。
         # 默认 0.0 关闭，行为与历史版本完全一致；MMR 多样化仍然保留。
@@ -1208,13 +1229,12 @@ class RetrievalEngine:
         recent_turns: Sequence[str] | None = None,
     ) -> tuple[list[SearchResult], list[dict[str, Any]], dict[str, list[SearchResult]]]:
         total_started = time.perf_counter()
-        self.start_latency_budget()
         rank_kwargs: dict[str, Any] = {"time_intent": time_intent}
         if target_filter is not None:
             rank_kwargs["target_filter"] = target_filter
         if recent_turns:
             rank_kwargs["recent_turns"] = recent_turns
-        ranked, blocked = await self._rank_candidates(query, ctx, **rank_kwargs)
+        total = max(1, int(total_limit or 1))
         private_slots = (
             ctx.scope == "private"
             and target_filter is None
@@ -1222,19 +1242,20 @@ class RetrievalEngine:
             and self.policy.allow_group_public_in_private
         )
         associations: list[SearchResult] = []
-        if private_slots:
-            # Keep third-party rows out of reranking, MMR and every normal slot.
-            primary: list[SearchResult] = []
-            for item in ranked:
-                if self.is_other_group_memory(item.memory, ctx):
-                    associations.append(item)
-                else:
-                    primary.append(item)
-            ranked = primary
-        total = max(1, int(total_limit or 1))
-        rerank_started = time.perf_counter()
-        ranked = await self._maybe_rerank_results(query, ranked, total)
-        rerank_ms = (time.perf_counter() - rerank_started) * 1000.0
+        with self.latency_budget_scope():
+            ranked, blocked = await self._rank_candidates(query, ctx, **rank_kwargs)
+            if private_slots:
+                # Keep third-party rows out of reranking, MMR and every normal slot.
+                primary: list[SearchResult] = []
+                for item in ranked:
+                    if self.is_other_group_memory(item.memory, ctx):
+                        associations.append(item)
+                    else:
+                        primary.append(item)
+                ranked = primary
+            rerank_started = time.perf_counter()
+            ranked = await self._maybe_rerank_results(query, ranked, total)
+            rerank_ms = (time.perf_counter() - rerank_started) * 1000.0
         budget_started = time.perf_counter()
         ranked = await self._mmr_diversify_async(ranked, min(len(ranked), max(total * 6, 24)))
         allow_profile_fallback = self._query_allows_profile_fallback(query)
@@ -1520,17 +1541,50 @@ class RetrievalEngine:
                 stage=stage,
             )
 
-    def start_latency_budget(self) -> None:
+    def start_latency_budget(self) -> Token[tuple[int, _RecallBudgetClock] | None]:
         """Begin one recall so optional model calls can be dropped once it is spent."""
-        self._latency_started_at = (
-            time.perf_counter() if self.latency_budget_ms > 0 else None
-        )
+        started = time.perf_counter() if self.latency_budget_ms > 0 else None
+        return _RECALL_STARTED.set((id(self), _RecallBudgetClock(started)))
+
+    @staticmethod
+    def reset_latency_budget(token: Token[tuple[int, _RecallBudgetClock] | None]) -> None:
+        """Restore the previous per-task recall latency budget ContextVar."""
+        _RECALL_STARTED.reset(token)
+
+    @contextmanager
+    def latency_budget_scope(self) -> Iterator[_RecallBudgetClock]:
+        """Scope a per-call recall latency budget and always reset it on exit."""
+        token = self.start_latency_budget()
+        clock = self._active_latency_clock()
+        try:
+            yield clock if clock is not None else _RecallBudgetClock(None)
+        finally:
+            self.reset_latency_budget(token)
+
+    def _active_latency_clock(self) -> _RecallBudgetClock | None:
+        current = _RECALL_STARTED.get()
+        if current and current[0] == id(self):
+            return current[1]
+        return None
+
+    def _credit_remote_embedding_wait(self, wait_seconds: float) -> None:
+        """Exclude remote query-embedding network RTT from downstream local/rerank budget."""
+        if wait_seconds <= 0.0 or not math.isfinite(wait_seconds):
+            return
+        clock = self._active_latency_clock()
+        if clock is not None:
+            clock.excluded_seconds += wait_seconds
+
+    def _remaining_seconds(self, timeout_ms: int) -> float:
+        seconds = timeout_ms / 1000.0 if timeout_ms > 0 else math.inf
+        clock = self._active_latency_clock()
+        if clock is None or clock.started_at is None or self.latency_budget_ms <= 0:
+            return seconds
+        elapsed = max(0.0, time.perf_counter() - clock.started_at - clock.excluded_seconds)
+        return max(0.0, min(seconds, self.latency_budget_ms / 1000.0 - elapsed))
 
     def latency_budget_spent(self) -> bool:
-        if self._latency_started_at is None or self.latency_budget_ms <= 0:
-            return False
-        elapsed_ms = (time.perf_counter() - self._latency_started_at) * 1000.0
-        return elapsed_ms >= float(self.latency_budget_ms)
+        return self._remaining_seconds(0) <= 0
 
     async def _maybe_rerank_results(
         self,
@@ -1659,15 +1713,31 @@ class RetrievalEngine:
                 breaker.record_success(provider_key, provider_obj_id=rerank_obj_id)
                 probe_settled = True
         except Exception as error:
-            self._notify_auth("rerank", provider_key, self.rerank_provider, error=error)
-            if breaker is not None:
+            budget_spent = isinstance(error, _RecallDeadline)
+            rerank_stall_threshold = (
+                min(1.5, max(0.5, self.rerank_timeout_ms / 1000.0 * 0.75))
+                if self.rerank_timeout_ms > 0
+                else 0.0
+            )
+            provider_stalled = (
+                budget_spent
+                and self.rerank_timeout_ms > 0
+                and float(getattr(error, "waited_seconds", 0.0) or 0.0) >= rerank_stall_threshold
+            )
+            if not budget_spent or provider_stalled:
+                self._notify_auth("rerank", provider_key, self.rerank_provider, error=error)
+            if breaker is not None and (not budget_spent or provider_stalled):
                 breaker.record_failure(provider_key, is_probe=is_probe, provider_obj_id=rerank_obj_id)
                 probe_settled = True
             self.last_path_info = {
                 "mode": self.retrieval_mode,
                 "path": "fallback_basic",
                 "provider_id": self.rerank_provider_id,
-                "reason": f"rerank_error:{type(error).__name__}:{clean_text(error, 160)}",
+                "reason": (
+                    "latency_budget_spent"
+                    if budget_spent
+                    else f"rerank_error:{type(error).__name__}:{clean_text(error, 160)}"
+                ),
                 "rerank_applied": False,
                 "rerank_error_type": type(error).__name__,
                 "rerank_timeout_ms": self.rerank_timeout_ms,
@@ -2420,13 +2490,35 @@ class RetrievalEngine:
 
         try:
             async with exclude_model_call_wait():
-                if self.rerank_timeout_ms > 0:
-                    resp = await await_with_timeout(
-                        invoke_provider(),
-                        self.rerank_timeout_ms / 1000.0,
-                    )
+                remaining = self._remaining_seconds(self.rerank_timeout_ms)
+                if remaining <= 0:
+                    raise _RecallDeadline("latency_budget_spent")
+                effective_remaining = effective_model_call_timeout_seconds(remaining)
+                budget_bound = (
+                    (self.rerank_timeout_ms <= 0 and math.isfinite(remaining))
+                    or (self.rerank_timeout_ms > 0 and remaining < self.rerank_timeout_ms / 1000.0)
+                    or (math.isfinite(effective_remaining) and effective_remaining < remaining)
+                )
+                if budget_bound:
+                    wait_started = time.monotonic()
+                    try:
+                        resp = await await_with_timeout(
+                            invoke_provider(),
+                            remaining,
+                            timeout_error=_RecallDeadline,
+                        )
+                    except _RecallDeadline:
+                        waited_seconds = max(0.0, time.monotonic() - wait_started)
+                        raise _RecallDeadline(
+                            "latency_budget_spent",
+                            waited_seconds=waited_seconds,
+                        ) from None
                 else:
-                    resp = await invoke_provider()
+                    resp = (
+                        await await_with_timeout(invoke_provider(), remaining)
+                        if math.isfinite(remaining)
+                        else await invoke_provider()
+                    )
             success = True
             return resp
         except Exception as exc:
@@ -4442,7 +4534,11 @@ class RetrievalEngine:
                     info["embedding_fallback"] = "local_fts_keyword"
                     return [], {}, info
             try:
-                query_vector, was_leader = await self._call_embedding_provider_with_role(query)
+                embed_wait_t0 = time.perf_counter()
+                try:
+                    query_vector, was_leader = await self._call_embedding_provider_with_role(query)
+                finally:
+                    self._credit_remote_embedding_wait(time.perf_counter() - embed_wait_t0)
                 query_vector = self._normalize_vector(query_vector)
                 if query_vector:
                     self._notify_auth("embedding", emb_provider_key, self.embedding_provider)

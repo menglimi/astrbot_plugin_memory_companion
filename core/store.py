@@ -11407,7 +11407,8 @@ class MemoryStore(SummaryBatchStore):
         incoming_env = ScopeEnvelope.from_record(record)
         with self._lock:
             duplicate = None
-            if record.content_fingerprint and not incoming_env.has_attribution_conflict:
+            scoped_capsule = record.id.startswith("cap_") and bool(record.metadata.get("idempotency_key"))
+            if record.content_fingerprint and not incoming_env.has_attribution_conflict and not scoped_capsule:
                 fp_candidates = self._conn.execute(
                     """
                     SELECT id, importance, confidence, merged_count, evidence, metadata,
@@ -11449,7 +11450,7 @@ class MemoryStore(SummaryBatchStore):
                     ).allowed:
                         duplicate = cand
                         break
-            if duplicate is None and record.subject and record.memory_type:
+            if duplicate is None and record.subject and record.memory_type and not scoped_capsule:
                 duplicate = self._person_duplicate_sync(record, incoming_env=incoming_env)
             if duplicate:
                 dup_before_row = self._conn.execute(
@@ -30397,26 +30398,42 @@ class MemoryStore(SummaryBatchStore):
         safe_top_k = max(1, int(top_k or 1))
 
         async def _run_warmup(cancel_event: threading.Event) -> None:
-            from .vector_search import search_embeddings_sync
+            from .vector_search import VectorSnapshotChanged, search_embeddings_sync
 
+            current_revision = expected_revision
+            current_selection_time = selection_time
             try:
-                await self._run_recoverable_database_operation(
-                    lambda: search_embeddings_sync(
-                        self,
-                        provider_id=provider_id,
-                        query=query_copy,
-                        expected_revision=expected_revision,
-                        authorization_key=authorization_key,
-                        eligible=eligible,
-                        include_pending=include_pending,
-                        top_k=safe_top_k,
-                        threshold=threshold,
-                        batch_size=batch_size,
-                        max_text_chars=max_text_chars,
-                        selection_time=selection_time,
-                        cancelled=cancel_event,
-                    )
-                )
+                for attempt in range(2):
+                    try:
+                        await self._run_recoverable_database_operation(
+                            lambda rev=current_revision, sel_ts=current_selection_time: search_embeddings_sync(
+                                self,
+                                provider_id=provider_id,
+                                query=query_copy,
+                                expected_revision=rev,
+                                authorization_key=authorization_key,
+                                eligible=eligible,
+                                include_pending=include_pending,
+                                top_k=safe_top_k,
+                                threshold=threshold,
+                                batch_size=batch_size,
+                                max_text_chars=max_text_chars,
+                                selection_time=sel_ts,
+                                cancelled=cancel_event,
+                            )
+                        )
+                        return
+                    except VectorSnapshotChanged:
+                        if (
+                            attempt == 0
+                            and not cancel_event.is_set()
+                            and not self._closing
+                            and not self._closed
+                        ):
+                            current_revision = await self.memory_revision()
+                            current_selection_time = time.time()
+                            continue
+                        raise
             except asyncio.CancelledError:
                 cancel_event.set()
                 raise

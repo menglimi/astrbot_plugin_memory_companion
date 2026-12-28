@@ -13,12 +13,14 @@ Module 7 (100% MIT clean-room original). Background verification calls enforce
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 import json
 import re
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from .models import clean_text, json_loads
 from .structured_llm import THINKING_MODE_OFF, call_structured_json
@@ -406,58 +408,125 @@ def deterministic_speaker_authorship_check(
     return None
 
 
+DEFAULT_FP_LLM_TIMEOUT_SECONDS = 28.0
+MIN_FP_LLM_TIMEOUT_SECONDS = 5.0
+MAX_FP_LLM_TIMEOUT_SECONDS = 90.0
+DEFAULT_FP_LLM_MAX_CONCURRENCY = 2
+_FP_LLM_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+
+
+def _fp_llm_semaphore() -> asyncio.Semaphore:
+    """Per-event-loop bounded semaphore preventing verifier relay stampedes."""
+    loop = asyncio.get_running_loop()
+    sem = _FP_LLM_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(DEFAULT_FP_LLM_MAX_CONCURRENCY)
+        _FP_LLM_SEMAPHORES[loop] = sem
+    return sem
+
+
 def _build_evidence_jsonl(
     rows: Sequence[Mapping[str, Any]],
     candidates: Sequence[FirstPersonCandidate],
     *,
     id_to_anchor: Mapping[str, str],
     default_private_user_id: str = "",
-) -> str:
-    """Serialize cited lines plus immediate adjacent context (±2 turns) as JSONL."""
+) -> tuple[str, set[str]]:
+    """Serialize cited lines plus bounded adjacent context as compact JSONL.
+
+    Returns ``(jsonl_text, referenced_speaker_ids)`` so callers can trim
+    ``<participant_anchors>`` down to participants relevant to the evidence
+    window (avoiding 40+ unrelated group speakers bloating prompt payload).
+    """
     row_index_by_id: dict[str, int] = {}
     for idx, row in enumerate(rows):
         rid = clean_text(row.get("id"), 160)
         if rid:
             row_index_by_id[rid] = idx
 
+    cited_all: set[int] = set()
     keep_indices: set[int] = set()
     for cand in candidates:
         cited_for_cand: list[int] = []
+        target_authored_cited = False
+        other_authored_cited = False
         for ref in cand.refs:
             idx = row_index_by_id.get(ref)
             if idx is None:
                 continue
             cited_for_cand.append(idx)
+            cited_all.add(idx)
             keep_indices.add(idx)
             if idx > 0:
                 keep_indices.add(idx - 1)
+            sid = _row_speaker_id(rows[idx], default_private_user_id=default_private_user_id)
+            if sid == cand.target_subject_id:
+                target_authored_cited = True
+            elif sid and sid != "[BOT]":
+                other_authored_cited = True
         if cited_for_cand:
-            for look_idx in _candidate_lookahead_indices(
+            lookahead_indices = _candidate_lookahead_indices(
                 rows,
                 max(cited_for_cand),
                 default_private_user_id=default_private_user_id,
-            ):
+            )
+            if target_authored_cited and not other_authored_cited:
+                lookahead_indices = lookahead_indices[:2]
+            for look_idx in lookahead_indices:
                 keep_indices.add(look_idx)
 
+    referenced_speakers: set[str] = {
+        cand.target_subject_id for cand in candidates if cand.target_subject_id
+    }
     lines: list[str] = []
     for idx in sorted(keep_indices):
         row = rows[idx]
         sid = _row_speaker_id(row, default_private_user_id=default_private_user_id)
+        if sid and sid != "[BOT]":
+            referenced_speakers.add(sid)
         anchor = "[BOT]" if sid == "[BOT]" else id_to_anchor.get(sid, sid or "unknown")
+        text_limit = 260 if idx in cited_all else 180
+        entry: dict[str, str] = {
+            "event_id": clean_text(row.get("id"), 120),
+            "speaker_anchor": anchor,
+            "speaker_id": sid,
+            "text": clean_text(row.get("content"), text_limit),
+        }
+        if sid not in id_to_anchor and sid != "[BOT]":
+            name = _row_speaker_name(row)
+            if name:
+                entry["speaker_name"] = name
         lines.append(
             json.dumps(
-                {
-                    "event_id": clean_text(row.get("id"), 120),
-                    "speaker_anchor": anchor,
-                    "speaker_id": sid,
-                    "speaker_name": _row_speaker_name(row),
-                    "text": clean_text(row.get("content"), 280),
-                },
+                entry,
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
         )
-    return "\n".join(lines)
+    return "\n".join(lines), referenced_speakers
+
+
+def _build_scoped_participant_directory(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    id_to_anchor: Mapping[str, str],
+    referenced_speakers: set[str],
+    default_private_user_id: str = "",
+) -> str:
+    """Render ``<participant_anchors>`` scoped only to speakers present in the window."""
+    if not referenced_speakers:
+        return "(single_participant)"
+    names_by_id: dict[str, str] = {}
+    for row in rows:
+        sid = _row_speaker_id(row, default_private_user_id=default_private_user_id)
+        if sid in referenced_speakers and sid not in names_by_id:
+            names_by_id[sid] = _row_speaker_name(row) or sid
+    lines: list[str] = []
+    for sid, anchor in id_to_anchor.items():
+        if sid not in referenced_speakers:
+            continue
+        lines.append(f"{anchor} speaker_id={sid} name={names_by_id.get(sid, sid)}")
+    return "\n".join(lines) if lines else "(single_participant)"
 
 
 def _fallback_verdict_without_llm(
@@ -513,8 +582,9 @@ async def verify_first_person_assertions(
     default_private_user_id: str = "",
     provider: Any = None,
     provider_id: str = "",
+    fallback_providers: Sequence[tuple[Any, str]] = (),
     structured_output_mode: str = "auto",
-    timeout_seconds: float = 12.0,
+    timeout_seconds: float = DEFAULT_FP_LLM_TIMEOUT_SECONDS,
     usage_recorder: Callable[..., Any] | None = None,
 ) -> dict[int, FirstPersonVerdict]:
     """Verify durable personal profile assertions (index -> FirstPersonVerdict).
@@ -581,10 +651,16 @@ async def verify_first_person_assertions(
             )
         return verdicts_by_idx
 
-    evidence_jsonl = _build_evidence_jsonl(
+    evidence_jsonl, referenced_speakers = _build_evidence_jsonl(
         rows,
         [cand for _, cand in llm_queue],
         id_to_anchor=id_to_anchor,
+        default_private_user_id=default_private_user_id,
+    )
+    scoped_directory = _build_scoped_participant_directory(
+        rows,
+        id_to_anchor=id_to_anchor,
+        referenced_speakers=referenced_speakers,
         default_private_user_id=default_private_user_id,
     )
     candidates_payload = [
@@ -600,7 +676,7 @@ async def verify_first_person_assertions(
     ]
     user_prompt = (
         FIRST_PERSON_VERIFIER_USER_TEMPLATE
-        .replace("{participant_directory}", participant_directory)
+        .replace("{participant_directory}", scoped_directory or participant_directory)
         .replace("{evidence_jsonl}", evidence_jsonl)
         .replace(
             "{candidates_json}",
@@ -610,24 +686,42 @@ async def verify_first_person_assertions(
 
     cand_by_cid = {cand.candidate_id: cand for _, cand in llm_queue}
     parsed_by_cid: dict[str, FirstPersonVerdict] = {}
-    try:
-        res = await call_structured_json(
-            provider,
-            task="first_person_verifier",
-            schema_name="first_person_verifier_verdicts",
-            schema=get_first_person_verifier_schema(),
-            system_prompt=FIRST_PERSON_VERIFIER_SYSTEM_PROMPT,
-            prompt=user_prompt,
-            provider_id=clean_text(provider_id, 160),
-            mode=structured_output_mode,
-            timeout_seconds=max(2.0, float(timeout_seconds or 12.0)),
-            request_max_retries=1,
-            max_tokens=600,
-            temperature=0.0,
-            disable_thinking=True,
-            thinking_mode=THINKING_MODE_OFF,
-            usage_recorder=usage_recorder,
-        )
+    eff_timeout = max(
+        MIN_FP_LLM_TIMEOUT_SECONDS,
+        min(MAX_FP_LLM_TIMEOUT_SECONDS, float(timeout_seconds or DEFAULT_FP_LLM_TIMEOUT_SECONDS)),
+    )
+    provider_chain: list[tuple[Any, str]] = [(provider, clean_text(provider_id, 160))]
+    for fb_prov, fb_pid in fallback_providers or ():
+        if fb_prov is not None and fb_prov is not provider:
+            provider_chain.append((fb_prov, clean_text(fb_pid, 160)))
+            break
+    res = None
+    for idx_attempt, (cand_provider, cand_pid) in enumerate(provider_chain):
+        try:
+            async with _fp_llm_semaphore():
+                res = await call_structured_json(
+                    cand_provider,
+                    task="first_person_verifier",
+                    schema_name="first_person_verifier_verdicts",
+                    schema=get_first_person_verifier_schema(),
+                    system_prompt=FIRST_PERSON_VERIFIER_SYSTEM_PROMPT,
+                    prompt=user_prompt,
+                    provider_id=cand_pid,
+                    mode=structured_output_mode,
+                    timeout_seconds=eff_timeout if idx_attempt == 0 else min(eff_timeout, 20.0),
+                    request_max_retries=1,
+                    max_tokens=900,
+                    temperature=0.0,
+                    disable_thinking=True,
+                    thinking_mode=THINKING_MODE_OFF,
+                    usage_recorder=usage_recorder,
+                )
+            break
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            res = None
+    if res is not None:
         raw_data = getattr(res, "data", None)
         data = raw_data if isinstance(raw_data, Mapping) else {}
         raw_verdicts = data.get("verdicts") if isinstance(data.get("verdicts"), list) else []
@@ -670,8 +764,6 @@ async def verify_first_person_assertions(
                 reason=reason,
                 source="llm",
             )
-    except Exception:
-        parsed_by_cid = {}
 
     for idx, cand in llm_queue:
         verdict = parsed_by_cid.get(cand.candidate_id)
@@ -725,6 +817,7 @@ def apply_first_person_verdict(
 
 
 __all__ = [
+    "DEFAULT_FP_LLM_TIMEOUT_SECONDS",
     "FIRST_PERSON_VERIFIER_SYSTEM_PROMPT",
     "FIRST_PERSON_VERIFIER_USER_TEMPLATE",
     "PROMOTABLE_VERDICTS",

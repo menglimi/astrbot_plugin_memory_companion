@@ -15,6 +15,7 @@ from typing import Any
 
 from .models import json_dumps
 from . import query_notes
+from .recall_guard import add_turn_engine_elapsed_ms
 from .tool_schema import compact_tool_schema
 
 
@@ -45,6 +46,11 @@ async def query_context(service: Any, event: Any) -> Any:
     if context and context[0] is service and context[1] is event:
         return context[2]
     return await service.identity.resolve_event_context(event)
+
+
+def is_query_tracked(service: Any, event: Any) -> bool:
+    call = _CALL.get()
+    return bool(call and call["service"] is service and call["event"] is event)
 
 
 def note_budget(service: Any, receipt: dict[str, Any]) -> None:
@@ -189,6 +195,8 @@ def track_query(operation: str):
                         ledger["recall_calls"] += int(operation == "recall")
                         ledger["revision"] += 1
                         ledger["operations"].append(record)
+                        if not (isinstance(result, dict) and result.get("short_circuited")):
+                            add_turn_engine_elapsed_ms(state, record["elapsed_ms"])
                         consumed = record["parameters"].get("cursor")
                         if record["state"] == "succeeded" and consumed in state.get("source_cursors", {}):
                             state.setdefault("consumed_source_cursors", set()).add(consumed)

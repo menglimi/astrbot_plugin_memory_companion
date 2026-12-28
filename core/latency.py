@@ -23,13 +23,38 @@ DEFAULT_MEMORY_HOOK_BUDGET_SECONDS = TIER_MEMORY_HOOK_BUDGET_SECONDS["balanced"]
 MIN_RECALL_LATENCY_BUDGET_MS = 500
 MAX_RECALL_LATENCY_BUDGET_MS = 8000
 TIER_RECALL_LATENCY_BUDGET_MS: dict[str, int] = {
-    "eco": 1200,
-    "balanced": 1800,
-    "turbo": 2200,
-    "compat": 3000,
+    "eco": 3500,
+    "balanced": 5500,
+    "turbo": 8000,
+    "compat": 6500,
 }
 DEFAULT_RECALL_LATENCY_BUDGET_MS = TIER_RECALL_LATENCY_BUDGET_MS["balanced"]
+MIN_TURN_ENGINE_BUDGET_MS = 0
+MAX_TURN_ENGINE_BUDGET_MS = 600000
+TIER_TURN_ENGINE_BUDGET_MS: dict[str, int] = {
+    "eco": 45000,
+    "balanced": 60000,
+    "turbo": 60000,
+    "compat": 90000,
+}
+DEFAULT_TURN_ENGINE_BUDGET_MS = TIER_TURN_ENGINE_BUDGET_MS["balanced"]
 MAX_MODEL_CALL_TIMEOUT_MS = 2000
+
+
+def bounded_turn_engine_budget_ms(value: Any) -> int:
+    """Normalize per-turn engine-only tool time budget in ms (0 = unlimited)."""
+    if isinstance(value, bool) or value is None:
+        return DEFAULT_TURN_ENGINE_BUDGET_MS
+    try:
+        parsed_f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_TURN_ENGINE_BUDGET_MS
+    if not math.isfinite(parsed_f) or parsed_f < 0:
+        return DEFAULT_TURN_ENGINE_BUDGET_MS
+    parsed = int(round(parsed_f))
+    if parsed == 0:
+        return 0
+    return min(parsed, MAX_TURN_ENGINE_BUDGET_MS)
 
 
 class _ActiveTimeBudget:
@@ -199,12 +224,17 @@ def effective_model_call_timeout_seconds(
     return max(0.0, effective)
 
 
-async def await_with_timeout(awaitable: Any, timeout_seconds: float) -> Any:
+async def await_with_timeout(
+    awaitable: Any,
+    timeout_seconds: float,
+    *,
+    timeout_error: type[TimeoutError] = asyncio.TimeoutError,
+) -> Any:
     """Return at the deadline without waiting for provider cancellation cleanup."""
     effective_timeout = effective_model_call_timeout_seconds(timeout_seconds)
     if effective_timeout <= 0.0:
         _discard_awaitable(awaitable)
-        raise asyncio.TimeoutError
+        raise timeout_error
     task = asyncio.ensure_future(awaitable)
     try:
         done, _pending = await asyncio.wait(
@@ -217,7 +247,7 @@ async def await_with_timeout(awaitable: Any, timeout_seconds: float) -> Any:
     if task not in done:
         task.cancel()
         task.add_done_callback(_consume_task_result)
-        raise asyncio.TimeoutError
+        raise timeout_error
     return task.result()
 
 

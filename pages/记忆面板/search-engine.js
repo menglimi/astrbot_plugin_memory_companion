@@ -2065,6 +2065,7 @@
     "retrieval_advanced.embedding_background_concurrency": ["向量并发", "补索引并发", "限流"],
     "memory_injection.hook_request_budget_seconds": ["钩子预算", "超时预算", "等待上限", "卡顿", "漏记忆"],
     "retrieval_advanced.recall_latency_budget_ms": ["召回预算", "精排预算", "延迟", "卡顿"],
+    "memory_tools.turn_engine_budget_ms": ["单轮工具引擎耗时上限", "引擎时间预算", "单轮检索预算", "召回防循环", "turn_engine_budget_ms", "不限时长"],
     "maintenance.wal_checkpoint_min_bytes": ["WAL", "wal截断", "日志阈值", "释放空间"],
     "startup.background_grace_seconds": ["启动宽限期", "错峰启动", "开机卡顿"],
     "atlas.perf_tier": ["记忆星图性能档位", "星图性能", "星图档位", "星图性能档位", "atlas.perf_tier", "perf_tier"],

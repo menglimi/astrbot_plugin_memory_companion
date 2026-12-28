@@ -12,12 +12,16 @@ from .config import ConfigView
 from .latency import (
     DEFAULT_MEMORY_HOOK_BUDGET_SECONDS,
     DEFAULT_RECALL_LATENCY_BUDGET_MS,
+    DEFAULT_TURN_ENGINE_BUDGET_MS,
     MAX_MEMORY_HOOK_BUDGET_SECONDS,
     MAX_RECALL_LATENCY_BUDGET_MS,
+    MAX_TURN_ENGINE_BUDGET_MS,
     MIN_MEMORY_HOOK_BUDGET_SECONDS,
     MIN_RECALL_LATENCY_BUDGET_MS,
+    MIN_TURN_ENGINE_BUDGET_MS,
     TIER_MEMORY_HOOK_BUDGET_SECONDS,
     TIER_RECALL_LATENCY_BUDGET_MS,
+    TIER_TURN_ENGINE_BUDGET_MS,
 )
 from .models import clean_text
 
@@ -486,6 +490,33 @@ PERFORMANCE_PARAMS: tuple[PerformanceParamSpec, ...] = (
         search_aliases=("召回预算", "精排预算", "recall_latency_budget_ms", "延迟", "卡顿"),
         zero_means_auto=True,
         legacy_schema_defaults=(1800,),
+    ),
+    PerformanceParamSpec(
+        key="memory_tools.turn_engine_budget_ms",
+        module="memory_tools",
+        field="turn_engine_budget_ms",
+        group="latency",
+        group_label="回复等待保护",
+        label="单轮工具引擎耗时上限",
+        value_type="int",
+        unit="毫秒",
+        display_scale=1,
+        min_value=MIN_TURN_ENGINE_BUDGET_MS,
+        max_value=MAX_TURN_ENGINE_BUDGET_MS,
+        step=5000,
+        options=(),
+        hot_reload=True,
+        schema_default=DEFAULT_TURN_ENGINE_BUDGET_MS,
+        summary="单轮对话内所有主动记忆工具（回忆/原文/导航等）累计的数据库与向量引擎耗时上限（绝不计入模型思考时间）；默认宽松 60000 毫秒（60 秒），填 0 表示不限制时长。耗尽时柔和返回全部已收集记忆并提示整合回答，不报错、不妨碍多角度深度深挖。",
+        up_effect="调大或填 0（不限时长）：彻底放开多角度连环深挖海量记忆时的引擎累计耗时上限。",
+        down_effect="调小：限制异常连环工具调用时的累计引擎耗时，更快收敛并整合已有证据回答。",
+        search_aliases=(
+            "单轮工具引擎耗时上限",
+            "引擎时间预算",
+            "turn_engine_budget_ms",
+            "memory_tools.turn_engine_budget_ms",
+        ),
+        zero_means_auto=False,
     ),
     # ---- Group 4: maintenance ----
     PerformanceParamSpec(
@@ -997,6 +1028,7 @@ def resolve_tier_defaults(
             "retrieval_advanced.embedding_background_concurrency": 1,
             "memory_injection.hook_request_budget_seconds": TIER_MEMORY_HOOK_BUDGET_SECONDS["eco"],
             "retrieval_advanced.recall_latency_budget_ms": TIER_RECALL_LATENCY_BUDGET_MS["eco"],
+            "memory_tools.turn_engine_budget_ms": TIER_TURN_ENGINE_BUDGET_MS["eco"],
             "maintenance.wal_checkpoint_min_bytes": 4 * 1024 * 1024,
             "startup.background_grace_seconds": 90,
         }
@@ -1013,6 +1045,7 @@ def resolve_tier_defaults(
             "retrieval_advanced.embedding_background_concurrency": 4,
             "memory_injection.hook_request_budget_seconds": TIER_MEMORY_HOOK_BUDGET_SECONDS["turbo"],
             "retrieval_advanced.recall_latency_budget_ms": TIER_RECALL_LATENCY_BUDGET_MS["turbo"],
+            "memory_tools.turn_engine_budget_ms": TIER_TURN_ENGINE_BUDGET_MS["turbo"],
             "maintenance.wal_checkpoint_min_bytes": 16 * 1024 * 1024,
             "startup.background_grace_seconds": 30,
         }
@@ -1028,6 +1061,7 @@ def resolve_tier_defaults(
             "retrieval_advanced.embedding_background_concurrency": 1,
             "memory_injection.hook_request_budget_seconds": TIER_MEMORY_HOOK_BUDGET_SECONDS["compat"],
             "retrieval_advanced.recall_latency_budget_ms": TIER_RECALL_LATENCY_BUDGET_MS["compat"],
+            "memory_tools.turn_engine_budget_ms": TIER_TURN_ENGINE_BUDGET_MS["compat"],
             "maintenance.wal_checkpoint_min_bytes": 4 * 1024 * 1024,
             "startup.background_grace_seconds": 120,
         }
@@ -1044,6 +1078,7 @@ def resolve_tier_defaults(
             "retrieval_advanced.embedding_background_concurrency": 2,
             "memory_injection.hook_request_budget_seconds": TIER_MEMORY_HOOK_BUDGET_SECONDS["balanced"],
             "retrieval_advanced.recall_latency_budget_ms": TIER_RECALL_LATENCY_BUDGET_MS["balanced"],
+            "memory_tools.turn_engine_budget_ms": TIER_TURN_ENGINE_BUDGET_MS["balanced"],
             "maintenance.wal_checkpoint_min_bytes": 8 * 1024 * 1024,
             "startup.background_grace_seconds": 60,
         }
@@ -1267,6 +1302,10 @@ class MemoryPerformancePlan:
     @property
     def recall_latency_budget_ms(self) -> int:
         return int(self.effective_values["retrieval_advanced.recall_latency_budget_ms"])
+
+    @property
+    def turn_engine_budget_ms(self) -> int:
+        return int(self.effective_values["memory_tools.turn_engine_budget_ms"])
 
     @property
     def wal_checkpoint_min_bytes(self) -> int:

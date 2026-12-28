@@ -227,6 +227,7 @@ from .provenance import observed_from_companion_snapshot
 from .provenance_store import ProvenanceLedger, load_or_create_integrity_key
 from .correction_cascade import CorrectionCascadeCoordinator
 from .first_person_verifier import (
+    DEFAULT_FP_LLM_TIMEOUT_SECONDS,
     FirstPersonVerdict,
     VERDICT_DOWNGRADE_SITUATIONAL,
     apply_first_person_verdict,
@@ -241,10 +242,16 @@ from .recall_gate import (
     RecallGateDecision,
     resolve_recall_gate_mode,
 )
+from .recall_guard import (
+    precheck_navigate_engine_budget,
+    precheck_recall_guard,
+    record_recall_guard_result,
+)
 
 _TURN_TRACE_UNSET = object()
 from .reply_chain import ReplyChainResolver
 from .latency import (
+    MAX_CONFIGURED_MODEL_CALL_TIMEOUT_MS,
     MAX_MODEL_CALL_TIMEOUT_MS,
     await_with_timeout,
     bounded_model_call_timeout_ms,
@@ -987,6 +994,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "wal_checkpoint_min_bytes": plan.wal_checkpoint_min_bytes,
             "hook_request_budget_seconds": plan.hook_request_budget_seconds,
             "recall_latency_budget_ms": plan.recall_latency_budget_ms,
+            "turn_engine_budget_ms": plan.turn_engine_budget_ms,
         }
 
     async def get_performance_tuning_snapshot(self) -> dict[str, Any]:
@@ -6799,6 +6807,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not self.config.bool("private_companion_bridge.accept_external_records", True):
             raise RuntimeError("外部记忆写入已关闭")
 
+        map_authority = kwargs.pop("_map_authority", None)
         explicit_id = clean_text(kwargs.pop("memory_id", "") or kwargs.pop("id", ""), 120)
         record = self.classifier.external_record(**kwargs)
         if explicit_id:
@@ -6812,7 +6821,21 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         routing_platform = await self._apply_companion_bot_alias(record)
         self.importance.calibrate(record, source="external_bridge")
 
-        memory_id = await self.store.insert_memory(record)
+        if map_authority is not None:
+            from .map_authorization import MapAuthority
+
+            if not isinstance(map_authority, MapAuthority):
+                return ""
+            # Validate live authorization on the event loop BEFORE acquiring
+            # MemoryStore._lock on a worker thread (prevents lock-inversion deadlocks
+            # or cross-thread access inside foreign plugin callbacks).
+            if not map_authority.active():
+                return ""
+            memory_id = await self.store.insert_memory(record)
+            if not memory_id:
+                return ""
+        else:
+            memory_id = await self.store.insert_memory(record)
         self._schedule_memory_embedding(memory_id, record)
         if record.reality_level == "bot_action":
             timeline_content = ""
@@ -12135,35 +12158,55 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         batch_vectors: list[list[float]] | None = None
         get_embeddings = getattr(provider, "get_embeddings", None)
         get_embeddings_batch = getattr(provider, "get_embeddings_batch", None)
+        emb_breaker = self._configured_embedding_circuit_breaker()
+        emb_obj_id = id(provider) if provider is not None else None
+        batch_transient_failed = False
         if len(unique_texts) > 1 and (callable(get_embeddings) or callable(get_embeddings_batch)):
-            timeout_ms = self._embedding_timeout_ms()
+            allowed, emb_is_probe = emb_breaker.allow_request(resolved_provider_id, provider_obj_id=emb_obj_id)
+            if not allowed:
+                return results
+            timeout_ms = min(
+                MAX_CONFIGURED_MODEL_CALL_TIMEOUT_MS,
+                max(
+                    self._embedding_timeout_ms(),
+                    self._embedding_timeout_ms() + min(4000, len(unique_texts) * 250),
+                ),
+            )
             started = time.monotonic()
             payload: Any = None
             success = False
             error = ""
+            probe_settled = False
             try:
                 method = get_embeddings if callable(get_embeddings) else get_embeddings_batch
                 is_async = inspect.iscoroutinefunction(method) or inspect.iscoroutinefunction(
                     getattr(method, "__call__", None)
                 )
-                if is_async:
-                    res = method(unique_texts)
-                    payload = await await_with_timeout(res, timeout_ms / 1000.0)
-                else:
-                    payload = await await_with_timeout(
-                        asyncio.to_thread(method, unique_texts), timeout_ms / 1000.0
-                    )
+                coro = method(unique_texts) if is_async else asyncio.to_thread(method, unique_texts)
+                payload = await await_with_timeout(coro, timeout_ms / 1000.0)
                 if isinstance(payload, list) and len(payload) == len(unique_texts):
                     coerced = [self._normalize_embedding_vector(self._coerce_embedding_vector(v)) for v in payload]
                     if all(coerced):
                         batch_vectors = coerced
                         success = True
+                        probe_settled = True
+                        emb_breaker.record_success(resolved_provider_id, provider_obj_id=emb_obj_id)
                         observe_provider_auth_status(self, "embedding", provider_id=resolved_provider_id, provider=provider)
             except Exception as exc:
                 error = self._describe_exception(exc)
                 observe_provider_auth_status(self, "embedding", provider_id=resolved_provider_id, provider=provider, error=exc)
                 batch_vectors = None
+                if is_transient_provider_failure(exc):
+                    batch_transient_failed = True
+                    probe_settled = True
+                    emb_breaker.record_failure(
+                        resolved_provider_id,
+                        is_probe=emb_is_probe,
+                        provider_obj_id=emb_obj_id,
+                    )
             finally:
+                if emb_is_probe and not probe_settled:
+                    emb_breaker.release_probe(resolved_provider_id)
                 self._record_token_usage(
                     task=usage_task,
                     provider_id=resolved_provider_id,
@@ -12176,8 +12219,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 )
 
         if batch_vectors is None:
+            if batch_transient_failed or emb_breaker.is_open(resolved_provider_id, provider_obj_id=emb_obj_id):
+                return results
             batch_vectors = []
             for text in unique_texts:
+                if emb_breaker.is_open(resolved_provider_id, provider_obj_id=emb_obj_id):
+                    batch_vectors.append([])
+                    continue
                 vec = await self._embed_text_with_provider(
                     provider,
                     text,
@@ -15825,6 +15873,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if needs_fp_check:
             fp_provider = None
             fp_provider_id = ""
+            fp_fallbacks: list[tuple[Any, str]] = []
             distinct_speakers = {
                 clean_text(r.get("subject_id"), 160)
                 for r in rows
@@ -15836,11 +15885,17 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     attempts = await self._summary_provider_attempts(ctx)
                     for att in attempts or ():
                         if isinstance(att, dict) and att.get("provider") is not None:
-                            fp_provider = att.get("provider")
-                            fp_provider_id = clean_text(att.get("provider_id"), 160)
-                            break
+                            pair = (att.get("provider"), clean_text(att.get("provider_id"), 160))
+                            if fp_provider is None:
+                                fp_provider, fp_provider_id = pair
+                            else:
+                                fp_fallbacks.append(pair)
                 except Exception:
                     fp_provider = None
+            fp_timeout = self.config.float(
+                "memory_assertions.first_person_verifier_timeout_seconds",
+                DEFAULT_FP_LLM_TIMEOUT_SECONDS,
+            )
             try:
                 fp_verdicts = await verify_first_person_assertions(
                     [a for _, a in normalized_batch],
@@ -15849,9 +15904,11 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     default_private_user_id=ctx.user_id if ctx.scope != "group" else "",
                     provider=fp_provider,
                     provider_id=fp_provider_id,
+                    fallback_providers=tuple(fp_fallbacks[:1]),
                     structured_output_mode=clean_text(
                         self.config.get("memory_summary.structured_output_mode", "auto"), 32
                     ),
+                    timeout_seconds=fp_timeout,
                     usage_recorder=self._record_token_usage,
                 )
             except Exception:
@@ -20037,6 +20094,23 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 )
 
         limit = max(1, min(10, int(top_k or 5)))
+        short_circuit, guard_token = await precheck_recall_guard(
+            self,
+            event,
+            ctx,
+            query=query,
+            limit=limit,
+            target_scope=normalized_scope,
+            target_person=target_needle,
+            target_group=group_needle,
+            start_time="",
+            end_time="",
+            exclude_ids=(),
+            relevance_only=False,
+            p5_state=p5_gate.get("state", "legacy"),
+        )
+        if short_circuit is not None:
+            return short_circuit
         time_intent = parse_time_intent(query)
         results, _blocked, slot_map = await self.search_context_slots(
             query,
@@ -20134,7 +20208,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             payload["hint"] = _recall_empty_hint(
                 range_batch_enabled=source_range_batch_offered(self, ctx, event),
             )
-        return payload
+        return await record_recall_guard_result(self, event, ctx, guard_token, payload)
 
     async def _read_optional_cep_group_roster(
         self,
@@ -20999,6 +21073,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
         if invalid:
             return {"ok": False, "error": invalid, "actions": sorted(_RECONSTRUCTION_ACTIONS)}
+        nav_budget_hit = await precheck_navigate_engine_budget(self, event, ctx, action=action)
+        if nav_budget_hit is not None:
+            return nav_budget_hit
 
         per_step_limit = self._reconstruction_per_step_limit(limit)
         signature = stable_fingerprint(

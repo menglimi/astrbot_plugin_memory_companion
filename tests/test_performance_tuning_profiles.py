@@ -86,7 +86,7 @@ def _fake_jsonify(payload=None, **kwargs):
 class PerformanceTierAndHardwareTests(unittest.TestCase):
     def test_five_tiers_resolve_expected_matrix(self) -> None:
         self.assertEqual(5, len(PERFORMANCE_TIER_SPECS))
-        self.assertEqual(19, len(PERFORMANCE_PARAMS))
+        self.assertEqual(20, len(PERFORMANCE_PARAMS))
 
         hw_low = detect_host_hardware(host_memory_mb=1536, cpu_count=2, is_32bit=False)
         plan_auto_low = resolve_performance_plan({}, hardware=hw_low)
@@ -101,7 +101,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
         self.assertFalse(plan_auto_low.startup_vector_warmup_enabled)
         self.assertEqual(1, plan_auto_low.embedding_background_concurrency)
         self.assertEqual(2.0, plan_auto_low.hook_request_budget_seconds)
-        self.assertEqual(1200, plan_auto_low.recall_latency_budget_ms)
+        self.assertEqual(3500, plan_auto_low.recall_latency_budget_ms)
         self.assertEqual(4 * 1024 * 1024, plan_auto_low.wal_checkpoint_min_bytes)
         self.assertEqual(90, plan_auto_low.background_grace_seconds)
 
@@ -116,7 +116,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
         self.assertTrue(plan_auto_mid.startup_vector_warmup_enabled)
         self.assertEqual(2, plan_auto_mid.embedding_background_concurrency)
         self.assertEqual(3.0, plan_auto_mid.hook_request_budget_seconds)
-        self.assertEqual(1800, plan_auto_mid.recall_latency_budget_ms)
+        self.assertEqual(5500, plan_auto_mid.recall_latency_budget_ms)
         self.assertEqual(8 * 1024 * 1024, plan_auto_mid.wal_checkpoint_min_bytes)
         self.assertEqual(60, plan_auto_mid.background_grace_seconds)
 
@@ -128,7 +128,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
         self.assertEqual(4, plan_auto_high.sqlite_read_pool_size)
         self.assertEqual(512, plan_auto_high.vector_snapshot_cache_mb)
         self.assertEqual(4, plan_auto_high.embedding_background_concurrency)
-        self.assertEqual(2200, plan_auto_high.recall_latency_budget_ms)
+        self.assertEqual(8000, plan_auto_high.recall_latency_budget_ms)
         self.assertEqual(16 * 1024 * 1024, plan_auto_high.wal_checkpoint_min_bytes)
         self.assertEqual(30, plan_auto_high.background_grace_seconds)
 
@@ -148,7 +148,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
         self.assertFalse(plan_compat.startup_vector_warmup_enabled)
         self.assertEqual(1, plan_compat.embedding_background_concurrency)
         self.assertEqual(5.0, plan_compat.hook_request_budget_seconds)
-        self.assertEqual(3000, plan_compat.recall_latency_budget_ms)
+        self.assertEqual(6500, plan_compat.recall_latency_budget_ms)
         self.assertEqual(4 * 1024 * 1024, plan_compat.wal_checkpoint_min_bytes)
         self.assertEqual(120, plan_compat.background_grace_seconds)
 
@@ -309,7 +309,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
     def test_hook_budget_ceiling_8s_and_plugin_profile_fallback(self) -> None:
         self.assertEqual(8.0, MAX_MEMORY_HOOK_BUDGET_SECONDS)
         self.assertEqual(3.0, DEFAULT_MEMORY_HOOK_BUDGET_SECONDS)
-        self.assertEqual(1800, DEFAULT_RECALL_LATENCY_BUDGET_MS)
+        self.assertEqual(5500, DEFAULT_RECALL_LATENCY_BUDGET_MS)
         self.assertEqual(5.0, bounded_memory_hook_budget_seconds(5.0))
         self.assertEqual(8.0, bounded_memory_hook_budget_seconds(8.0))
         self.assertEqual(8.0, bounded_memory_hook_budget_seconds(15.0))
@@ -389,7 +389,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
         )
         self.assertEqual("balanced", minimal_plan.effective_tier)
         self.assertEqual(3.0, minimal_plan.hook_request_budget_seconds)
-        self.assertEqual(1800, minimal_plan.recall_latency_budget_ms)
+        self.assertEqual(5500, minimal_plan.recall_latency_budget_ms)
         self.assertEqual({}, minimal_plan.overrides)
         self.assertEqual((), minimal_plan.clamped_fields)
 
@@ -411,10 +411,10 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
         )
         for managed in (False, True):
             for tier, expected_hook, expected_recall, expected_conc, expected_wal in (
-                ("eco", 2.0, 1200, 1, 4 * 1024 * 1024),
-                ("balanced", 3.0, 1800, 2, 8 * 1024 * 1024),
-                ("turbo", 3.0, 2200, 4, 16 * 1024 * 1024),
-                ("compat", 5.0, 3000, 1, 4 * 1024 * 1024),
+                ("eco", 2.0, 3500, 1, 4 * 1024 * 1024),
+                ("balanced", 3.0, 5500, 2, 8 * 1024 * 1024),
+                ("turbo", 3.0, 8000, 4, 16 * 1024 * 1024),
+                ("compat", 5.0, 6500, 1, 4 * 1024 * 1024),
             ):
                 for zero_val in sentinel_inputs:
                     with self.subTest(managed=managed, tier=tier, zero_val=zero_val):
@@ -477,7 +477,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
             hardware=hw_mid,
         )
         self.assertEqual(5.0, plan_stale_cleared.hook_request_budget_seconds)
-        self.assertEqual(3000, plan_stale_cleared.recall_latency_budget_ms)
+        self.assertEqual(6500, plan_stale_cleared.recall_latency_budget_ms)
         self.assertEqual({}, plan_stale_cleared.overrides)
         self.assertEqual((), plan_stale_cleared.clamped_fields)
 
@@ -508,7 +508,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
             hardware=hw_mid,
         )
         self.assertEqual(3.0, plan_reset.hook_request_budget_seconds)
-        self.assertEqual(1800, plan_reset.recall_latency_budget_ms)
+        self.assertEqual(5500, plan_reset.recall_latency_budget_ms)
         self.assertEqual(2, plan_reset.embedding_background_concurrency)
         self.assertEqual(8 * 1024 * 1024, plan_reset.wal_checkpoint_min_bytes)
         self.assertEqual({}, plan_reset.overrides)
@@ -820,7 +820,7 @@ class StoreHotReloadDiskGuardAndApiTests(unittest.IsolatedAsyncioTestCase):
             tuning = get_resp.payload["tuning"]
             self.assertEqual(5, len(tuning["tiers"]))
             self.assertEqual(5, len(tuning["groups"]))
-            self.assertEqual(19, len(tuning["params"]))
+            self.assertEqual(20, len(tuning["params"]))
             self.assertIn("hardware", tuning)
             self.assertIn("db_summary", tuning)
 
@@ -933,7 +933,7 @@ class StoreHotReloadDiskGuardAndApiTests(unittest.IsolatedAsyncioTestCase):
 
                 engine = await service._retrieval_engine(ctx)
                 self.assertEqual(64 * 1024 * 1024, service.store.vector_snapshot_cache_bytes)
-                self.assertEqual(1200, engine.latency_budget_ms)
+                self.assertEqual(3500, engine.latency_budget_ms)
 
                 # 2) User manually writes oversized 2048 MB -> Anti-OOM 30% cap (307 MB) holds on next turn
                 schema_like_cfg["retrieval_advanced"]["vector_snapshot_cache_mb"] = 2048
@@ -983,7 +983,7 @@ class StoreHotReloadDiskGuardAndApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual("float16", cfg["retrieval_advanced"]["vector_precision"])
                 self.assertEqual(64, cfg["retrieval_advanced"]["vector_snapshot_cache_mb"])
                 self.assertEqual(2.0, cfg["memory_injection"]["hook_request_budget_seconds"])
-                self.assertEqual(1200, cfg["retrieval_advanced"]["recall_latency_budget_ms"])
+                self.assertEqual(3500, cfg["retrieval_advanced"]["recall_latency_budget_ms"])
                 self.assertEqual(-8192, service.store._conn.execute("PRAGMA cache_size").fetchone()[0])
                 self.assertEqual(0, service.store._conn.execute("PRAGMA mmap_size").fetchone()[0])
 
