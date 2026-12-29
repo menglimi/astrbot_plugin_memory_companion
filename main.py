@@ -1283,6 +1283,29 @@ class MemoryCompanionPlugin(Star):
     async def cmd_mcomp_help(self, event: AstrMessageEvent) -> AsyncGenerator[MessageEventResult, None]:
         yield event.plain_result(self.commands.help())
 
+    def on_companion_cep_ready(self, api: Any = None) -> Any:
+        """Host-agnostic CEP v2.5 lifecycle hook invoked when Companion boots or hot-reloads."""
+        if getattr(self, "_terminated", False):
+            return None
+        linkage = getattr(self, "companion_linkage", None)
+        if linkage is not None:
+            return linkage.on_companion_cep_ready(api)
+        if api is None:
+            return None
+        from .core.cep_laya_contribution import (
+            on_companion_cep_ready as _on_cep_ready,
+            unregister_laya_center_contribution,
+        )
+
+        prev_host = getattr(self, "_standalone_cep_host", None)
+        prev_handle = getattr(self, "_standalone_cep_handle", None)
+        if prev_host is not None and prev_host is not api and prev_handle is not None:
+            unregister_laya_center_contribution(prev_host, prev_handle, plugin=self)
+        handle = _on_cep_ready(api, service=getattr(self, "service", None), plugin=self)
+        self._standalone_cep_host = api if handle is not None else None
+        self._standalone_cep_handle = handle
+        return handle
+
     async def terminate(self):
         # 先立标记再清理：宿主 web api 无法反注册，清完之后旧路由仍可能打进来。
         self._terminated = True
@@ -1316,6 +1339,17 @@ class MemoryCompanionPlugin(Star):
                 await linkage.close()
             except Exception as exc:  # pragma: no cover - 宿主差异兜底
                 logger.debug("[MemoryCompanion] companion linkage close failed: %s", exc)
+        standalone_host = getattr(self, "_standalone_cep_host", None)
+        standalone_handle = getattr(self, "_standalone_cep_handle", None)
+        self._standalone_cep_host = None
+        self._standalone_cep_handle = None
+        if standalone_host is not None and standalone_handle is not None:
+            try:
+                from .core.cep_laya_contribution import unregister_laya_center_contribution
+
+                unregister_laya_center_contribution(standalone_host, standalone_handle, plugin=self)
+            except Exception as exc:  # pragma: no cover - 宿主差异兜底
+                logger.debug("[MemoryCompanion] standalone CEP contribution unregister failed: %s", exc)
         self.memory_companion.deactivate()
         if _ACTIVE_BRIDGE is self.memory_companion:
             _ACTIVE_BRIDGE = None
