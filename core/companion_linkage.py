@@ -262,6 +262,8 @@ def _extract_write_context_fields(payload: Mapping[str, Any]) -> dict[str, str]:
         user_doc.get("name") or user_doc.get("display_name") or scope_doc.get("user_name"),
         120,
     )
+    runtime_self_id = _clean_bot_id(scope_doc.get("runtime_self_id"), platform)
+    scope_owner_bot_id = _clean_bot_id(scope_doc.get("owner_bot_id"), platform)
     account_id = _clean_bot_id(scope_doc.get("account_id"), platform)
     bot_id = _clean_bot_id(scope_doc.get("bot_id"), platform)
     persona_id = _clean(
@@ -279,8 +281,9 @@ def _extract_write_context_fields(payload: Mapping[str, Any]) -> dict[str, str]:
         "group_id": group_id,
         "user_id": user_id,
         "user_name": user_name,
-        "owner_bot_id": account_id or bot_id,
-        "bot_id": bot_id or account_id,
+        "runtime_self_id": runtime_self_id,
+        "owner_bot_id": runtime_self_id or scope_owner_bot_id or account_id or bot_id,
+        "bot_id": bot_id or account_id or runtime_self_id or scope_owner_bot_id,
         "persona_id": persona_id,
         "bot_name": bot_name,
     }
@@ -1095,8 +1098,15 @@ class CompanionMemoryLinkage:
         if not session_id and ctx_fields["session_id"]:
             session_id = ctx_fields["session_id"]
 
+        explicit_runtime_self_id = (
+            _clean_bot_id(payload.get("runtime_self_id"), platform)
+            or _clean_bot_id(metadata.get("runtime_self_id"), platform)
+            or ctx_fields["runtime_self_id"]
+        )
+        top_owner_bot_id = _clean_bot_id(payload.get("owner_bot_id"), platform)
+        preferred_canonical = explicit_runtime_self_id or top_owner_bot_id
         resolved_owner_bot_id = (
-            _clean_bot_id(payload.get("owner_bot_id"), platform)
+            preferred_canonical
             or _clean_bot_id(metadata.get("owner_bot_id"), platform)
             or _clean_bot_id(metadata.get("bot_id"), platform)
             or ctx_fields["owner_bot_id"]
@@ -1134,13 +1144,41 @@ class CompanionMemoryLinkage:
                 writer = getattr(bridge, "record_persona_life", None)
                 if not callable(writer):
                     return ""
+                explicit_subject = _clean_entity_mapping(payload.get("subject"))
                 if resolved_owner_bot_id:
-                    metadata.setdefault("owner_bot_id", resolved_owner_bot_id)
-                    metadata.setdefault("bot_id", resolved_owner_bot_id)
+                    if preferred_canonical:
+                        prev_candidates = [
+                            _clean(metadata.get("bot_id"), 120),
+                            _clean(metadata.get("owner_bot_id"), 120),
+                            _clean(explicit_subject.get("id"), 120)
+                            if (explicit_subject and explicit_subject.get("kind") == "bot")
+                            else "",
+                        ]
+                        prev_bot = next(
+                            (tok for tok in prev_candidates if tok.startswith("bot-") and tok != resolved_owner_bot_id),
+                            "",
+                        )
+                        if prev_bot:
+                            metadata.setdefault("companion_original_bot_id", prev_bot)
+                        metadata["owner_bot_id"] = resolved_owner_bot_id
+                        metadata["bot_id"] = resolved_owner_bot_id
+                    else:
+                        if not _clean_bot_id(metadata.get("owner_bot_id"), platform):
+                            metadata["owner_bot_id"] = resolved_owner_bot_id
+                        if not _clean_bot_id(metadata.get("bot_id"), platform):
+                            metadata["bot_id"] = resolved_owner_bot_id
                 if resolved_persona_id:
                     metadata.setdefault("persona_id", resolved_persona_id)
-                explicit_subject = _clean_entity_mapping(payload.get("subject"))
                 if explicit_subject:
+                    if (
+                        explicit_subject.get("kind") == "bot"
+                        and resolved_owner_bot_id
+                        and (
+                            preferred_canonical
+                            or not _clean_bot_id(explicit_subject.get("id"), platform)
+                        )
+                    ):
+                        explicit_subject["id"] = resolved_owner_bot_id
                     kwargs["subject"] = explicit_subject
                 elif resolved_owner_bot_id:
                     kwargs["subject"] = {
@@ -1236,8 +1274,27 @@ class CompanionMemoryLinkage:
                     kwargs["group_id"] = group_id
                     metadata["group_id"] = group_id
                 if resolved_owner_bot_id:
-                    metadata["owner_bot_id"] = resolved_owner_bot_id
-                    metadata.setdefault("bot_id", resolved_owner_bot_id)
+                    if preferred_canonical:
+                        prev_candidates = [
+                            _clean(metadata.get("bot_id"), 120),
+                            _clean(metadata.get("owner_bot_id"), 120),
+                            _clean(explicit_subject.get("id"), 120)
+                            if (explicit_subject and explicit_subject.get("kind") == "bot")
+                            else "",
+                        ]
+                        prev_bot = next(
+                            (tok for tok in prev_candidates if tok.startswith("bot-") and tok != resolved_owner_bot_id),
+                            "",
+                        )
+                        if prev_bot:
+                            metadata.setdefault("companion_original_bot_id", prev_bot)
+                        metadata["owner_bot_id"] = resolved_owner_bot_id
+                        metadata["bot_id"] = resolved_owner_bot_id
+                    else:
+                        if not _clean_bot_id(metadata.get("owner_bot_id"), platform):
+                            metadata["owner_bot_id"] = resolved_owner_bot_id
+                        if not _clean_bot_id(metadata.get("bot_id"), platform):
+                            metadata["bot_id"] = resolved_owner_bot_id
                 if resolved_persona_id:
                     metadata["persona_id"] = resolved_persona_id
                 if user_id:
@@ -1254,7 +1311,14 @@ class CompanionMemoryLinkage:
                 elif scope == "private" and user_id:
                     kwargs["visibility"] = "private_pair"
                 if explicit_subject:
-                    if not _clean_bot_id(explicit_subject.get("id"), platform) and resolved_owner_bot_id:
+                    if (
+                        explicit_subject.get("kind") == "bot"
+                        and resolved_owner_bot_id
+                        and (
+                            preferred_canonical
+                            or not _clean_bot_id(explicit_subject.get("id"), platform)
+                        )
+                    ):
                         explicit_subject["id"] = resolved_owner_bot_id
                     kwargs["subject"] = explicit_subject
                 elif resolved_owner_bot_id or resolved_bot_name:
@@ -1288,15 +1352,28 @@ class CompanionMemoryLinkage:
                 if not callable(writer):
                     return ""
                 memory_type = _clean(metadata.get("memory_type"), 60) or "shared_experience"
-                owner_bot_id = _clean(metadata.get("owner_bot_id"), 120)
-                raw_bot_id = _clean(metadata.get("bot_id"), 120) or ctx_bot_id
-                platform_norm = platform.casefold()
-                if raw_bot_id and raw_bot_id.casefold() != platform_norm:
-                    subject_bot_id = raw_bot_id
+                meta_owner_clean = _clean_bot_id(metadata.get("owner_bot_id"), platform)
+                raw_bot_id = _clean_bot_id(metadata.get("bot_id"), platform) or _clean_bot_id(ctx_bot_id, platform)
+                if preferred_canonical:
+                    subject_bot_id = preferred_canonical
+                    prev_bot = next(
+                        (
+                            tok
+                            for tok in (raw_bot_id, meta_owner_clean)
+                            if tok.startswith("bot-") and tok != preferred_canonical
+                        ),
+                        "",
+                    )
+                    if prev_bot:
+                        metadata.setdefault("companion_original_bot_id", prev_bot)
+                    metadata["owner_bot_id"] = preferred_canonical
+                    metadata["bot_id"] = preferred_canonical
                 else:
-                    subject_bot_id = owner_bot_id or "self"
-                if not owner_bot_id and subject_bot_id != "self":
-                    metadata["owner_bot_id"] = subject_bot_id
+                    subject_bot_id = raw_bot_id or meta_owner_clean or "self"
+                    if not meta_owner_clean and subject_bot_id != "self":
+                        metadata["owner_bot_id"] = subject_bot_id
+                    if not _clean_bot_id(metadata.get("bot_id"), platform) and subject_bot_id != "self":
+                        metadata["bot_id"] = subject_bot_id
                 bot_name = _clean(metadata.get("bot_name"), 120)
                 user_id = _clean(metadata.get("user_id"), 120) or ctx_user_id or session_id
                 user_name = _clean(metadata.get("user_name"), 120)
