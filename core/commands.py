@@ -20,6 +20,7 @@ READ_ONLY_COMMANDS = frozenset(
         "status",
         "search",
         "explain",
+        "trace",
         "recent",
         "timeline",
         "relations",
@@ -110,6 +111,33 @@ class MemoryCompanionCommandHandler:
             for item in blocked[:10]:
                 lines.append(f"- {item.get('id')}｜{item.get('reason')}｜{item.get('content')}")
         return "\n".join(lines)
+
+    @staticmethod
+    def _is_bot_admin_event(event: Any) -> bool:
+        """Strictly verify AstrBot bot-level admin privilege (never trusts group admin role)."""
+        if event is None:
+            return False
+        is_admin_attr = getattr(event, "is_admin", None)
+        if callable(is_admin_attr):
+            try:
+                return bool(is_admin_attr())
+            except Exception:
+                return False
+        if isinstance(is_admin_attr, bool):
+            return is_admin_attr
+        return str(getattr(event, "role", "") or "").strip().casefold() == "admin"
+
+    async def trace(self, event: Any, trace_id: str = "") -> str:
+        from .recall_trace_buffer import format_trace_for_cli, get_service_trace_buffer
+
+        ctx = await self.service.identity.resolve_event_context(event)
+        buf = get_service_trace_buffer(self.service)
+        return format_trace_for_cli(
+            buf,
+            trace_id=trace_id,
+            session_id=clean_text(getattr(ctx, "session_id", ""), 200),
+            is_admin=self._is_bot_admin_event(event),
+        )
 
     async def recent(self, limit: int = 10) -> str:
         memories = await self.service.store.recent_memories(limit=limit, include_pending=False)

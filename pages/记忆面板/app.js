@@ -995,7 +995,9 @@ function openDrawer(title, eyebrow, html, options) {
   if (drawer) {
     const wasOpen = Boolean(drawer.classList && drawer.classList.contains("is-open"));
     const wasAtlasPeek = Boolean(drawer.classList && drawer.classList.contains("is-atlas-peek"));
+    const wasLineage = Boolean(drawer.classList && drawer.classList.contains("is-lineage-drawer"));
     drawer.inert = false;
+    const isLineage = Boolean(options && options.lineageDrawer);
     if (nonModal) {
       if (options && options.atlasInspector && drawer.classList) {
         drawer.classList.add("is-atlas-inspector");
@@ -1023,6 +1025,22 @@ function openDrawer(title, eyebrow, html, options) {
     } else {
       clearAtlasDrawerState(drawer);
     }
+    if (drawer.classList) {
+      if (isLineage) {
+        drawer.classList.add("is-lineage-drawer");
+        if (!wasOpen && !wasLineage) {
+          const prevTransition = drawer.style ? drawer.style.transition : "";
+          if (drawer.style) drawer.style.transition = "none";
+          void drawer.offsetWidth;
+          if (drawer.style) drawer.style.transition = prevTransition;
+        }
+      } else {
+        drawer.classList.remove("is-lineage-drawer");
+      }
+    }
+    if (typeof drawer.setAttribute === "function") {
+      drawer.setAttribute("aria-label", isLineage ? "记忆血缘抽屉" : "记忆详情");
+    }
     drawer.classList.add("is-open");
     drawer.setAttribute("aria-hidden", "false");
     if (document.body && document.body.classList && typeof document.body.classList.add === "function") {
@@ -1043,7 +1061,7 @@ function cancelDrawerCleanup(drawer) {
 function clearAtlasDrawerState(drawer) {
   if (!drawer) return;
   if (drawer.classList) {
-    drawer.classList.remove("is-atlas-peek", "is-atlas-inspector", "is-dragging");
+    drawer.classList.remove("is-atlas-peek", "is-atlas-inspector", "is-dragging", "is-lineage-drawer");
   }
   if (drawer.dataset) {
     delete drawer.dataset.atlasStage;
@@ -1074,13 +1092,15 @@ function closeDrawer() {
       )) ||
       (drawer.dataset && (drawer.dataset.atlasStage || drawer.dataset.atlasStarColorway || drawer.dataset.atlasDetent))
     );
+    const hasLineageState = Boolean(drawer.classList && drawer.classList.contains("is-lineage-drawer"));
     if (drawer.classList) {
       drawer.classList.remove("is-dragging");
       drawer.classList.remove("is-open");
     }
+    drawer.setAttribute("aria-label", "记忆详情");
     drawer.setAttribute("aria-hidden", "true");
     drawer.inert = true;
-    if (hasAtlasState) {
+    if (hasAtlasState || hasLineageState) {
       const finishAtlasCleanup = () => {
         if (closeSeq !== drawerCloseSeq) return;
         cancelDrawerCleanup(drawer);
@@ -2159,6 +2179,7 @@ const SCOPE_META = {
 };
 
 const TYPE_LABEL = {
+  core_memory: "核心记忆",
   profile: "画像",
   user_profile: "画像",
   user_habit: "习惯",
@@ -2170,23 +2191,60 @@ const TYPE_LABEL = {
   fact: "事实",
   stable_fact: "稳定事实",
   user_fact: "用户事实",
+  assertion: "长期断言",
+  observation: "观察记录",
   manual_memory: "手动记忆",
   explicit_memory: "明确记忆",
   event: "事件",
+  raw_event: "原始事件",
+  episode: "事件片段",
   conversation_event: "会话事件",
   important_event: "重要事件",
   timeline_event: "时间线事件",
+  external_event: "外部事件",
+  external_memory: "外部记忆",
+  shared_experience: "共同经历",
+  shared_watch: "一起看",
+  shared_call: "一起通话",
   state: "稳定状态",
   current_state: "当前状态",
   stable_state: "稳定状态",
   plan: "计划",
   promise: "承诺",
+  promise_memory: "承诺记忆",
+  open_loop: "待续事项",
+  todo_memory: "待办事项",
   emotion: "情绪",
+  emotion_state: "情绪状态",
+  emotional_debt: "情绪羁绊",
   schedule: "日程",
   schedule_fragment: "日程片段",
   daily_digest: "每日摘要",
+  conversation_summary: "对话摘要",
+  memory_decay_summary: "归档摘要",
   action: "行为",
+  self_action: "自主行为",
   image_action: "图像行为",
+  image_observation: "图像观察",
+  search_action: "检索行为",
+  qzone_action: "动态行为",
+  proactive_message: "主动消息",
+  persona_life: "角色生活",
+  creative_work: "创作记录",
+  reading_memory: "阅读记忆",
+  tool_memory: "工具记忆",
+  bot_schedule_plan: "日程计划",
+  bot_observed_activity: "实际活动",
+  bot_schedule_reconciliation: "日程核对",
+  bot_window_snapshot: "时段快照",
+  bot_daily_diary: "每日日记",
+  bot_creative_work: "创作档案",
+  bot_media_memory: "影像记忆",
+  bot_subjective_memory: "主观记忆",
+  bot_shared_activity: "共同活动",
+  bot_detail_fragment: "生活细节",
+  bot_calendar_event: "日历事件",
+  bot_proactive_message: "主动发言",
   thought: "想法",
   companion_note: "陪伴想法",
   internal_note: "内部想法",
@@ -2473,10 +2531,11 @@ function memoryDetailHtml(memory) {
 
   const actions =
     remStrip +
-    '<div class="drawer-section"><h4>星图关联与定位</h4>' +
+    '<div class="drawer-section"><h4>血缘脉络与星图定位</h4>' +
     '<div class="card is-tight" style="background:var(--surface-2);display:grid;gap:10px">' +
       '<div class="pill-row">' +
-        '<button class="btn is-sm is-primary" type="button" id="locateInAtlasVectorBtn">在语义星海定位</button>' +
+        '<button class="btn is-sm is-primary" type="button" id="openMemoryLineageBtn" data-lineage-memory="' + esc(compact(memory.id)) + '">查看记忆血缘链</button>' +
+        '<button class="btn is-sm" type="button" id="locateInAtlasVectorBtn">在语义星海定位</button>' +
         '<button class="btn is-sm" type="button" id="locateInAtlasGraphBtn">在脉络图谱查看</button>' +
       "</div>" +
       '<div id="memoryMiniAtlasWrap" class="section-note">正在读取关联星图预览…</div>' +
@@ -2714,6 +2773,12 @@ function bindMemoryActions(memoryId, initialBannerHtml) {
         const cur = $("#memoryMiniAtlasWrap");
         if (cur && cur === miniWrap) cur.textContent = "关联星图预览暂不可用。";
       });
+  }
+  const lineageBtn = $("#openMemoryLineageBtn");
+  if (lineageBtn) {
+    lineageBtn.addEventListener("click", () => {
+      if (typeof openLineageDrawer === "function") openLineageDrawer(memoryId);
+    });
   }
   const viewerBtn = $("#openAssemblyViewerBtn");
   if (viewerBtn) viewerBtn.addEventListener("click", () => openAssemblyViewer(memoryId));
@@ -2991,6 +3056,54 @@ async function openMemory(memoryId) {
     if (isAbortError(error) || !openMemoryGuard.isCurrent(ticket)) return;
     toast("读取记忆失败：" + ((error && error.message) || "请稍后重试"), "error");
   }
+}
+
+let _microLabConfigured = false;
+function getMicroscopeLab() {
+  const mod =
+    (typeof window !== "undefined" && window.MemoryMicroscopeLab) ||
+    (typeof globalThis !== "undefined" && globalThis.MemoryMicroscopeLab) ||
+    null;
+  if (mod && !_microLabConfigured && typeof mod.configure === "function") {
+    _microLabConfigured = true;
+    mod.configure({
+      $,
+      $$,
+      esc,
+      compact,
+      clip,
+      int,
+      badge,
+      card,
+      fmtTime,
+      fmtMicroMs,
+      TYPE_LABEL,
+      LIFECYCLE_LABEL,
+      VALIDITY_LABEL,
+      apiGet,
+      apiPost,
+      apiTry,
+      toast,
+      openDrawer,
+      openMemory,
+      openMemoryGuard,
+      withRequestSignal,
+      isAbortError,
+      invalidateConfigAndPool: () => {
+        state.configSchema = null;
+        invalidatePool();
+      },
+    });
+  }
+  return mod;
+}
+
+function openLineageDrawer(memoryId, options) {
+  const lab = getMicroscopeLab();
+  if (lab && typeof lab.openLineageDrawer === "function") {
+    return lab.openLineageDrawer(memoryId, options);
+  }
+  return openMemory(memoryId);
 }
 
 let cinema3DBundlePromise = null;
@@ -4150,7 +4263,10 @@ function inspectSelectableRow(memory, index) {
         '<input type="checkbox" class="inspect-check" data-select-memory="' + esc(mid) + '" data-select-index="' + index + '"' + (checked ? " checked" : "") + ' aria-label="勾选此条记忆" />' +
       "</label>" +
       memoryRow(memory, index) +
-      '<button class="btn is-xs is-ghost inspect-atlas-jump-btn" type="button" data-locate-atlas-memory="' + esc(mid) + '" title="切换到记忆星图并飞向此星点" aria-label="在星图中定位"><span class="inspect-atlas-jump-icon" aria-hidden="true">✦</span><span class="inspect-atlas-jump-label">在星图中定位</span></button>' +
+      '<div class="inspect-row-tools">' +
+        '<button class="btn is-xs is-ghost inspect-lineage-btn" type="button" data-lineage-memory="' + esc(mid) + '" title="查看原始对话 → 提炼事件 → 融合摘要的完整血缘链" aria-label="查看记忆血缘"><span class="inspect-lineage-icon" aria-hidden="true">⊶</span><span class="inspect-lineage-label">血缘</span></button>' +
+        '<button class="btn is-xs is-ghost inspect-atlas-jump-btn" type="button" data-locate-atlas-memory="' + esc(mid) + '" title="切换到记忆星图并飞向此星点" aria-label="在星图中定位"><span class="inspect-atlas-jump-icon" aria-hidden="true">✦</span><span class="inspect-atlas-jump-label">在星图中定位</span></button>' +
+      "</div>" +
     "</div>"
   );
 }
@@ -4489,6 +4605,16 @@ defineView("inspect", {
     }
     if (listEl) {
       listEl.addEventListener("click", (event) => {
+        const lineageBtn = event && event.target && typeof event.target.closest === "function"
+          ? event.target.closest("[data-lineage-memory]")
+          : null;
+        if (lineageBtn && lineageBtn.dataset && lineageBtn.dataset.lineageMemory) {
+          event.stopPropagation();
+          if (typeof openLineageDrawer === "function") {
+            openLineageDrawer(lineageBtn.dataset.lineageMemory, { resetStack: true });
+          }
+          return;
+        }
         const jumpBtn = event && event.target && typeof event.target.closest === "function"
           ? event.target.closest("[data-locate-atlas-memory]")
           : null;
@@ -6140,6 +6266,10 @@ const microState = {
   pendingAutoRun: false,
   lastRemediation: null,
   drillCache: {},
+  liveTraces: [],
+  liveTracesLoaded: false,
+  liveTracesAvailable: true,
+  liveTraceFilter: "all",
 };
 let microResult = null;
 
@@ -7368,6 +7498,13 @@ function renderMicroBlockedCard(item, opts) {
   );
 }
 
+function renderMicroLiveTracesHtml(traces, activeFilter, available) {
+  const lab = typeof getMicroscopeLab === "function" ? getMicroscopeLab() : null;
+  return lab && typeof lab.renderMicroLiveTracesHtml === "function"
+    ? lab.renderMicroLiveTracesHtml(traces, activeFilter, available)
+    : "";
+}
+
 defineView("microscope", {
   title: "记忆显微镜",
   navLabel: "记忆显微镜",
@@ -7383,7 +7520,13 @@ defineView("microscope", {
         state.activePersona = compact(botPayload.persona);
       }
     }
-    return { result: microResult, form: microState };
+    return {
+      result: microResult,
+      form: microState,
+      liveTraces: microState.liveTraces,
+      liveTracesAvailable: microState.liveTracesAvailable,
+      liveTraceFilter: microState.liveTraceFilter,
+    };
   },
   render(data) {
     const form = data.form || microState;
@@ -7485,26 +7628,29 @@ defineView("microscope", {
               const rawReason = compact(memory.reason);
               const breakdownHtml = renderMicroScoreBreakdownHtml(memory);
               return (
-                '<button class="hit" type="button" data-memory="' + esc(memory.id) + '" data-rank="' + (index + 1) + '">' +
-                  '<span class="hit-rank">' + (index + 1) + "</span>" +
-                  '<span class="hit-main">' +
-                    '<span class="hit-head">' +
-                      '<span class="hit-content">' + highlightMicroExcerpt(clip(memoryTitle(memory), 140), form.query) + "</span>" +
-                      '<span class="hit-score-wrap" title="综合召回得分 ' + esc(num(memory.score)) + '">' +
-                        '<span class="hit-score">' + esc(num(memory.score)) + "</span>" +
-                        '<span class="hit-meter"><i style="width:' + pct + '%"></i></span>' +
+                '<div class="hit-wrap">' +
+                  '<button class="hit" type="button" data-memory="' + esc(memory.id) + '" data-rank="' + (index + 1) + '">' +
+                    '<span class="hit-rank">' + (index + 1) + "</span>" +
+                    '<span class="hit-main">' +
+                      '<span class="hit-head">' +
+                        '<span class="hit-content">' + highlightMicroExcerpt(clip(memoryTitle(memory), 140), form.query) + "</span>" +
+                        '<span class="hit-score-wrap" title="综合召回得分 ' + esc(num(memory.score)) + '">' +
+                          '<span class="hit-score">' + esc(num(memory.score)) + "</span>" +
+                          '<span class="hit-meter"><i style="width:' + pct + '%"></i></span>' +
+                        "</span>" +
+                      "</span>" +
+                      breakdownHtml +
+                      '<span class="hit-meta">' +
+                        badge(typeLabel(memory), tone || "fact") +
+                        (scopeText ? badge(scopeText, compact(memory.scope) === "group" ? "group" : "private") : "") +
+                        badge(visLabel) +
+                        (rawReason ? '<span class="badge" title="' + esc(rawReason) + '">' + esc(clip(rawReason, 32)) + "</span>" : "") +
+                        '<span class="hit-open-cue">查看详情 ›</span>' +
                       "</span>" +
                     "</span>" +
-                    breakdownHtml +
-                    '<span class="hit-meta">' +
-                      badge(typeLabel(memory), tone || "fact") +
-                      (scopeText ? badge(scopeText, compact(memory.scope) === "group" ? "group" : "private") : "") +
-                      badge(visLabel) +
-                      (rawReason ? '<span class="badge" title="' + esc(rawReason) + '">' + esc(clip(rawReason, 32)) + "</span>" : "") +
-                      '<span class="hit-open-cue">查看详情 ›</span>' +
-                    "</span>" +
-                  "</span>" +
-                "</button>"
+                  "</button>" +
+                  '<button class="btn is-xs is-ghost hit-lineage-btn" type="button" data-lineage-memory="' + esc(memory.id) + '" title="查看原始对话 → 提炼事件 → 融合摘要的记忆血缘" aria-label="查看记忆血缘"><span aria-hidden="true">⊶</span><span>血缘</span></button>' +
+                "</div>"
               );
             })
             .join("")
@@ -7662,6 +7808,10 @@ defineView("microscope", {
     const focusBannerHtml = result ? renderMicroFocusBanner(result) : "";
     const remBannerHtml = renderMicroRemediationBanner();
     const waterfallHtml = result ? renderMicroWaterfallHtml(result) : "";
+    const liveTracesList = Array.isArray(data.liveTraces) ? data.liveTraces : microState.liveTraces;
+    const liveTracesAvail = data.liveTracesAvailable !== undefined ? data.liveTracesAvailable : microState.liveTracesAvailable;
+    const liveTraceFilter = data.liveTraceFilter || microState.liveTraceFilter || "all";
+    const liveTracesHtml = renderMicroLiveTracesHtml(liveTracesList, liveTraceFilter, liveTracesAvail);
 
     return (
       '<div class="micro-lab">' +
@@ -7674,6 +7824,7 @@ defineView("microscope", {
           "micro-console-card"
         ) +
         "</div>" +
+        liveTracesHtml +
         remBannerHtml +
         focusBannerHtml +
         waterfallHtml +
@@ -8228,6 +8379,16 @@ defineView("microscope", {
           return;
         }
 
+        const lab = typeof getMicroscopeLab === "function" ? getMicroscopeLab() : null;
+        if (lab && typeof lab.handleMicroLiveTraceClick === "function") {
+          const handled = await lab.handleMicroLiveTraceClick(target, node, microState);
+          if (handled) {
+            event.stopPropagation();
+            if (target.closest("[data-lineage-memory]")) event.preventDefault();
+            return;
+          }
+        }
+
         const memRow = target.closest("[data-memory]");
         if (memRow) {
           event.stopPropagation();
@@ -8255,6 +8416,11 @@ defineView("microscope", {
       if (compact(microState.query)) {
         setTimeout(() => run(), 0);
       }
+    }
+
+    const lab = typeof getMicroscopeLab === "function" ? getMicroscopeLab() : null;
+    if (lab && typeof lab.hydrateMicroLiveTraces === "function") {
+      lab.hydrateMicroLiveTraces(node, microState);
     }
   },
 });
@@ -17538,7 +17704,39 @@ const perfUiState = {
   preserveOnSwitch: false,
   advancedOpen: false,
   lastHotReload: null,
+  tunerMode: "standard",
+  tunerBusy: false,
+  tunerBusyAction: "",
+  tunerState: null,
+  tunerRun: null,
+  tunerError: "",
 };
+
+function resolvePerfWalHealth(data) {
+  const lab = typeof getMicroscopeLab === "function" ? getMicroscopeLab() : null;
+  return lab && typeof lab.resolvePerfWalHealth === "function" ? lab.resolvePerfWalHealth(data) : null;
+}
+
+function renderPerfWalHealthBadgeHtml(wal, opts) {
+  const lab = typeof getMicroscopeLab === "function" ? getMicroscopeLab() : null;
+  return lab && typeof lab.renderPerfWalHealthBadgeHtml === "function"
+    ? lab.renderPerfWalHealthBadgeHtml(wal, opts)
+    : "";
+}
+
+function renderPerfWalFallbackNoteHtml(wal) {
+  const lab = typeof getMicroscopeLab === "function" ? getMicroscopeLab() : null;
+  return lab && typeof lab.renderPerfWalFallbackNoteHtml === "function"
+    ? lab.renderPerfWalFallbackNoteHtml(wal)
+    : "";
+}
+
+function renderPerfAutoTunerCardHtml(tunerData) {
+  const lab = typeof getMicroscopeLab === "function" ? getMicroscopeLab() : null;
+  return lab && typeof lab.renderPerfAutoTunerCardHtml === "function"
+    ? lab.renderPerfAutoTunerCardHtml(tunerData, perfUiState)
+    : "";
+}
 
 function fmtMemMb(mb) {
   const n = Number(mb);
@@ -17611,8 +17809,25 @@ defineView("performance", {
     const reqOpts = reqCtx && reqCtx.signal ? { signal: reqCtx.signal } : undefined;
     perfUiState.draftProfile = "";
     perfUiState.preserveOnSwitch = false;
-    const res = await apiGet("/performance/tuning", reqOpts);
-    return (res && res.tuning) || res || {};
+    perfUiState.tunerBusy = false;
+    perfUiState.tunerBusyAction = "";
+    perfUiState.tunerError = "";
+    const [res, tunerRes] = await Promise.all([
+      apiGet("/performance/tuning", reqOpts),
+      typeof apiTry === "function"
+        ? apiTry(() => apiGet("/performance/auto-tune", reqOpts), null)
+        : Promise.resolve(null),
+    ]);
+    const tuning = (res && res.tuning) || res || {};
+    const tunerObj = tunerRes && typeof tunerRes === "object" ? (tunerRes.tuner || tunerRes) : null;
+    perfUiState.tunerState = tunerObj;
+    if (tunerObj && tunerObj.active_preset && !perfUiState.tunerMode) {
+      perfUiState.tunerMode = compact(tunerObj.active_preset, "standard");
+    }
+    if (tunerObj && tunerObj.last_run && !perfUiState.tunerRun) {
+      perfUiState.tunerRun = tunerObj.last_run;
+    }
+    return Object.assign({}, tuning, { _autoTuner: tunerObj });
   },
   render(data) {
     const hw = data.hardware || {};
@@ -17621,6 +17836,8 @@ defineView("performance", {
     const params = Array.isArray(data.params) ? data.params : [];
     const clamped = Array.isArray(data.clamped_fields) ? data.clamped_fields : [];
     const dbSummary = data.db_summary || {};
+    const walHealth = resolvePerfWalHealth(data);
+    const autoTunerData = data._autoTuner !== undefined ? data._autoTuner : perfUiState.tunerState;
     const savedProfile = compact(data.profile, "auto");
     const activeProfile = perfUiState.draftProfile || savedProfile;
     const effectiveTierLabel = compact(data.effective_tier_label || data.effective_tier, "均衡推荐");
@@ -17651,7 +17868,9 @@ defineView("performance", {
               '<span class="perf-chip">CPU：' + esc(fmtInt(hw.cpu_count || 2)) + " 核</span>" +
               '<span class="perf-chip">' + esc(memSourceTag) + "</span>" +
               (hw.is_32bit ? '<span class="perf-chip is-warn">32 位环境 · 自动关 mmap</span>' : "") +
+              renderPerfWalHealthBadgeHtml(walHealth) +
             "</div>" +
+            renderPerfWalFallbackNoteHtml(walHealth) +
             '<p class="perf-hero-reason">' + esc(compact(hw.recommendation_reason, "已根据当前硬件自动评估推荐性能档位。")) + "</p>" +
             '<p class="perf-orthogonal-note">' + esc(compact(data.orthogonal_notice, "功能预设管「记多少、用哪些能力」，性能档位管「跑多快、占多少内存硬盘」，两者互不冲突。")) + "</p>" +
           "</div>" +
@@ -17865,6 +18084,7 @@ defineView("performance", {
         '<div class="perf-db-strip-copy">' +
           '<div class="perf-db-strip-title">' + icon("db", "perf-db-icon") + "<b>数据库体积速览</b>" +
             '<span class="perf-db-total">' + esc(fmtBytes(dbSummary.grand_total_bytes || dbSummary.primary_total_bytes || 0)) + "</span>" +
+            renderPerfWalHealthBadgeHtml(walHealth, { compact: true }) +
           "</div>" +
           '<div class="perf-db-strip-meta">' +
             "主库 " + esc(fmtBytes(dbSummary.primary_db_bytes || 0)) +
@@ -17875,6 +18095,8 @@ defineView("performance", {
         "</div>" +
         '<button type="button" class="btn is-sm" id="perfGoDbHealthBtn">前往数据库体检与一键瘦身 →</button>' +
       "</section>";
+
+    const autoTunerCard = renderPerfAutoTunerCardHtml(autoTunerData);
 
     return (
       '<div class="perf-view">' +
@@ -17890,6 +18112,7 @@ defineView("performance", {
           "",
           "perf-main-card"
         ) +
+        autoTunerCard +
         dbStrip +
       "</div>"
     );
@@ -18173,6 +18396,11 @@ defineView("performance", {
         state.pendingViewFocus = { viewId: "migrate", target: "dbHealthCard" };
         go("migrate");
       });
+    }
+
+    const lab = typeof getMicroscopeLab === "function" ? getMicroscopeLab() : null;
+    if (lab && typeof lab.bindPerfAutoTunerControls === "function") {
+      lab.bindPerfAutoTunerControls(node, perfUiState);
     }
 
     applyPendingPerformanceFocus(node, opts);

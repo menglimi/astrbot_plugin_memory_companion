@@ -1147,17 +1147,21 @@ html, body {
   transition: background-color 0.25s ease, border-color 0.25s ease, color 0.25s ease;
 }
 
-/* 原子主题切换：防止渐变表面与纯色表面脱步闪屏 */
+/* 原子主题切换：防止渐变表面与纯色表面脱步闪屏或跨帧灰化 */
 :root.mc-theme-switching,
 :root.mc-theme-switching *,
 :root.mc-theme-switching *::before,
-:root.mc-theme-switching *::after {
+:root.mc-theme-switching *::after,
+html.is-theme-switching,
+html.is-theme-switching *,
+html.is-theme-switching *::before,
+html.is-theme-switching *::after {
   transition: none !important;
 }
 ::view-transition-old(root),
 ::view-transition-new(root) {
-  animation-duration: 180ms;
-  animation-timing-function: var(--ease-out);
+  animation: none !important;
+  animation-duration: 0.001ms !important;
 }
 
 /* 舒展 <-> 紧凑密度切换平滑过渡（仅在交互切换期间启用，避免常规滚动期触发重排过渡） */
@@ -2396,8 +2400,316 @@ html:has(dialog[open]) {
   .legacy-bot-btn, .capture-mode-link, .mem-filter-pill, .band-filter-chip, .empty-action-btn, .atlas-link, .atlas-card-jump, .mc-as-bar, .mc-as-btn, .mc-as-toggle, .mc-as-switch, .mc-as-knob,
   .tools input, .tools select, .tools button, .ghost, .row input, .actions button, button.danger,
   .cfg-search-overlay, .cfg-search-dialog, .cfg-search-chip, .cfg-search-modcard, .cfg-search-item,
-  .cfg-search-item::before, .cfg-search-scope-pill, .cfg-search-inline-btn, .cfg-search-esc, .cfg-search-clear {
+  .cfg-search-item::before, .cfg-search-scope-pill, .cfg-search-inline-btn, .cfg-search-esc, .cfg-search-clear,
+  .pending-review-item, .pr-btn {
     transform: none;
     transition: none;
+  }
+}
+
+/* ============================================================
+   待确认新印象审阅条（Zero-Clutter）& 熟人相处氛围 / 标志性旧梗标签
+   100% 语义令牌（零硬编码十六进制、零 rgba、零 raw px 圆角、零 transition: all）
+   ============================================================ */
+
+.chip-pending-review {
+  background: color-mix(in srgb, var(--warn) 12%, var(--card));
+  border-color: color-mix(in srgb, var(--warn) 40%, var(--line));
+  color: color-mix(in srgb, var(--warn) 76%, var(--text));
+  font-weight: 620;
+  font-variant-numeric: tabular-nums;
+}
+
+.card-vibe-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  width: 100%;
+  margin: 2px 0 0;
+}
+
+.vibe-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: var(--mc-radius-xs);
+  border: 1px solid var(--line);
+  background: var(--bg-soft);
+  color: var(--text);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vibe-tag.is-vibe {
+  background: color-mix(in srgb, var(--accent) 10%, var(--card));
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--line));
+  color: color-mix(in srgb, var(--accent) 72%, var(--text));
+}
+
+.vibe-tag.is-meme {
+  background: color-mix(in srgb, var(--ok) 10%, var(--card));
+  border-color: color-mix(in srgb, var(--ok) 32%, var(--line));
+  color: color-mix(in srgb, var(--ok) 74%, var(--text));
+}
+
+.vibe-tag-glyph {
+  font-size: 10.5px;
+  font-weight: 700;
+  flex: none;
+}
+
+.person-vibe-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.vibe-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vibe-group-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--dim);
+}
+
+.vibe-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* ---------- 待你确认的新印象（Editorial Pending Review Bar） ---------- */
+.pending-review-bar {
+  position: relative;
+  margin: 16px 0 0;
+  padding: 14px 15px 14px 18px;
+  border-radius: var(--mc-radius-md);
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
+  background: color-mix(in srgb, var(--warn) 8%, var(--drawer-card));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pending-review-bar::before {
+  content: "";
+  position: absolute;
+  top: 12px;
+  bottom: 12px;
+  left: 6px;
+  width: 3px;
+  border-radius: var(--mc-radius-pill);
+  background: var(--warn);
+}
+
+.pr-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pr-head-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.pr-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: var(--mc-radius-pill);
+  background: var(--warn);
+}
+
+.pr-head-title h3 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 660;
+  color: var(--text);
+}
+
+.pr-count-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--mc-radius-xs);
+  border: 1px solid color-mix(in srgb, var(--warn) 40%, var(--line));
+  background: var(--card);
+  color: color-mix(in srgb, var(--warn) 76%, var(--text));
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 640;
+  font-variant-numeric: tabular-nums;
+}
+
+.pr-subtitle {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--dim);
+}
+
+.pending-review-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pending-review-item {
+  overflow: hidden;
+  opacity: 1;
+  transform: translateY(0);
+  transition: max-height 0.24s var(--ease), opacity 0.2s var(--ease), transform 0.22s var(--ease), margin 0.22s var(--ease);
+}
+
+.pending-review-item.is-collapsing {
+  opacity: 0;
+  transform: translateY(-6px);
+  pointer-events: none;
+}
+
+.pr-item-inner {
+  padding: 11px 12px;
+  border-radius: var(--mc-radius-sm);
+  border: 1px solid var(--line);
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.pr-item-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.pr-dim-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--mc-radius-xs);
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-2);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.pr-conf-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: var(--mc-radius-xs);
+  border: 1px solid var(--line);
+  background: var(--bg-soft);
+  color: var(--dim);
+}
+
+.pr-time {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dim);
+}
+
+.pr-item-content {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.pr-item-evidence {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--dim);
+  padding: 6px 9px;
+  border-radius: var(--mc-radius-xs);
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
+  word-break: break-word;
+}
+
+.pr-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.pr-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  min-width: 88px;
+  padding: 0 14px;
+  border-radius: var(--mc-radius-sm);
+  border: 1px solid var(--line);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.16s var(--ease), border-color 0.16s var(--ease), color 0.16s var(--ease), opacity 0.16s var(--ease);
+}
+
+.pr-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.pr-btn--approve {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.pr-btn--approve:hover:not(:disabled) {
+  background: var(--accent-2);
+  border-color: var(--accent-2);
+}
+
+.pr-btn--dismiss {
+  background: var(--control-bg);
+  border-color: var(--line);
+  color: var(--text);
+}
+
+.pr-btn--dismiss:hover:not(:disabled) {
+  border-color: var(--accent-line);
+  background: var(--control-hover-bg);
+}
+
+.pr-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+@media (max-width: 768px) {
+  .pr-item-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .pr-btn {
+    width: 100%;
+    min-width: 0;
   }
 }
