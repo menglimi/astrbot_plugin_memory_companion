@@ -6722,7 +6722,6 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             event_metadata.get("source_plugin") or source, 100
         ) or "external"
         if turn_source_plugin in COMPANION_ALIAS_SOURCE_PLUGINS:
-            aliases = json_loads(self.config.str("identity.companion_bot_aliases", "{}"), {})
             turn_owners = [
                 tok
                 for tok in (
@@ -6732,27 +6731,40 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 if tok
             ]
             if turn_owners:
-                res = await self.store.resolve_companion_turn_identity(
-                    session_id=normalized_session_id,
-                    scope=normalized_scope,
-                    platform=resolved_platform,
-                    metadata=event_metadata,
-                    owners=turn_owners,
-                    source_plugin=turn_source_plugin,
-                    aliases=aliases if isinstance(aliases, dict) else {},
-                    group_id=clean_text(group_id, 120),
-                    expected_user_id=clean_text(user_id, 120),
+                resolve_fn = getattr(
+                    getattr(self, "store", None),
+                    "resolve_companion_turn_identity",
+                    None,
                 )
-                if res is not None:
-                    if res.source and res.source != res.target:
-                        event_metadata["companion_original_bot_id"] = res.source
-                    event_metadata["bot_id"] = res.target
-                    event_metadata["owner_bot_id"] = res.target
-                    if res.platform_instance_id:
-                        event_metadata.setdefault("platform_instance_id", res.platform_instance_id)
-                    if res.platform:
-                        resolved_platform = res.platform
-                        event_metadata["platform"] = res.platform
+                if callable(resolve_fn):
+                    cfg = getattr(self, "config", None)
+                    cfg_str = getattr(cfg, "str", None)
+                    aliases = (
+                        json_loads(cfg_str("identity.companion_bot_aliases", "{}"), {})
+                        if callable(cfg_str)
+                        else {}
+                    )
+                    res = await resolve_fn(
+                        session_id=normalized_session_id,
+                        scope=normalized_scope,
+                        platform=resolved_platform,
+                        metadata=event_metadata,
+                        owners=turn_owners,
+                        source_plugin=turn_source_plugin,
+                        aliases=aliases if isinstance(aliases, dict) else {},
+                        group_id=clean_text(group_id, 120),
+                        expected_user_id=clean_text(user_id, 120),
+                    )
+                    if res is not None:
+                        if res.source and res.source != res.target:
+                            event_metadata["companion_original_bot_id"] = res.source
+                        event_metadata["bot_id"] = res.target
+                        event_metadata["owner_bot_id"] = res.target
+                        if res.platform_instance_id:
+                            event_metadata.setdefault("platform_instance_id", res.platform_instance_id)
+                        if res.platform:
+                            resolved_platform = res.platform
+                            event_metadata["platform"] = res.platform
 
         if normalized_role in {"assistant", "bot", "self"}:
             event_type = "bot_response"
@@ -6828,8 +6840,21 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         """Resolve companion ownership & canonical platform via the shared companion identity resolver."""
         if record.source_plugin not in COMPANION_ALIAS_SOURCE_PLUGINS:
             return None
-        aliases = json_loads(self.config.str("identity.companion_bot_aliases", "{}"), {})
-        res = await self.store.resolve_companion_identity(
+        resolve_fn = getattr(
+            getattr(self, "store", None),
+            "resolve_companion_identity",
+            None,
+        )
+        if not callable(resolve_fn):
+            return None
+        cfg = getattr(self, "config", None)
+        cfg_str = getattr(cfg, "str", None)
+        aliases = (
+            json_loads(cfg_str("identity.companion_bot_aliases", "{}"), {})
+            if callable(cfg_str)
+            else {}
+        )
+        res = await resolve_fn(
             record,
             aliases if isinstance(aliases, dict) else {},
             check_prior=True,
