@@ -8551,7 +8551,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "visibility.allow_self_timeline_everywhere", True
             ),
             "allow_group_public_in_private": self.config.bool(
-                "visibility.allow_group_public_in_private", False
+                "visibility.allow_group_public_in_private", True
             ),
             "enable_acl_rules": self.config.bool("visibility.enable_acl_rules", True),
             "hide_pending_review": self.config.bool("visibility.hide_pending_review", True),
@@ -8830,7 +8830,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         )
         private_slots = (
             ctx.scope == "private" and not admin_read_all and target_filter is None
-            and self.config.bool("visibility.allow_group_public_in_private", False)
+            and self.config.bool("visibility.allow_group_public_in_private", True)
         )
         association_policy = None
         if private_slots and "memory_association" in slot_limits:
@@ -24006,7 +24006,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             hide_pending=self.config.bool("visibility.hide_pending_review", True),
             include_raw_events=self.config.bool("memory_injection.include_raw_events", False),
             allow_group_public_in_private=self.config.bool(
-                "privacy_guard.allow_group_public_in_private", False
+                "privacy_guard.allow_group_public_in_private", True
             ),
             persona_id=envelope.persona_id,
             session_id=envelope.session_id,
@@ -25073,7 +25073,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             return []
         try:
             allow_group_pub = bool(
-                getattr(getattr(self, "policy", None), "allow_group_public_in_private", False)
+                getattr(getattr(self, "policy", None), "allow_group_public_in_private", True)
             )
             already_observed = bool(self._event_observed_image_asset_ids(event))
             exclude_ids = self._event_observed_new_image_asset_ids(event)
@@ -26539,7 +26539,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         ):
             return empty
         excluded = self._cross_window_excluded_groups(ctx)
-        allow_all = self.config.bool("visibility.allow_group_public_in_private", False)
+        allow_all = self.config.bool("visibility.allow_group_public_in_private", True)
         denied: set[str] = set(excluded)
         allowed: set[str] = set()
         if self.config.bool("visibility.enable_acl_rules", True):
@@ -29880,8 +29880,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         }
         if (
             scope == "private"
-            and self.config.bool("visibility.private_memory_association_enabled", False)
-            and self.config.bool("visibility.allow_group_public_in_private", False)
+            and self.config.bool("visibility.private_memory_association_enabled", True)
+            and self.config.bool("visibility.allow_group_public_in_private", True)
             and self.config.bool("context_orchestration.enabled", True)
         ):
             limits["memory_association"] = 1
@@ -30445,7 +30445,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
     def visibility_policy(self, *, admin_read_all: bool = False) -> VisibilityPolicy:
         return VisibilityPolicy(
             allow_self_timeline_everywhere=self.config.bool("visibility.allow_self_timeline_everywhere", True),
-            allow_group_public_in_private=self.config.bool("visibility.allow_group_public_in_private", False),
+            allow_group_public_in_private=self.config.bool("visibility.allow_group_public_in_private", True),
             hide_pending_review=self.config.bool("visibility.hide_pending_review", True),
             include_raw_events=self.config.bool("memory_injection.include_raw_events", False),
             enable_acl_rules=self.config.bool("visibility.enable_acl_rules", True) and not admin_read_all,

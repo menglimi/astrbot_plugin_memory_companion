@@ -63,6 +63,7 @@ class SituationalTiersAndCompletionTests(unittest.IsolatedAsyncioTestCase):
             context=SimpleNamespace(get_all_stars=lambda: []),
             config=config
             or {
+                "visibility": {"allow_group_public_in_private": False},
                 "retrieval": {"embedding_enabled": False},
                 "memory_injection": {"enable_injection_logs": False, "max_chars": 2200},
                 "conversation_memory_advanced": {

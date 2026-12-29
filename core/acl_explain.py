@@ -177,7 +177,7 @@ def build_evaluation_context(
     }
     vis = {
         "enable_acl_rules": bool((visibility or {}).get("enable_acl_rules", True)),
-        "allow_group_public_in_private": bool((visibility or {}).get("allow_group_public_in_private", False)),
+        "allow_group_public_in_private": bool((visibility or {}).get("allow_group_public_in_private", True)),
         "allow_self_timeline_everywhere": bool((visibility or {}).get("allow_self_timeline_everywhere", True)),
         "hide_pending_review": bool((visibility or {}).get("hide_pending_review", True)),
     }
@@ -539,7 +539,7 @@ def _evaluate_window_route(
 
     steps: list[AccessDecisionStep] = []
     enable_acl = ctx.vis_flag("enable_acl_rules", True)
-    allow_g2p = ctx.vis_flag("allow_group_public_in_private", False)
+    allow_g2p = ctx.vis_flag("allow_group_public_in_private", True)
 
     # Layer 1: Reader recall toggle & topology scope toggles
     recall_ok, recall_src = ctx.effective_recall_enabled(r_scope, r_id)

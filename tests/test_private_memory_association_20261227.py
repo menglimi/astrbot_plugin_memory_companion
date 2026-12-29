@@ -103,6 +103,7 @@ class PrivateMemoryAssociationTests(unittest.IsolatedAsyncioTestCase):
         await self.service.initialize_database()
         self.store = self.service.store
         self.visibility = self.service.config.raw["visibility"]
+        self.visibility["private_memory_association_enabled"] = False
         self.ctx = _private_ctx(message_text="我想喝无糖拿铁")
 
     async def _participate(self, **overrides) -> None:
