@@ -123,6 +123,7 @@ def _normalize_prototype_payload(payload: Any) -> dict[str, Any] | None:
         daily = []
     return {
         "provider_id": clean_text(payload.get("provider_id"), 160),
+        "model_name": clean_text(payload.get("model_name"), 160),
         "dimension": dim,
         "failure_centroid": failure,
         "daily_centroid": daily,
@@ -159,6 +160,7 @@ def save_tool_availability_prototype_sync(
     dimension: int,
     failure_centroid: list[float],
     daily_centroid: list[float] | None = None,
+    model_name: str = "",
 ) -> dict[str, Any]:
     """Persist normalized tool-availability semantic prototype vectors in ``schema_metadata``."""
     norm_failure = _l2_normalize(failure_centroid)
@@ -167,23 +169,38 @@ def save_tool_availability_prototype_sync(
     norm_daily = _l2_normalize(daily_centroid) if daily_centroid else []
     if norm_daily and len(norm_daily) != len(norm_failure):
         norm_daily = []
+    now = utc_now()
     payload = {
         "provider_id": clean_text(provider_id, 160),
+        "model_name": clean_text(model_name, 160),
         "dimension": len(norm_failure),
         "failure_centroid": norm_failure,
         "daily_centroid": norm_daily,
-        "updated_at": utc_now(),
+        "updated_at": now,
     }
     with store._lock:
         with store._transaction_sync():
             store._conn.execute(
                 """
-                INSERT INTO schema_metadata(key, value) VALUES(?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                INSERT INTO schema_metadata(key, value, updated_at) VALUES(?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
                 """,
-                (TOOL_AVAILABILITY_PROTOTYPE_METADATA_KEY, json_dumps(payload)),
+                (TOOL_AVAILABILITY_PROTOTYPE_METADATA_KEY, json_dumps(payload), now),
             )
     return payload
+
+
+def _read_tool_availability_prototype_cache_state_sync(
+    store: Any,
+    service: Any = None,
+    resolved_provider: str = "",
+) -> tuple[dict[str, Any] | None, Any, int]:
+    from .health_clinic import _read_prototype_validation_context
+
+    with store._read_conn_sync() as conn:
+        existing = _read_prototype(conn, service=service)
+        active_fp, observed_dim = _read_prototype_validation_context(conn, resolved_provider)
+        return existing, active_fp, observed_dim
 
 
 async def warm_tool_availability_prototype(
@@ -192,15 +209,66 @@ async def warm_tool_availability_prototype(
     service: Any = None,
     embed_fn: Any = None,
     provider_id: str | None = None,
+    force: bool = False,
 ) -> dict[str, Any] | None:
-    """Embed concept anchor sentences once and cache the prototype centroids in ``store_metadata``."""
-    from .health_clinic import _resolve_clinic_embedder, _run_store_op
+    """Embed concept anchor sentences once and cache the prototype centroids in ``schema_metadata``."""
+    from .health_clinic import (
+        _is_cached_prototype_valid,
+        _read_active_fingerprint_sync,
+        _resolve_clinic_embedder,
+        _resolve_expected_prototype_identity,
+        _run_store_op,
+    )
 
-    embedder, resolved_provider = _resolve_clinic_embedder(
-        service=service, embed_fn=embed_fn, provider_id=provider_id
+    embedder, resolved_provider = await _resolve_clinic_embedder(
+        store,
+        service=service,
+        embed_fn=embed_fn,
+        provider_id=provider_id or "",
     )
     if embedder is None:
         return None
+
+    is_custom_embed = bool(
+        callable(embed_fn) or getattr(embedder, "_clinic_is_custom_embed_fn", False)
+    )
+    existing: dict[str, Any] | None = None
+    active_fp: Any = None
+    observed_dim = 0
+    if not force:
+        existing, active_fp, observed_dim = await _run_store_op(
+            store,
+            _read_tool_availability_prototype_cache_state_sync,
+            store,
+            service=service,
+            resolved_provider=resolved_provider,
+        )
+    elif (
+        not clean_text(getattr(embedder, "_clinic_model_name", ""), 160)
+        and resolved_provider
+        and not is_custom_embed
+        and store is not None
+    ):
+        try:
+            active_fp = await _run_store_op(store, _read_active_fingerprint_sync, store)
+        except Exception:
+            active_fp = None
+
+    expected_model, expected_dim = _resolve_expected_prototype_identity(
+        embedder,
+        resolved_provider,
+        active_fp=active_fp,
+        observed_dim=observed_dim,
+        custom_embed_fn=is_custom_embed,
+    )
+    if not force and _is_cached_prototype_valid(
+        existing,
+        resolved_provider=resolved_provider,
+        expected_model=expected_model,
+        expected_dim=expected_dim,
+        custom_embed_fn=is_custom_embed,
+    ):
+        return existing
 
     async def _embed_all(texts: tuple[str, ...]) -> list[list[float]]:
         out: list[list[float]] = []
@@ -226,6 +294,7 @@ async def warm_tool_availability_prototype(
         save_tool_availability_prototype_sync,
         store,
         provider_id=resolved_provider,
+        model_name=expected_model,
         dimension=len(failure_centroid),
         failure_centroid=failure_centroid,
         daily_centroid=daily_centroid,

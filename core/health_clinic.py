@@ -65,6 +65,8 @@ from .models import clean_text, json_dumps, json_loads, utc_now
 from .shadow_embedding import (
     ACTIVE_FINGERPRINT_METADATA_KEY,
     EmbeddingFingerprint,
+    extract_provider_dimension,
+    extract_provider_model_name,
 )
 from .store import _unpack_embedding_vector
 
@@ -2657,6 +2659,7 @@ def _normalize_meta_prototype_payload(raw: Any) -> dict[str, Any] | None:
         diegetic = []
     return {
         "provider_id": clean_text(raw.get("provider_id"), 160),
+        "model_name": clean_text(raw.get("model_name"), 160),
         "dimension": dim,
         "ooc_centroid": ooc,
         "diegetic_centroid": diegetic,
@@ -2693,6 +2696,7 @@ def save_meta_ooc_prototype_sync(
     *,
     ooc_centroid: Sequence[float],
     provider_id: str = "",
+    model_name: str = "",
     diegetic_centroid: Sequence[float] | None = None,
 ) -> dict[str, Any]:
     """Persist a unit-normalized local meta-OOC prototype vector in ``schema_metadata``."""
@@ -2705,6 +2709,7 @@ def save_meta_ooc_prototype_sync(
     now = utc_now()
     payload = {
         "provider_id": clean_text(provider_id, 160),
+        "model_name": clean_text(model_name, 160),
         "dimension": len(ooc_unit),
         "ooc_centroid": [round(val, 6) for val in ooc_unit],
         "diegetic_centroid": [round(val, 6) for val in diegetic_unit] if diegetic_unit else [],
@@ -2723,6 +2728,11 @@ def save_meta_ooc_prototype_sync(
                 """,
                 (META_OOC_PROTOTYPE_METADATA_KEY, json_dumps(payload), now),
             )
+    if hasattr(store, "_health_clinic_meta_evidence_cache"):
+        try:
+            setattr(store, "_health_clinic_meta_evidence_cache", None)
+        except Exception:
+            pass
     return payload
 
 
@@ -3451,6 +3461,158 @@ def _apply_meta_narrative_pollution_sync(
             }
 
 
+def _read_active_fingerprint_sync(store: Any) -> EmbeddingFingerprint | None:
+    with store._read_conn_sync() as conn:
+        return _read_active_fingerprint(conn)
+
+
+def _read_active_fingerprint_provider_id_sync(store: Any) -> str:
+    fp = _read_active_fingerprint_sync(store)
+    return clean_text(fp.provider_id, 160) if fp is not None and fp.provider_id else ""
+
+
+def _read_observed_embedding_dim(conn: sqlite3.Connection, provider_id: str = "") -> int:
+    """Return the unique positive vector dimension in ``memory_embeddings`` (0 if empty/mixed)."""
+    if not _table_exists(conn, "memory_embeddings"):
+        return 0
+    pid = clean_text(provider_id, 160)
+    try:
+        if pid:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT dimension
+                FROM memory_embeddings
+                WHERE provider_id = ? AND dimension > 0
+                LIMIT 2
+                """,
+                (pid,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT dimension
+                FROM memory_embeddings
+                WHERE dimension > 0
+                LIMIT 2
+                """
+            ).fetchall()
+    except sqlite3.Error:
+        return 0
+    dims = [int(row[0] or 0) for row in rows if int(row[0] or 0) > 0]
+    return dims[0] if len(dims) == 1 else 0
+
+
+def _read_prototype_validation_context(
+    conn: sqlite3.Connection,
+    resolved_provider: str = "",
+) -> tuple[EmbeddingFingerprint | None, int]:
+    """Read active embedding fingerprint and (when needed) observed table dim on one conn."""
+    active_fp = _read_active_fingerprint(conn)
+    pid = clean_text(resolved_provider, 160)
+    fp_has_matching_dim = (
+        active_fp is not None
+        and bool(pid)
+        and active_fp.provider_id.casefold() == pid.casefold()
+        and int(active_fp.dim or 0) > 0
+    )
+    observed_dim = 0 if fp_has_matching_dim else _read_observed_embedding_dim(conn, pid)
+    return active_fp, observed_dim
+
+
+def _resolve_expected_prototype_identity(
+    embedder: Any,
+    resolved_provider: str,
+    *,
+    active_fp: EmbeddingFingerprint | None = None,
+    observed_dim: int = 0,
+    custom_embed_fn: bool = False,
+) -> tuple[str, int]:
+    """Derive ``(expected_model_name, expected_dimension)`` for cache validation & persistence."""
+    live_model = clean_text(getattr(embedder, "_clinic_model_name", ""), 160)
+    try:
+        live_dim = max(0, int(getattr(embedder, "_clinic_dimension", 0) or 0))
+    except (TypeError, ValueError):
+        live_dim = 0
+
+    pid = clean_text(resolved_provider, 160)
+    if custom_embed_fn and not pid:
+        return live_model, live_dim
+
+    fp_same_provider = (
+        active_fp is not None
+        and bool(pid)
+        and active_fp.provider_id.casefold() == pid.casefold()
+    )
+    fp_model = (
+        clean_text(active_fp.model_name, 160)
+        if fp_same_provider and active_fp is not None
+        else ""
+    )
+    fp_model_conflict = bool(
+        live_model and fp_model and live_model.casefold() != fp_model.casefold()
+    )
+    fp_dim = (
+        max(0, int(active_fp.dim or 0))
+        if (fp_same_provider and active_fp is not None and not fp_model_conflict)
+        else 0
+    )
+    table_dim = 0 if (fp_model_conflict or fp_dim > 0) else max(0, int(observed_dim or 0))
+    expected_model = live_model or fp_model
+    expected_dim = live_dim or fp_dim or table_dim
+    return expected_model, expected_dim
+
+
+def _is_cached_prototype_valid(
+    existing: dict[str, Any] | None,
+    *,
+    resolved_provider: str,
+    expected_model: str = "",
+    expected_dim: int = 0,
+    custom_embed_fn: bool = False,
+) -> bool:
+    """Return True only when ``existing`` matches the resolved embedder space."""
+    if existing is None:
+        return False
+    pid = clean_text(resolved_provider, 160)
+    if custom_embed_fn and not pid:
+        return False
+    cached_pid = clean_text(existing.get("provider_id"), 160)
+    if cached_pid.casefold() != pid.casefold():
+        return False
+    exp_model = clean_text(expected_model, 160)
+    if exp_model:
+        cached_model = clean_text(existing.get("model_name"), 160)
+        if cached_model.casefold() != exp_model.casefold():
+            return False
+    if expected_dim > 0:
+        try:
+            cached_dim = int(existing.get("dimension") or 0)
+        except (TypeError, ValueError):
+            return False
+        if cached_dim != expected_dim:
+            return False
+    return True
+
+
+def _read_meta_ooc_prototype_cache_state_sync(
+    store: Any,
+    service: Any = None,
+    resolved_provider: str = "",
+) -> tuple[dict[str, Any] | None, EmbeddingFingerprint | None, int]:
+    with store._read_conn_sync() as conn:
+        existing = _read_meta_ooc_prototype(conn, service=service)
+        active_fp, observed_dim = _read_prototype_validation_context(conn, resolved_provider)
+        return existing, active_fp, observed_dim
+
+
+def _inspect_meta_narrative_pollution_sync(
+    store: Any,
+    service: Any = None,
+) -> dict[str, Any]:
+    with store._read_conn_sync() as conn:
+        return _inspect_meta_narrative_pollution(conn, service=service, store=store)
+
+
 async def _resolve_clinic_embedder(
     store: Any,
     service: Any = None,
@@ -3465,6 +3627,10 @@ async def _resolve_clinic_embedder(
             if inspect.isawaitable(res):
                 res = await res
             return list(res or [])
+
+        setattr(_call_custom, "_clinic_model_name", extract_provider_model_name(embed_fn))
+        setattr(_call_custom, "_clinic_dimension", extract_provider_dimension(embed_fn))
+        setattr(_call_custom, "_clinic_is_custom_embed_fn", True)
         return _call_custom, clean_text(provider_id, 160)
 
     if service is None:
@@ -3476,10 +3642,9 @@ async def _resolve_clinic_embedder(
     target_pid = clean_text(provider_id, 160) or _configured_embedding_provider(service)
     if not target_pid and store is not None:
         try:
-            with store._read_conn_sync() as conn:
-                fp = _read_active_fingerprint(conn)
-                if fp is not None and fp.provider_id:
-                    target_pid = fp.provider_id
+            target_pid = await _run_store_op(
+                store, _read_active_fingerprint_provider_id_sync, store
+            )
         except Exception:
             target_pid = ""
 
@@ -3501,6 +3666,9 @@ async def _resolve_clinic_embedder(
     if provider is None:
         return None, ""
 
+    live_model = extract_provider_model_name(provider)
+    live_dim = extract_provider_dimension(provider)
+
     async def _call_service(text: str) -> list[float]:
         return list(
             await embed_with_provider(
@@ -3512,6 +3680,9 @@ async def _resolve_clinic_embedder(
             or []
         )
 
+    setattr(_call_service, "_clinic_model_name", live_model)
+    setattr(_call_service, "_clinic_dimension", live_dim)
+    setattr(_call_service, "_clinic_is_custom_embed_fn", False)
     return _call_service, clean_text(resolved_pid, 160)
 
 
@@ -3530,13 +3701,46 @@ async def warm_meta_ooc_prototype(
     if embedder is None:
         return None
 
+    is_custom_embed = bool(
+        callable(embed_fn) or getattr(embedder, "_clinic_is_custom_embed_fn", False)
+    )
+    existing: dict[str, Any] | None = None
+    active_fp: EmbeddingFingerprint | None = None
+    observed_dim = 0
     if not force:
-        with store._read_conn_sync() as conn:
-            existing = _read_meta_ooc_prototype(conn, service=service)
-            if existing is not None and (
-                not resolved_pid or existing["provider_id"] == resolved_pid
-            ):
-                return existing
+        existing, active_fp, observed_dim = await _run_store_op(
+            store,
+            _read_meta_ooc_prototype_cache_state_sync,
+            store,
+            service=service,
+            resolved_provider=resolved_pid,
+        )
+    elif (
+        not clean_text(getattr(embedder, "_clinic_model_name", ""), 160)
+        and resolved_pid
+        and not is_custom_embed
+        and store is not None
+    ):
+        try:
+            active_fp = await _run_store_op(store, _read_active_fingerprint_sync, store)
+        except Exception:
+            active_fp = None
+
+    expected_model, expected_dim = _resolve_expected_prototype_identity(
+        embedder,
+        resolved_pid,
+        active_fp=active_fp,
+        observed_dim=observed_dim,
+        custom_embed_fn=is_custom_embed,
+    )
+    if not force and _is_cached_prototype_valid(
+        existing,
+        resolved_provider=resolved_pid,
+        expected_model=expected_model,
+        expected_dim=expected_dim,
+        custom_embed_fn=is_custom_embed,
+    ):
+        return existing
 
     ooc_vecs = [await embedder(anchor) for anchor in META_OOC_PROTOTYPE_ANCHORS]
     diegetic_vecs = [await embedder(anchor) for anchor in DIEGETIC_PROTOTYPE_ANCHORS]
@@ -3550,6 +3754,7 @@ async def warm_meta_ooc_prototype(
         store,
         ooc_centroid=ooc_centroid,
         provider_id=resolved_pid,
+        model_name=expected_model,
         diegetic_centroid=diegetic_centroid or None,
     )
 
@@ -3569,8 +3774,9 @@ async def prepare_meta_narrative_probe_vectors(
     if prototype is None:
         return {"prototype_ready": False, "evidence_embedded": 0}
 
-    with store._read_conn_sync() as conn:
-        raw = _inspect_meta_narrative_pollution(conn, service=service, store=store)
+    raw = await _run_store_op(
+        store, _inspect_meta_narrative_pollution_sync, store, service=service
+    )
     pending = raw.get("pending_evidence") or []
     if not pending:
         return {"prototype_ready": True, "evidence_embedded": 0}
@@ -4076,8 +4282,11 @@ def _atomic_fallback_cold_backup_sync(store: Any, probe_id: str) -> dict[str, An
 
 async def _run_store_op(store: Any, operation: Any, *args: Any, **kwargs: Any) -> Any:
     """Route sync SQLite operations through ``store._run_sync`` or recoverable barrier."""
-    runner = getattr(store, "_run_sync", None) or store._run_recoverable_database_operation
-    return await runner(operation, *args, **kwargs)
+    for attr in ("_run_sync", "_run_recoverable_database_operation"):
+        runner = getattr(store, attr, None)
+        if callable(runner):
+            return await runner(operation, *args, **kwargs)
+    return await asyncio.to_thread(operation, *args, **kwargs)
 
 
 async def _create_pre_repair_backup(
