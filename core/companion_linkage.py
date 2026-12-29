@@ -42,6 +42,13 @@ from .latency import (
 from .laya_turn_bundle import evaluate_shared_recall_bundle
 from .memory_revision import current_memory
 from .models import SearchResult, SessionContext
+from .prospective_loops import (
+    PROACTIVE_OPEN_LOOP_LIMIT,
+    append_open_loop_linkage_items,
+    collect_authorized_open_loop_candidate_ids,
+    execute_linkage_open_loop_lifecycle,
+    select_authorized_open_loop_records,
+)
 
 REGISTRY_ATTRIBUTE = "_private_companion_memory_providers"
 PROVIDER_API_VERSION = "companion.external-memory.v1"
@@ -887,6 +894,7 @@ class CompanionMemoryLinkage:
             else 0
         )
         matched_raw: dict[str, Any] | None = None
+        candidate_ids: list[str] = []
         by_ids_reader = getattr(store, "read_authorized_linked_memories_by_ids", None)
         if callable(by_ids_reader):
             candidate_ids = (
@@ -894,10 +902,12 @@ class CompanionMemoryLinkage:
                 if clean_query
                 else []
             )
-            if candidate_ids or core_block_limit > 0:
+            open_loop_ids = await collect_authorized_open_loop_candidate_ids(store, scope)
+            merged_ids = list(dict.fromkeys([*candidate_ids, *open_loop_ids]))
+            if merged_ids or core_block_limit > 0:
                 matched_raw = await by_ids_reader(
                     scope,
-                    candidate_ids,
+                    merged_ids,
                     include_core_limit=core_block_limit,
                 )
         try:
@@ -928,18 +938,27 @@ class CompanionMemoryLinkage:
             episodic_records = [
                 r for r in raw_records if getattr(r, "memory_type", "") != "core_memory"
             ]
+            ol_recs, ol_payloads = select_authorized_open_loop_records(
+                episodic_records,
+                provenance_map=raw.get("provenance") or {},
+                limit=PROACTIVE_OPEN_LOOP_LIMIT,
+            )
             return {
                 **raw,
                 "records": episodic_records,
                 "matched_records": [],
                 "recent_records": episodic_records,
                 "core_records": core_records,
+                "open_loop_records": ol_recs,
+                "open_loop_payloads": ol_payloads,
             }
         core_records = list(matched_raw.get("core_records") or ()) if core_enabled else []
-        matched_episodic = [
+        matched_all = [
             r for r in (matched_raw.get("records") or ())
             if getattr(r, "memory_type", "") != "core_memory"
         ]
+        candidate_id_set = set(candidate_ids)
+        matched_episodic = [r for r in matched_all if getattr(r, "id", "") in candidate_id_set]
         recent_episodic = [
             r for r in (raw.get("records") or ())
             if getattr(r, "memory_type", "") != "core_memory"
@@ -951,12 +970,19 @@ class CompanionMemoryLinkage:
             limit=limit,
         )
         provenance = {**(raw.get("provenance") or {}), **(matched_raw.get("provenance") or {})}
+        ol_recs, ol_payloads = select_authorized_open_loop_records(
+            [*matched_all, *recent_episodic],
+            provenance_map=provenance,
+            limit=PROACTIVE_OPEN_LOOP_LIMIT,
+        )
         return {
             **raw,
             "records": composed,
             "matched_records": matched_episodic,
             "recent_records": recent_episodic,
             "core_records": core_records,
+            "open_loop_records": ol_recs,
+            "open_loop_payloads": ol_payloads,
             "provenance": provenance,
         }
 
@@ -975,6 +1001,7 @@ class CompanionMemoryLinkage:
         if bundle_eval.handled and not bundle_eval.allow:
             return {
                 "items": [],
+                "open_loops": [],
                 "reason": bundle_eval.reason,
                 "recall_need": "none",
                 "source": bundle_eval.source,
@@ -985,18 +1012,20 @@ class CompanionMemoryLinkage:
             raw = await self._authorized_records(request, limit=limit, query=query)
         except Exception as exc:
             logger.debug("[MemoryCompanion] scoped recall unavailable: %s", type(exc).__name__)
-            return {"items": [], "reason": "memory_read_authorization_unavailable"}
+            return {"items": [], "open_loops": [], "reason": "memory_read_authorization_unavailable"}
         if not isinstance(raw, Mapping) or max_chars <= 0:
             if bundle_eval.handled:
                 return {
                     "items": [],
+                    "open_loops": [],
                     "recall_need": bundle_eval.recall_need,
                     "source": bundle_eval.source,
                 }
-            return {"items": []}
+            return {"items": [], "open_loops": []}
 
         provenance_map = raw.get("provenance") if isinstance(raw.get("provenance"), Mapping) else {}
         items: list[dict[str, str]] = []
+        seen_item_ids: set[str] = set()
         used = 0
 
         core_records = raw.get("core_records")
@@ -1009,32 +1038,59 @@ class CompanionMemoryLinkage:
             )
             if bundle_item is not None and len(items) < limit:
                 items.append(bundle_item)
+                seen_item_ids.add(bundle_item["id"])
                 used += bundle_size
+
+        open_loop_payloads, used = append_open_loop_linkage_items(
+            raw,
+            items,
+            seen_item_ids,
+            used=used,
+            limit=limit,
+            max_chars=max_chars,
+            size_fn=_serialized_item_chars,
+        )
 
         episodic_limit = max(0, limit - len(items))
         if episodic_limit > 0:
             if "matched_records" in raw and "recent_records" in raw:
                 records = self._compose_query_records(
                     core_records=[],
-                    matched_records=list(raw.get("matched_records") or ()),
-                    recent_records=list(raw.get("recent_records") or ()),
+                    matched_records=[
+                        r for r in (raw.get("matched_records") or ())
+                        if _clean(getattr(r, "id", ""), 120) not in seen_item_ids
+                    ],
+                    recent_records=[
+                        r for r in (raw.get("recent_records") or ())
+                        if _clean(getattr(r, "id", ""), 120) not in seen_item_ids
+                    ],
                     limit=episodic_limit,
                 )
             else:
                 raw_records = raw.get("records")
-                records = list(raw_records)[:episodic_limit] if isinstance(raw_records, (list, tuple)) else []
+                records = (
+                    [
+                        r for r in raw_records
+                        if _clean(getattr(r, "id", ""), 120) not in seen_item_ids
+                    ][:episodic_limit]
+                    if isinstance(raw_records, (list, tuple))
+                    else []
+                )
         else:
             records = []
 
         for record in records:
             if len(items) >= limit:
                 break
+            rec_id = _clean(record.id, 120)
+            if not rec_id or rec_id in seen_item_ids:
+                continue
             content = _clean(getattr(record, "content", ""), 1200)
             if not content:
                 continue
             provenance = provenance_map.get(record.id, {})
             item = {
-                "id": _clean(record.id, 120),
+                "id": rec_id,
                 "content": content,
                 "occurred_at": _clean(record.occurred_at or record.created_at, 40),
                 "source": "memory_companion",
@@ -1051,14 +1107,20 @@ class CompanionMemoryLinkage:
             if used + item_size > max_chars:
                 continue
             used += item_size
+            seen_item_ids.add(rec_id)
             items.append(item)
         if bundle_eval.handled:
             return {
                 "items": items,
+                "open_loops": open_loop_payloads,
                 "recall_need": bundle_eval.recall_need,
                 "source": bundle_eval.source,
             }
-        return {"items": items}
+        return {"items": items, "open_loops": open_loop_payloads}
+
+    async def update_open_loop_lifecycle(self, request: Any) -> dict[str, Any]:
+        """Apply a scoped open-loop lifecycle action (fulfilled/soft_miss/cancelled/retired/superseded)."""
+        return await execute_linkage_open_loop_lifecycle(self, request)
 
     async def _write(self, request: Any) -> str:
         """承接 private_companion V2 后台写入（生活片段 / 主动消息 / 共同体验）。
@@ -1069,14 +1131,17 @@ class CompanionMemoryLinkage:
         config = getattr(self._service, "config", None)
         if config is None or not config.bool("private_companion_bridge.enabled", True):
             return ""
+        payload = request if isinstance(request, Mapping) else {}
+        kind = _clean(payload.get("kind"), 60).lower()
+        if kind in {"open_loop_lifecycle", "open_loop_action"}:
+            res = await self.update_open_loop_lifecycle(payload)
+            return _clean(res.get("memory_id"), 120) if res.get("ok") else ""
         bridge = getattr(self.plugin, "memory_companion", None)
         if bridge is None:
             return ""
-        payload = request if isinstance(request, Mapping) else {}
         content = _clean(payload.get("content"), 4000)
         if not content:
             return ""
-        kind = _clean(payload.get("kind"), 60).lower()
         memory_id = _clean(payload.get("memory_id"), 120)
         scope = _clean(payload.get("scope"), 40) or "unknown"
         session_id = _clean(payload.get("session_id"), 200)

@@ -4835,11 +4835,30 @@ class MemoryCompanionBridge:
         )
         return source
 
-    async def search_open_loops(self, *, session_id: str = "", limit: int = 3) -> list[dict[str, Any]]:
+    async def search_open_loops(
+        self,
+        *,
+        session_id: str = "",
+        limit: int = 3,
+        owner_bot_id: str = "",
+        persona_id: str = "",
+    ) -> list[dict[str, Any]]:
         """Search for unresolved open-loop / promise memories for proactive companionship."""
         if not self._active:
             return []
-        return await self._plugin.bridge_search_open_loops(session_id=session_id, limit=limit)
+        kw: dict[str, Any] = {
+            "session_id": session_id,
+            "limit": limit,
+            **({"owner_bot_id": owner_bot_id} if owner_bot_id else {}),
+            **({"persona_id": persona_id} if persona_id else {}),
+        }
+        return await self._plugin.bridge_search_open_loops(**kw)
+
+    async def update_open_loop_lifecycle(self, **kwargs: Any) -> dict[str, Any]:
+        """Apply a scoped open-loop lifecycle action (fulfilled/soft_miss/cancelled/retired/superseded)."""
+        if not self._active:
+            return {"ok": False, "code": "bridge_inactive"}
+        return await self._plugin.update_open_loop_lifecycle(**kwargs)
 
     def get_relationship_phase(
         self,
