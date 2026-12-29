@@ -2994,7 +2994,7 @@ async function openMemory(memoryId) {
 }
 
 let cinema3DBundlePromise = null;
-const CINEMA_3D_BUNDLE_VERSION = "2.7.0-r310";
+const CINEMA_3D_BUNDLE_VERSION = "2.7.0-r311";
 
 function buildCinema3DBundleUrl() {
   const relPath = "./assets/cinema-3d.bundle.js";

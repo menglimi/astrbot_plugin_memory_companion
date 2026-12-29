@@ -18473,6 +18473,16 @@ class MemoryStore(SummaryBatchStore):
                 allow_shared_seed=False,
             ):
                 continue
+            # 群公开图片进入私聊只能给同一发言人看；不能把别人的群图片当成
+            # “私聊可见群公共记忆”泄漏给另一个私聊用户。
+            if (
+                env.is_private
+                and clean_text(row["scope"], 40).lower() == "group"
+                and clean_text(row["visibility"], 40).lower() == "group_public"
+            ):
+                row_user = clean_text(row["user_id"], 160)
+                if not row_user or row_user != clean_text(env.user_id, 160):
+                    continue
             links = json_loads(row["linked_memory_ids_json"], [])
             if not isinstance(links, list):
                 links = []

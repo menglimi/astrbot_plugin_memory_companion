@@ -230,10 +230,10 @@
     html { color-scheme: dark; background: #0b0d12; }
     html[data-theme="light"] { color-scheme: light; background: #f6f7fa; }
     button { background: transparent; border: 0; color: inherit; }
-    .intro { position: fixed; inset: 0; z-index: 200; background: #0b0d12; overflow: hidden; animation: mc-intro-veil 2s ease forwards; }
+    .intro { position: fixed; inset: 0; z-index: 200; display: grid; place-items: center; pointer-events: none; background: #0b0d12; overflow: hidden; animation: intro-veil 2s ease forwards; }
     html[data-theme="light"] .intro { background: #f6f7fa; }
     .intro-inner { opacity: 0; animation: mc-intro-inner 2s ease forwards; }
-    @keyframes mc-intro-veil { 0%, 70% { opacity: 1; visibility: visible; } 92% { opacity: 0; } 100% { opacity: 0; visibility: hidden; } }
+    @keyframes intro-veil { 0%, 70% { opacity: 1; visibility: visible; } 92% { opacity: 0; } 100% { opacity: 0; visibility: hidden; } }
     @keyframes mc-intro-inner { 0% { opacity: 0; } 12%, 80% { opacity: 1; } 100% { opacity: 0; } }
     html[data-mc-brand-icon="loading"] .rail-brand .brand-mark,
     html[data-mc-brand-icon="custom"] .rail-brand .brand-mark { position: relative; background: var(--surface-2, #151923); box-shadow: none; }
@@ -241,10 +241,10 @@
     html[data-mc-brand-icon="custom"] .rail-brand .brand-mark::after { opacity: 0; }
     html[data-mc-brand-icon="custom"] .rail-brand .brand-mark { background-image: var(--mc-brand-icon-boot-img, none); background-size: cover; background-position: center; background-repeat: no-repeat; }
   </style>
-  <link rel="stylesheet" href="./theme-tokens.css?v=2.7.0-r310" />
-  <link rel="stylesheet" href="./app.css?v=2.7.0-r310" />
-  <link rel="stylesheet" href="./acl.css?v=2.7.0-r310" />
-  <link rel="stylesheet" href="./brand-icon.css?v=2.7.0-r310" />
+  <link rel="stylesheet" href="./theme-tokens.css?v=2.7.0-r311" />
+  <link rel="stylesheet" href="./app.css?v=2.7.0-r311" />
+  <link rel="stylesheet" href="./acl.css?v=2.7.0-r311" />
+  <link rel="stylesheet" href="./brand-icon.css?v=2.7.0-r311" />
   <!-- 三维档案阵列与装配查看器模块已改为在 app.js 中按需懒加载：
        标准模式首屏零加载，仅在进入终端三维场景或打开装配视图时动态挂载。 -->
 </head>
@@ -328,45 +328,26 @@
   <div class="busy-layer" id="busyLayer" aria-hidden="true"><div class="busy-card"><span class="busy-ring"></span><b id="busyText">正在处理…</b></div></div><div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script>
     (() => {
-      const KEY = "memory_companion_intro_shown";
       const node = document.getElementById("intro");
-      const drop = () => { if (node && node.parentNode) node.parentNode.removeChild(node); };
-      try {
-        if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-          drop();
-          return;
-        }
-        const sessStore =
-          typeof sessionStorage !== "undefined"
-            ? sessionStorage
-            : (typeof window !== "undefined" && window ? window.sessionStorage : null);
-        if (!sessStore || typeof sessStore.getItem !== "function" || sessStore.getItem(KEY) === "1") {
-          drop();
-          return;
-        }
-        sessStore.setItem(KEY, "1");
-      } catch (_) {
-        drop();
-        return;
-      }
-      // 面板本体在幕布抬起时柔和现身（见 app.css 的 .intro-played .shell）。
-      // 这个 class 必须在动画开始前就加上，而且只在真的开播时加——
-      // 跳过开场的两种情况下面板必须立刻可用。
-      document.body.classList.add("intro-played");
       if (!node) return;
-      // 动画自己会收尾，这里只是把节点摘干净；两条兜底防的是标签页被冻结时
-      // animationend 不触发，节点就一直留在 DOM 里。
-      node.addEventListener("animationend", drop, { once: true });
+      const drop = () => { if (node && node.parentNode) node.parentNode.removeChild(node); };
+      // 每次整页加载都播放 2 秒开场。不能依赖浏览器会话存储：
+      // 面板嵌在 WebView / iframe 里时它可能抛 SecurityError，旧逻辑会直接摘掉幕布，
+      // 用户看到的就是“闪一下、没有动画”；同标签页刷新也会被旧标记跳过。
+      document.body.classList.add("intro-played");
+      node.addEventListener("animationend", (event) => {
+        if (event.target === node && event.animationName === "intro-veil") drop();
+      });
       window.setTimeout(drop, 4000);
     })();
   </script>
   <script src="/api/plugin/page/bridge-sdk.js"></script>
-  <script src="./search-engine.js?v=2.7.0-r310"></script>
-  <script src="./acl-view.js?v=2.7.0-r310"></script>
-  <script src="./auto-scroll.js?v=2.7.0-r310"></script>
-  <script src="./brand-icon.js?v=2.7.0-r310"></script>
-  <script src="./companion-tour.js?v=2.7.0-r310"></script>
-  <script src="./chat-import-uploader.js?v=2.7.0-r310"></script>
-  <script src="./app.js?v=2.7.0-r310"></script>
+  <script src="./search-engine.js?v=2.7.0-r311"></script>
+  <script src="./acl-view.js?v=2.7.0-r311"></script>
+  <script src="./auto-scroll.js?v=2.7.0-r311"></script>
+  <script src="./brand-icon.js?v=2.7.0-r311"></script>
+  <script src="./companion-tour.js?v=2.7.0-r311"></script>
+  <script src="./chat-import-uploader.js?v=2.7.0-r311"></script>
+  <script src="./app.js?v=2.7.0-r311"></script>
 </body>
 </html>

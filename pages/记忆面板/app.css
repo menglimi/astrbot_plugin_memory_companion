@@ -4423,10 +4423,9 @@ html[data-ui-mode="cinema"] .terminal-scene-wrap .cinema-scene,
   88%, 100% { opacity: 0.18; transform: scale(0.8); }
 }
 
-/* 用户要求减少动效时直接不播：遮罩一开始就是隐藏的，面板立刻可用 */
-@media (prefers-reduced-motion: reduce) {
-  .intro { display: none; }
-}
+/* 用户明确要求每次打开都看到完整 2 秒开场；不要再用
+   prefers-reduced-motion 把幕布直接 display:none，否则部分系统会表现为
+   “闪一下、完全没有动画”。 */
 /* ============================================================
    紧凑布局（使用 CSS 变量，避免高优先级选择器反杀移动端断点）
    简洁管理界面（data-ui-mode="standard"）整体偏松：22/30px 的内容边距、

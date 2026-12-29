@@ -10930,7 +10930,7 @@
       try {
         const search = typeof host.currentPageSearch === "function" ? host.currentPageSearch() : (location.search || "");
         const params = new URLSearchParams(search);
-        params.set("v", ATLAS_ASSET_VERSION || "2.7.0-r310");
+        params.set("v", ATLAS_ASSET_VERSION || "2.7.0-r311");
         const modUrl = new URL("./atlas-hulls-export.js?" + params.toString(), location.href).href;
         hullsExportLoadPromise = import(modUrl)
           .then((mod) => {
