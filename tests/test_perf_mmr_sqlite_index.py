@@ -481,18 +481,40 @@ class PerfMmrAndSqliteIndexTests(unittest.TestCase):
                     where = f"lifecycle != 'archived' AND {store._recallable_memory_sql()} AND (" + " OR ".join(clauses) + ")"
                     if not include_pending:
                         where += " AND review_status != 'pending'"
-                    order_by = "importance DESC, " + _memory_time_sql(include_updated=True) + " DESC"
+                    time_expr = _memory_time_sql(include_updated=True)
+                    explicit_prefix = ""
+                    order_params: list[object] = []
                     if subject_person_id and identity_assurance == "explicit_linked":
-                        order_by = (
+                        explicit_prefix = (
                             "CASE WHEN subject_person_id=? AND identity_assurance='explicit_linked' "
-                            "THEN 0 ELSE 1 END, " + order_by
+                            "THEN 0 ELSE 1 END, "
                         )
-                        params.append(subject_person_id)
-                    rows = store._conn.execute(
-                        f"SELECT id FROM memories WHERE {where} ORDER BY {order_by} LIMIT ?",
-                        params + [limit],
+                        order_params.append(subject_person_id)
+                    recency_limit = max(0, int(limit) // 2)
+                    selected: list[str] = []
+                    seen: set[str] = set()
+                    if recency_limit > 0:
+                        rec_rows = store._conn.execute(
+                            f"SELECT id FROM memories WHERE {where} ORDER BY {explicit_prefix}{time_expr} DESC, importance DESC LIMIT ?",
+                            params + order_params + [recency_limit],
+                        ).fetchall()
+                        for r in rec_rows:
+                            rid = str(r["id"])
+                            if rid not in seen:
+                                seen.add(rid)
+                                selected.append(rid)
+                    imp_rows = store._conn.execute(
+                        f"SELECT id FROM memories WHERE {where} ORDER BY {explicit_prefix}importance DESC, {time_expr} DESC LIMIT ?",
+                        params + order_params + [limit],
                     ).fetchall()
-                    return [str(r["id"]) for r in rows]
+                    for r in imp_rows:
+                        if len(selected) >= limit:
+                            break
+                        rid = str(r["id"])
+                        if rid not in seen:
+                            seen.add(rid)
+                            selected.append(rid)
+                    return selected[:limit]
 
                 cases = [
                     ("private", "qq:FriendMessage:u_main", "u_main", "", 10, False, "", ""),

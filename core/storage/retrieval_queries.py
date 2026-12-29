@@ -428,9 +428,8 @@ def _fts_match_query(
 ) -> str:
     get_variants = variants_fn or _fts_term_variants
     build_clause = clause_fn or _fts_clause_from_tokens
-    clauses: list[str] = []
-    seen_clauses: set[str] = set()
-    total_tokens = 0
+    multi_items: list[tuple[str, list[str]]] = []
+    single_han_tokens: list[str] = []
     for term in terms or []:
         text = clean_text(term, 80).lower()
         if not text:
@@ -438,18 +437,51 @@ def _fts_match_query(
         tokens = get_variants(text)
         if not tokens:
             continue
-        if total_tokens + len(tokens) > FTS_MATCH_MAX_TOKENS:
-            remaining = FTS_MATCH_MAX_TOKENS - total_tokens
+        if len(tokens) == 1 and len(tokens[0]) == 1 and 0x4E00 <= ord(tokens[0][0]) <= 0x9FFF:
+            if tokens[0] not in single_han_tokens and len(single_han_tokens) < 4:
+                single_han_tokens.append(tokens[0])
+            continue
+        multi_items.append((text, tokens))
+
+    reserved_single = len(single_han_tokens)
+    max_multi_clauses = max(1, FTS_MATCH_MAX_CLAUSES - reserved_single)
+    max_multi_tokens = max(1, FTS_MATCH_MAX_TOKENS - reserved_single * 2)
+    multi_clauses: list[str] = []
+    seen_clauses: set[str] = set()
+    total_tokens = 0
+    first_cjk_anchor = ""
+    first_any_anchor = ""
+    for text, tokens in multi_items:
+        if total_tokens + len(tokens) > max_multi_tokens:
+            remaining = max_multi_tokens - total_tokens
             if remaining <= 0:
                 break
             tokens = tokens[:remaining]
         clause = build_clause(tokens)
         if clause and clause not in seen_clauses:
             seen_clauses.add(clause)
-            clauses.append(clause)
+            multi_clauses.append(clause)
             total_tokens += len(tokens)
-        if len(clauses) >= FTS_MATCH_MAX_CLAUSES or total_tokens >= FTS_MATCH_MAX_TOKENS:
+            if not first_any_anchor:
+                first_any_anchor = clause
+            if not first_cjk_anchor and any(0x4E00 <= ord(ch) <= 0x9FFF for ch in text):
+                first_cjk_anchor = clause
+        if len(multi_clauses) >= max_multi_clauses or total_tokens >= max_multi_tokens:
             break
+    clauses = list(multi_clauses)
+    if single_han_tokens:
+        anchor = first_cjk_anchor or first_any_anchor
+        for tok in single_han_tokens:
+            tok_clause = build_clause([tok])
+            if not tok_clause:
+                continue
+            # When multi-char terms are present, pair single-Han tokens with
+            # the primary anchor clause so they boost corroborating rows in
+            # FTS5 BM25 without flooding top-K with unrelated single-char hits.
+            combined = f"({anchor} AND {tok_clause})" if anchor else tok_clause
+            if combined not in seen_clauses and len(clauses) < FTS_MATCH_MAX_CLAUSES:
+                seen_clauses.add(combined)
+                clauses.append(combined)
     return " OR ".join(clauses)
 
 

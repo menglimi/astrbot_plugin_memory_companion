@@ -11,6 +11,89 @@ from .identity import maybe_await
 from .latency import await_with_timeout, exclude_model_call_wait
 from .models import clean_text
 
+_REPLY_LABEL_RE = re.compile(r"(?:直接被引用|第\d+层引用)\s*[:：]\s*")
+_REPLY_WRAPPER_RE = re.compile(r"\[引用链上下文\]\s*")
+_REPLY_SPLIT_RE = re.compile(r"(?:\[引用链上下文\]\s*)?(?:直接被引用|第\d+层引用)\s*[:：]\s*")
+_URL_RE = re.compile(r"(?:https?|ftp|file)://\S+|www\.\S+", re.I)
+_KEY_EQ_RE = re.compile(r"\b[a-zA-Z_][a-zA-Z0-9_]{1,28}\s*=\s*['\"]?[^\s'\"]+")
+_HTTP_STATUS_RE = re.compile(
+    r"\b(?:HTTP(?:/\d(?:\.\d)?)?\s*)?(?:status(?:\s*code)?\s*[:=]?\s*)[45]\d{2}\b"
+    r"|\bHTTP(?:/\d(?:\.\d)?)?\s+[45]\d{2}\b",
+    re.I,
+)
+_STACK_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:\\[^\s]+|/(?:usr|var|tmp|home|etc|opt|app|lib|srv)/\S+"
+    r"|\.py[\"']?,\s*line\s+\d+|at\s+[A-Za-z0-9_.$]+\([^)]*:\d+\))"
+)
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_TECH_SYMBOL_RE = re.compile(r"[:=/{}\[\]()<>\\|'\"_@&?%$#~^*+]")
+
+
+def strip_reply_chain_labels(text: Any, *, max_chars: int = 1400) -> str:
+    """Remove synthetic reply-chain protocol prefixes such as ``直接被引用:``."""
+    cleaned = clean_text(text, max_chars)
+    if not cleaned:
+        return ""
+    cleaned = _REPLY_WRAPPER_RE.sub(" ", cleaned)
+    cleaned = _REPLY_LABEL_RE.sub(" ", cleaned)
+    return clean_text(cleaned, max_chars)
+
+
+def split_primary_and_reply_text(
+    text: Any,
+    *,
+    primary_max_chars: int = 1200,
+    reply_max_chars: int = 520,
+) -> tuple[str, str]:
+    """Separate a user's primary utterance from inline reply-chain quote suffixes."""
+    cleaned = clean_text(text, primary_max_chars + reply_max_chars)
+    if not cleaned:
+        return "", ""
+    match = _REPLY_SPLIT_RE.search(cleaned)
+    if match is None:
+        return clean_text(cleaned, primary_max_chars), ""
+    primary = clean_text(cleaned[: match.start()], primary_max_chars)
+    reply_part = strip_reply_chain_labels(cleaned[match.end() :], max_chars=reply_max_chars)
+    return primary, reply_part
+
+
+def is_diagnostic_quote(text: Any) -> bool:
+    """Structurally detect URL/HTTP-error/stack-trace/code quotes without error wordlists."""
+    cleaned = strip_reply_chain_labels(text, max_chars=800)
+    if not cleaned:
+        return True
+    compact = re.sub(r"\s+", "", cleaned)
+    if not compact:
+        return True
+    total_len = len(compact)
+    cjk_count = len(_CJK_CHAR_RE.findall(compact))
+    cjk_ratio = cjk_count / max(1, total_len)
+
+    has_url = bool(_URL_RE.search(cleaned))
+    key_eq_hits = len(_KEY_EQ_RE.findall(cleaned))
+    has_http_status = bool(_HTTP_STATUS_RE.search(cleaned))
+    has_stack_path = bool(_STACK_PATH_RE.search(cleaned))
+    tech_symbols = len(_TECH_SYMBOL_RE.findall(compact))
+    tech_ratio = tech_symbols / max(1, total_len)
+
+    if has_stack_path and cjk_ratio < 0.25:
+        return True
+    if has_http_status and cjk_ratio < 0.20:
+        return True
+    if key_eq_hits >= 2 and cjk_ratio < 0.20:
+        return True
+    if has_url:
+        stripped = _KEY_EQ_RE.sub(" ", _URL_RE.sub(" ", cleaned))
+        stripped_cjk = len(_CJK_CHAR_RE.findall(stripped))
+        stripped_words = re.findall(r"[A-Za-z0-9]{2,}|[\u4e00-\u9fff]{2,}", stripped)
+        if stripped_cjk < 4 and (len(stripped_words) <= 2 or key_eq_hits >= 1 or has_http_status or tech_ratio >= 0.12):
+            return True
+    if key_eq_hits >= 1 and cjk_ratio < 0.10 and (tech_ratio >= 0.10 or total_len >= 40):
+        return True
+    if total_len >= 24 and cjk_ratio < 0.15 and tech_ratio >= 0.22:
+        return True
+    return False
+
 
 class ReplyChainResolver:
     """Resolve quoted-message chains without depending on another plugin."""
@@ -80,8 +163,42 @@ class ReplyChainResolver:
             parts.append(f"{label}: {text}")
         return clean_text("；".join(parts), max_chars)
 
+    def format_clean_context(
+        self,
+        chain: list[dict[str, Any]],
+        *,
+        max_chars: int = 520,
+        exclude_diagnostic: bool = False,
+    ) -> str:
+        """Return label-free quoted texts from ``chain`` for structured retrieval context."""
+        if not chain:
+            return ""
+        parts: list[str] = []
+        for row in chain[:3]:
+            text = strip_reply_chain_labels(row.get("text"), max_chars=220)
+            if not text:
+                continue
+            if exclude_diagnostic and is_diagnostic_quote(text):
+                continue
+            if text not in parts:
+                parts.append(text)
+        return clean_text("；".join(parts), max_chars)
+
     def cached_context_for_event(self, event: Any, *, max_chars: int = 640) -> str:
         return self.format_for_query(self._cached_chain(event), max_chars=max_chars)
+
+    def clean_context_for_event(
+        self,
+        event: Any,
+        *,
+        max_chars: int = 520,
+        exclude_diagnostic: bool = False,
+    ) -> str:
+        return self.format_clean_context(
+            self._cached_chain(event),
+            max_chars=max_chars,
+            exclude_diagnostic=exclude_diagnostic,
+        )
 
     def cached_chain_for_event(self, event: Any) -> list[dict[str, Any]]:
         return list(self._cached_chain(event))
