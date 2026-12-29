@@ -103,7 +103,15 @@ from .portrait import (
     escalate_memory_sensitivity,
     escalate_portrait_sensitivity,
 )
-from .companion_identity import COMPANION_PLUGIN, qq_chat_identity
+from .companion_identity import (
+    COMPANION_PLUGIN,
+    KNOWN_ADAPTER_PLATFORMS,
+    CompanionIdentityResolution,
+    parse_chat_umo_prefix,
+    qq_chat_identity,
+    resolve_companion_identity_fields,
+    resolve_companion_record_identity,
+)
 from .profile_quality import normalize_profile_value, profile_quality_decision
 from .portrait_namespace import portrait_scope_kind, portrait_scope_persona
 from .sensitive_data import redact_sensitive_text, redact_sensitive_value
@@ -999,6 +1007,9 @@ class MemoryStore(SummaryBatchStore):
         self._read_pool_cond = threading.Condition()
         self._buckets_cache_lock = threading.Lock()
         self._buckets_cache: dict[tuple[str, bool, bool], list[dict[str, Any]]] = {}
+        self._companion_identity_cache_lock = threading.Lock()
+        self._companion_instance_platforms: dict[tuple[str, str], set[str]] = {}
+        self._companion_resolved_cache: dict[tuple[str, ...], tuple[str, str]] = {}
         # 近期时间线单独使用连接，避免与候选读取共用同一把线程锁。
         self._timeline_read_conn: sqlite3.Connection | None = None
         self._timeline_read_lock = threading.RLock()
@@ -18788,6 +18799,12 @@ class MemoryStore(SummaryBatchStore):
                 # the uncommitted random ID as a successful capture receipt.
                 if cur.rowcount == 0:
                     return ""
+        if (
+            event_type == "user_message"
+            and not clean_text(metadata.get("source_plugin"), 100)
+            and not clean_text(metadata.get("import_batch_id"), 120)
+        ):
+            self._record_native_chat_timeline_observation(session_id, owner_bot_id, metadata)
         return row_id
 
     async def add_historical_timeline_events(self, rows: list[dict[str, Any]]) -> dict[str, str]:
@@ -31346,6 +31363,187 @@ class MemoryStore(SummaryBatchStore):
             if prior and source in {prior["owner_bot_id"], prior["original_bot_id"]}:
                 return prior["owner_bot_id"], prior["platform"]
             return qq_chat_identity(conn, record.session_id, source)
+
+    def _record_native_chat_timeline_observation(
+        self,
+        session_id: str,
+        owner_bot_id: str,
+        metadata: Mapping[str, Any],
+    ) -> None:
+        inst = parse_chat_umo_prefix(session_id)
+        if not inst:
+            return
+        row_owners = {
+            cleaned
+            for value in (
+                owner_bot_id,
+                metadata.get("bot_id"),
+                metadata.get("owner_bot_id"),
+            )
+            if (cleaned := clean_text(value, 120))
+        }
+        plat = clean_text(metadata.get("platform"), 80)
+        with self._companion_identity_cache_lock:
+            stale_keys = [
+                key
+                for key in self._companion_resolved_cache
+                if (key[0] == "inst" and key[1] == inst)
+                or (key[0] == "chat" and key[1] == session_id)
+            ]
+            for key in stale_keys:
+                self._companion_resolved_cache.pop(key, None)
+            if len(row_owners) == 1 and plat and plat.casefold() in KNOWN_ADAPTER_PLATFORMS:
+                owner = next(iter(row_owners))
+                if (
+                    len(self._companion_instance_platforms) >= 512
+                    and (inst, owner) not in self._companion_instance_platforms
+                ):
+                    self._companion_instance_platforms.clear()
+                self._companion_instance_platforms.setdefault((inst, owner), set()).add(plat)
+
+    def _merge_companion_identity_cache(self, lookup_cache: Mapping[tuple[Any, ...], Any]) -> None:
+        if not lookup_cache:
+            return
+        with self._companion_identity_cache_lock:
+            if len(self._companion_resolved_cache) >= 512:
+                self._companion_resolved_cache.clear()
+            for key, value in lookup_cache.items():
+                if not isinstance(key, tuple) or not key or key[0] not in {"inst", "chat"}:
+                    continue
+                if isinstance(value, tuple) and len(value) == 2:
+                    self._companion_resolved_cache[tuple(str(part) for part in key)] = (
+                        str(value[0]),
+                        str(value[1]),
+                    )
+
+    def invalidate_companion_identity_cache(self) -> None:
+        """Clear in-memory companion chat identity caches after clinic repairs."""
+        with self._companion_identity_cache_lock:
+            self._companion_resolved_cache.clear()
+            self._companion_instance_platforms.clear()
+
+    def lookup_cached_companion_platform(self, instance: str, target_owner: str) -> str:
+        """Pure in-memory lookup of a known adapter platform for ``(instance, target_owner)``."""
+        inst = clean_text(instance, 120)
+        owner = clean_text(target_owner, 120)
+        if not inst or not owner:
+            return ""
+        with self._companion_identity_cache_lock:
+            cached = self._companion_resolved_cache.get(("inst", inst, "", owner))
+            if cached and cached[0] == owner and cached[1]:
+                return cached[1]
+            observed = self._companion_instance_platforms.get((inst, owner))
+            if observed and len(observed) == 1:
+                return next(iter(observed))
+        return ""
+
+    def lookup_cached_chat_window_identity(
+        self,
+        session_id: str,
+        scope: str,
+        source: str,
+        *,
+        expected_user_id: str = "",
+    ) -> tuple[str, str]:
+        """Pure in-memory lookup of a DB-verified chat window identity."""
+        key = (
+            "chat",
+            clean_text(session_id, 240),
+            clean_text(scope, 40).lower(),
+            clean_text(source, 120),
+            clean_text(expected_user_id, 160),
+        )
+        with self._companion_identity_cache_lock:
+            return self._companion_resolved_cache.get(key, ("", ""))
+
+    async def resolve_companion_identity(
+        self,
+        record: MemoryRecord,
+        aliases: Mapping[str, Any] | None = None,
+        *,
+        check_prior: bool = True,
+    ) -> CompanionIdentityResolution | None:
+        return await self._run_recoverable_database_operation(
+            self._resolve_companion_identity_sync,
+            record,
+            aliases,
+            check_prior,
+        )
+
+    def _resolve_companion_identity_sync(
+        self,
+        record: MemoryRecord,
+        aliases: Mapping[str, Any] | None,
+        check_prior: bool,
+    ) -> CompanionIdentityResolution | None:
+        lookup_cache: dict[tuple[Any, ...], Any] = {}
+        with self._read_conn_sync() as conn:
+            res = resolve_companion_record_identity(
+                conn,
+                record,
+                aliases,
+                check_prior=check_prior,
+                cache=lookup_cache,
+            )
+        self._merge_companion_identity_cache(lookup_cache)
+        return res
+
+    async def resolve_companion_turn_identity(
+        self,
+        *,
+        session_id: str,
+        scope: str,
+        platform: str,
+        metadata: Mapping[str, Any],
+        owners: Iterable[str],
+        source_plugin: str,
+        aliases: Mapping[str, Any] | None = None,
+        group_id: str = "",
+        expected_user_id: str = "",
+    ) -> CompanionIdentityResolution | None:
+        return await self._run_recoverable_database_operation(
+            self._resolve_companion_turn_identity_sync,
+            session_id,
+            scope,
+            platform,
+            metadata,
+            tuple(owners),
+            source_plugin,
+            aliases,
+            group_id,
+            expected_user_id,
+        )
+
+    def _resolve_companion_turn_identity_sync(
+        self,
+        session_id: str,
+        scope: str,
+        platform: str,
+        metadata: Mapping[str, Any],
+        owners: tuple[str, ...],
+        source_plugin: str,
+        aliases: Mapping[str, Any] | None,
+        group_id: str,
+        expected_user_id: str,
+    ) -> CompanionIdentityResolution | None:
+        lookup_cache: dict[tuple[Any, ...], Any] = {}
+        with self._read_conn_sync() as conn:
+            res = resolve_companion_identity_fields(
+                conn,
+                session_id=session_id,
+                scope=scope,
+                platform=platform,
+                metadata=metadata,
+                owners=owners,
+                source_plugin=source_plugin,
+                aliases=aliases,
+                group_id=group_id,
+                expected_user_id=expected_user_id,
+                check_prior=False,
+                cache=lookup_cache,
+            )
+        self._merge_companion_identity_cache(lookup_cache)
+        return res
 
     async def owner_bot_counts(self) -> dict[str, int]:
         return await self._run_recoverable_database_operation(self._owner_bot_counts_sync)

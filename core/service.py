@@ -81,8 +81,8 @@ from .bot_personal_dto import (
     sanitize_bot_personal_value,
 )
 from .companion_identity import (
+    COMPANION_ALIAS_SOURCE_PLUGINS,
     COMPANION_PLUGIN,
-    qq_companion_source,
     set_companion_owner,
 )
 from .profile_api import build_profile_result
@@ -6682,30 +6682,109 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not text:
             return ""
         normalized_role = clean_text(role, 40).lower()
+        normalized_session_id = clean_text(session_id, 200)
+        normalized_scope = clean_text(scope, 40)
+        event_metadata = dict(metadata or {})
+        resolved_platform = clean_text(platform or event_metadata.get("platform"), 80)
+        if source:
+            event_metadata.setdefault("source", clean_text(source, 80))
+
+        turn_placeholders = {"", "self", "bot", "bot_self", "unknown", "role", "none", "null"}
+        plat_norm = resolved_platform.casefold()
+
+        def _clean_turn_bot(val: Any) -> str:
+            tok = clean_text(val, 120)
+            if tok and tok.casefold() not in turn_placeholders and (
+                tok.casefold() != plat_norm or plat_norm == "webchat"
+            ):
+                return tok
+            return ""
+
+        explicit_runtime_self_id = _clean_turn_bot(event_metadata.get("runtime_self_id"))
+        if explicit_runtime_self_id:
+            prev_bot = clean_text(event_metadata.get("bot_id"), 120)
+            if prev_bot.startswith("bot-") and prev_bot != explicit_runtime_self_id:
+                event_metadata.setdefault("companion_original_bot_id", prev_bot)
+            event_metadata["bot_id"] = explicit_runtime_self_id
+            event_metadata["owner_bot_id"] = explicit_runtime_self_id
+        else:
+            clean_owner = (
+                _clean_turn_bot(event_metadata.get("owner_bot_id"))
+                or _clean_turn_bot(event_metadata.get("bot_id"))
+            )
+            if clean_owner:
+                if not _clean_turn_bot(event_metadata.get("owner_bot_id")):
+                    event_metadata["owner_bot_id"] = clean_owner
+                if not _clean_turn_bot(event_metadata.get("bot_id")):
+                    event_metadata["bot_id"] = clean_owner
+
+        turn_source_plugin = clean_text(
+            event_metadata.get("source_plugin") or source, 100
+        ) or "external"
+        if turn_source_plugin in COMPANION_ALIAS_SOURCE_PLUGINS:
+            turn_owners = [
+                tok
+                for tok in (
+                    clean_text(event_metadata.get("bot_id"), 120),
+                    clean_text(event_metadata.get("owner_bot_id"), 120),
+                )
+                if tok
+            ]
+            if turn_owners:
+                resolve_fn = getattr(
+                    getattr(self, "store", None),
+                    "resolve_companion_turn_identity",
+                    None,
+                )
+                if callable(resolve_fn):
+                    cfg = getattr(self, "config", None)
+                    cfg_str = getattr(cfg, "str", None)
+                    aliases = (
+                        json_loads(cfg_str("identity.companion_bot_aliases", "{}"), {})
+                        if callable(cfg_str)
+                        else {}
+                    )
+                    res = await resolve_fn(
+                        session_id=normalized_session_id,
+                        scope=normalized_scope,
+                        platform=resolved_platform,
+                        metadata=event_metadata,
+                        owners=turn_owners,
+                        source_plugin=turn_source_plugin,
+                        aliases=aliases if isinstance(aliases, dict) else {},
+                        group_id=clean_text(group_id, 120),
+                        expected_user_id=clean_text(user_id, 120),
+                    )
+                    if res is not None:
+                        if res.source and res.source != res.target:
+                            event_metadata["companion_original_bot_id"] = res.source
+                        event_metadata["bot_id"] = res.target
+                        event_metadata["owner_bot_id"] = res.target
+                        if res.platform_instance_id:
+                            event_metadata.setdefault("platform_instance_id", res.platform_instance_id)
+                        if res.platform:
+                            resolved_platform = res.platform
+                            event_metadata["platform"] = res.platform
+
         if normalized_role in {"assistant", "bot", "self"}:
             event_type = "bot_response"
-            bridge_ctx = SessionContext(bot_id=clean_text((metadata or {}).get("bot_id"), 120))
+            bridge_ctx = SessionContext(bot_id=clean_text(event_metadata.get("bot_id"), 120))
             subject_id = self._bot_subject_id(bridge_ctx)
             object_id = clean_text(group_id or user_id or session_id, 120)
         else:
             event_type = "user_message"
             subject_id = clean_text(user_id, 120)
             object_id = clean_text(group_id if scope == "group" else user_id, 120)
-        event_metadata = dict(metadata or {})
-        if source:
-            event_metadata.setdefault("source", clean_text(source, 80))
         if event_type == "bot_response":
             event_metadata.setdefault("owner_bot_id", subject_id)
         if user_name:
             event_metadata.setdefault("sender_name", clean_text(user_name, 120))
         if message_id:
             event_metadata.setdefault("message_id", clean_text(message_id, 120))
-        normalized_session_id = clean_text(session_id, 200)
-        normalized_scope = clean_text(scope, 40)
         scope_ctx = SessionContext(
             session_id=normalized_session_id,
             scope=normalized_scope,
-            platform=clean_text(platform, 40),
+            platform=clean_text(resolved_platform, 80),
             user_id=clean_text(user_id, 120),
             user_name=clean_text(user_name, 120),
             group_id=clean_text(group_id, 120),
@@ -6736,7 +6815,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             summary_ctx = SessionContext(
                 session_id=normalized_session_id,
                 scope=normalized_scope,
-                platform=clean_text(platform, 40),
+                platform=clean_text(resolved_platform, 80),
                 user_id=clean_text(user_id, 120),
                 user_name=clean_text(user_name, 120),
                 group_id=clean_text(group_id, 120),
@@ -6752,48 +6831,49 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             self._schedule_source_semantic_maintenance(scope_ctx, event_id)
         return event_id
 
-    async def _apply_companion_bot_alias(self, record: MemoryRecord) -> str | None:
-        """Resolve V2 ownership and return the verified UMO instance if it differs from platform."""
-        if record.source_plugin != COMPANION_PLUGIN:
-            return
-        aliases = json_loads(self.config.str("identity.companion_bot_aliases", "{}"), {})
-        instance = record.session_id.partition(":")[0] if ":" in record.session_id else record.platform
-        mapping = aliases.get(instance) if instance and isinstance(aliases, dict) else None
-        mapping = mapping if isinstance(mapping, dict) else {}
-        source = qq_companion_source(record)
-        if source:
-            owner, platform = await self.store.qq_companion_identity(record, source)
-            if owner and mapping.get(source, owner) == owner and record.platform in {instance, platform}:
-                if owner != source:
-                    set_companion_owner(record, source, owner, platform=platform)
-                    return instance
-                return
-        if not mapping:
-            return
-
-        metadata = record.metadata
-        owners = {
-            clean_text(record.owner_bot_id, 120),
-            clean_text(record.subject.id, 120) if record.subject.kind == "bot" else "",
-            clean_text(metadata.get("bot_id"), 120),
-            clean_text(metadata.get("owner_bot_id"), 120),
-        }
-        sources = [key for key in owners if key.startswith("bot-") and key in mapping]
-        if len(sources) != 1:
-            return
-        source = sources[0]
-        target = mapping[source]
-        if not isinstance(target, str) or not target.strip() or len(target) > 120:
-            return
-        target = target.strip()
-        placeholders = {"", "self", "unknown", "bot", "bot_self", "none", "null", "astrbot"}
-        if target.casefold() in placeholders or target == source:
-            return
-        # A V2 push may also carry the instance name as its account ID.
-        recognized = {source, target, instance}
-        if any(owner not in recognized and owner.casefold() not in placeholders for owner in owners):
-            return
-        set_companion_owner(record, source, target)
+    async def _apply_companion_bot_alias(
+        self,
+        record: MemoryRecord,
+        *,
+        preserve_empty_platform: bool = False,
+    ) -> str | None:
+        """Resolve companion ownership & canonical platform via the shared companion identity resolver."""
+        if record.source_plugin not in COMPANION_ALIAS_SOURCE_PLUGINS:
+            return None
+        resolve_fn = getattr(
+            getattr(self, "store", None),
+            "resolve_companion_identity",
+            None,
+        )
+        if not callable(resolve_fn):
+            return None
+        cfg = getattr(self, "config", None)
+        cfg_str = getattr(cfg, "str", None)
+        aliases = (
+            json_loads(cfg_str("identity.companion_bot_aliases", "{}"), {})
+            if callable(cfg_str)
+            else {}
+        )
+        res = await resolve_fn(
+            record,
+            aliases if isinstance(aliases, dict) else {},
+            check_prior=True,
+        )
+        if res is None:
+            return None
+        target_platform = (
+            ""
+            if (preserve_empty_platform and not clean_text(record.platform, 80))
+            else res.platform
+        )
+        set_companion_owner(
+            record,
+            res.source,
+            res.target,
+            platform=target_platform,
+            platform_instance_id=res.platform_instance_id,
+        )
+        return res.routing_platform or None
 
     async def record_external_event(self, **kwargs: Any) -> str:
         if not self.config.bool("private_companion_bridge.accept_external_records", True):
@@ -6857,8 +6937,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 "memory_id": memory_id,
                 "source_plugin": record.source_plugin,
             }
-            if routing_platform:
+            if rec_meta.get("companion_original_bot_id"):
                 timeline_meta["companion_original_bot_id"] = rec_meta["companion_original_bot_id"]
+            if rec_meta.get("platform_instance_id"):
+                timeline_meta["platform_instance_id"] = rec_meta["platform_instance_id"]
             bot_display_name = clean_text(
                 (record.subject.name if record.subject.kind == "bot" else "")
                 or rec_meta.get("bot_name")
@@ -7074,6 +7156,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             occurred_at=normalized_occurred_at,
         )
         record.id = stable_memory_id
+        await self._apply_companion_bot_alias(record, preserve_empty_platform=True)
         self.importance.calibrate(record, source="external_memory")
         stored_id = await self.store.insert_memory(record)
         self._schedule_memory_embedding(stored_id, record)

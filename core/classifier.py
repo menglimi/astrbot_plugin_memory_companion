@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import re
 from typing import Any
 
@@ -222,20 +223,49 @@ class MemoryClassifier:
         platform_clean = clean_text(platform, 80)
         platform_norm = platform_clean.casefold()
         bot_placeholders = {"", "self", "bot", "bot_self", "unknown", "none", "null"}
-        owner_bot_id = ""
-        for candidate in (
-            resolved_subject.id if resolved_subject.kind == "bot" else "",
-            meta.get("owner_bot_id"),
-            meta.get("bot_id"),
-        ):
-            cleaned = clean_text(candidate, 120)
+
+        def _valid_bot_token(raw: Any) -> str:
+            cleaned = clean_text(raw, 120)
             if cleaned and cleaned.casefold() not in bot_placeholders and (
                 cleaned.casefold() != platform_norm or platform_norm == "webchat"
             ):
-                owner_bot_id = cleaned
-                break
-        if owner_bot_id and not clean_text(meta.get("owner_bot_id"), 120):
-            meta["owner_bot_id"] = owner_bot_id
+                return cleaned
+            return ""
+
+        explicit_runtime_self_id = _valid_bot_token(meta.get("runtime_self_id"))
+        owner_bot_id = explicit_runtime_self_id
+        if not owner_bot_id:
+            for candidate in (
+                resolved_subject.id if resolved_subject.kind == "bot" else "",
+                meta.get("owner_bot_id"),
+                meta.get("bot_id"),
+            ):
+                cleaned = _valid_bot_token(candidate)
+                if cleaned:
+                    owner_bot_id = cleaned
+                    break
+        if owner_bot_id:
+            if explicit_runtime_self_id:
+                prev_candidates = [
+                    clean_text(meta.get("bot_id"), 120),
+                    clean_text(meta.get("owner_bot_id"), 120),
+                    clean_text(resolved_subject.id, 120) if resolved_subject.kind == "bot" else "",
+                ]
+                prev_bot = next(
+                    (tok for tok in prev_candidates if tok.startswith("bot-") and tok != owner_bot_id),
+                    "",
+                )
+                if prev_bot:
+                    meta.setdefault("companion_original_bot_id", prev_bot)
+                meta["owner_bot_id"] = owner_bot_id
+                meta["bot_id"] = owner_bot_id
+                if resolved_subject.kind == "bot":
+                    resolved_subject = replace(resolved_subject, id=owner_bot_id)
+            else:
+                if not _valid_bot_token(meta.get("owner_bot_id")):
+                    meta["owner_bot_id"] = owner_bot_id
+                if resolved_subject.kind == "bot" and not _valid_bot_token(resolved_subject.id):
+                    resolved_subject = replace(resolved_subject, id=owner_bot_id)
         return MemoryRecord(
             memory_type=memory_type,
             subject=resolved_subject,

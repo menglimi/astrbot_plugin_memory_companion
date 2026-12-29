@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -19,6 +19,14 @@ from .capability_probe import (
     PROFILE_NAMES as C4_PROFILE_NAMES,
     build_capability_snapshot,
     detect_companion_plugin,
+)
+from .companion_identity import (
+    COMPANION_PLUGIN,
+    KNOWN_ADAPTER_PLATFORMS,
+    _aliases_mention_source,
+    parse_chat_umo_prefix,
+    resolve_companion_identity_fields,
+    resolve_companion_instance_candidates,
 )
 from .context_consumer import consume_context_projection
 from .evidence_sanitize import sanitize_evidence_display_text, sanitize_protocol_markup
@@ -66,10 +74,15 @@ def _clean_identity_token(value: Any, *, max_len: int = 120, platform: str = "")
         return ""
     return cleaned
 
+
+def _first_clean_identity_token(*values: Any, max_len: int = 120, platform: str = "") -> str:
+    for raw in values:
+        cleaned = _clean_identity_token(raw, max_len=max_len, platform=platform)
+        if cleaned:
+            return cleaned
+    return ""
+
 _SURFACE_MAP_COMPANION = "map_companion"
-_IDENTITY_PLACEHOLDERS = frozenset(
-    {"", "self", "bot", "bot_self", "unknown", "role", "none", "null"}
-)
 _DURABLE_GEO_EVENT_KINDS = frozenset(
     {"journey_milestone", "co_build_milestone", "milestone", "manual_pin"}
 )
@@ -113,19 +126,6 @@ _GEO_BRIDGE_METADATA_KEYS: tuple[str, ...] = (
 )
 _GEO_ACCESS_TOUCH_COOLDOWN_SECONDS = 60.0
 _GEO_ACCESS_TOUCH_CACHE_MAX = 512
-
-
-def _clean_identity_token(value: Any, *, max_len: int = 120, platform: str = "") -> str:
-    cleaned = clean_text(value, max_len)
-    if not cleaned:
-        return ""
-    lowered = cleaned.casefold()
-    if lowered in _IDENTITY_PLACEHOLDERS:
-        return ""
-    plat_lower = clean_text(platform, 80).casefold()
-    if plat_lower and lowered == plat_lower and not (plat_lower == "webchat" and lowered == "webchat"):
-        return ""
-    return cleaned
 
 
 def _normalize_geo_coords(raw: Any) -> list[float] | None:
@@ -335,6 +335,8 @@ class _EmotionProducerContext:
     scope: str
     session_id: str
     user_id: str
+    platform_instance_id: str = ""
+    original_bot_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,6 +350,8 @@ class _PrivateMemorySummaryContext:
     scope: str
     session_id: str
     user_id: str
+    platform_instance_id: str = ""
+    original_bot_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -363,6 +367,8 @@ class _EmotionDeliveryContext:
     scope: str
     session_id: str
     user_id: str
+    platform_instance_id: str = ""
+    original_bot_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -786,6 +792,7 @@ class MemoryCompanionBridge:
         )
         if normalized is None:
             return None
+        normalized = self._canonicalize_emotion_domain(normalized)
         return _PrivateMemorySummaryContext(self, capability, **normalized)
 
     def register_bot_personal_producer(self, producer: Any) -> Any | None:
@@ -816,6 +823,7 @@ class MemoryCompanionBridge:
         )
         if normalized is None:
             return None
+        normalized = self._canonicalize_emotion_domain(normalized)
         return _EmotionProducerContext(self, capability, **normalized)
 
     def create_emotion_delivery_context(
@@ -849,6 +857,7 @@ class MemoryCompanionBridge:
         )
         if normalized is None:
             return None
+        normalized = self._canonicalize_emotion_domain(normalized)
         return _EmotionDeliveryContext(
             self,
             capability,
@@ -1010,6 +1019,161 @@ class MemoryCompanionBridge:
             )
         )
 
+    def _companion_bot_aliases(self) -> dict[str, Any]:
+        config = getattr(self._plugin, "config", None)
+        getter = getattr(config, "str", None)
+        if not callable(getter):
+            return {}
+        try:
+            parsed = json_loads(getter("identity.companion_bot_aliases", "{}"), {})
+        except Exception:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    def _canonicalize_emotion_domain(self, normalized: dict[str, str]) -> dict[str, str]:
+        """Pure in-memory canonicalization for synchronous context factories.
+
+        Never executes synchronous SQLite I/O on the asyncio event loop:
+        explicit aliases are resolved purely in memory, and known-adapter
+        platforms / verified chat identities are consulted from the store's
+        in-memory cache. When cold, async emotion/summary boundaries perform
+        off-loop DB resolution via ``_resolve_emotion_context_async``.
+        """
+        bot_id = normalized["bot_id"]
+        plat = normalized["platform"]
+        session_id = normalized["session_id"]
+        scope = normalized["scope"]
+        user_id = normalized["user_id"]
+        aliases = self._companion_bot_aliases()
+        store = getattr(self._plugin, "store", None)
+        lookup_plat = getattr(store, "lookup_cached_companion_platform", None)
+        lookup_chat = getattr(store, "lookup_cached_chat_window_identity", None)
+        inst = parse_chat_umo_prefix(session_id) or plat
+
+        updated = dict(normalized)
+
+        if bot_id.startswith("bot-"):
+            res = (
+                resolve_companion_identity_fields(
+                    None,
+                    session_id=session_id,
+                    scope=scope,
+                    platform=plat,
+                    metadata={},
+                    owners=(bot_id,),
+                    source_plugin=COMPANION_PLUGIN,
+                    aliases=aliases,
+                    expected_user_id=user_id,
+                    check_prior=False,
+                )
+                if aliases
+                else None
+            )
+            if res is not None:
+                updated["bot_id"] = res.target
+                if res.source and res.source != res.target:
+                    updated["original_bot_id"] = res.source
+                if (
+                    plat.casefold() not in KNOWN_ADAPTER_PLATFORMS
+                    and callable(lookup_plat)
+                ):
+                    cached_plat = lookup_plat(res.platform_instance_id or inst, res.target)
+                    if cached_plat:
+                        updated["platform_instance_id"] = plat
+                        updated["platform"] = cached_plat
+                return updated
+
+            candidates = resolve_companion_instance_candidates(
+                session_id=session_id,
+                platform=plat,
+                metadata={},
+            )
+            if _aliases_mention_source(aliases, candidates, bot_id):
+                return normalized
+
+            if callable(lookup_chat):
+                owner, cached_plat = lookup_chat(
+                    session_id,
+                    scope,
+                    bot_id,
+                    expected_user_id=user_id,
+                )
+                if owner and cached_plat and owner != bot_id:
+                    updated["bot_id"] = owner
+                    updated["original_bot_id"] = bot_id
+                    if (
+                        plat.casefold() != cached_plat.casefold()
+                        and plat.casefold() not in KNOWN_ADAPTER_PLATFORMS
+                    ):
+                        updated["platform_instance_id"] = plat
+                    updated["platform"] = cached_plat
+                    return updated
+            return normalized
+
+        # Non-bot-* canonical owner still carrying a custom non-adapter instance
+        # name in ``platform``: canonicalize ``platform`` from in-memory cache.
+        if (
+            plat
+            and plat.casefold() not in KNOWN_ADAPTER_PLATFORMS
+            and inst
+            and callable(lookup_plat)
+        ):
+            cached_plat = lookup_plat(inst, bot_id)
+            if cached_plat:
+                updated["platform_instance_id"] = plat
+                updated["platform"] = cached_plat
+                return updated
+        return normalized
+
+    async def _resolve_emotion_context_async(self, context: Any) -> Any:
+        """Off-loop DB-backed canonicalization for emotion/summary boundaries when cache is cold."""
+        needs_bot = context.bot_id.startswith("bot-")
+        needs_plat = context.platform.casefold() not in KNOWN_ADAPTER_PLATFORMS
+        if not needs_bot and not needs_plat:
+            return context
+        store = getattr(self._plugin, "store", None)
+        resolver = getattr(store, "resolve_companion_turn_identity", None)
+        if not callable(resolver):
+            return context
+        aliases = self._companion_bot_aliases()
+        meta: dict[str, Any] = {}
+        if getattr(context, "platform_instance_id", ""):
+            meta["platform_instance_id"] = context.platform_instance_id
+        if getattr(context, "original_bot_id", ""):
+            meta["companion_original_bot_id"] = context.original_bot_id
+        try:
+            res = await resolver(
+                session_id=context.session_id,
+                scope=context.scope,
+                platform=context.platform,
+                metadata=meta,
+                owners=(context.bot_id,),
+                source_plugin=COMPANION_PLUGIN,
+                aliases=aliases,
+                expected_user_id=context.user_id,
+            )
+        except Exception:
+            return context
+        if res is None:
+            return context
+        updates: dict[str, Any] = {}
+        if res.target and res.target != context.bot_id:
+            updates["bot_id"] = res.target
+            if not getattr(context, "original_bot_id", ""):
+                updates["original_bot_id"] = res.source or context.bot_id
+        if res.platform and res.platform != context.platform:
+            if (
+                not getattr(context, "platform_instance_id", "")
+                and context.platform.casefold() not in KNOWN_ADAPTER_PLATFORMS
+            ):
+                updates["platform_instance_id"] = context.platform
+            elif not getattr(context, "platform_instance_id", "") and res.platform_instance_id:
+                updates["platform_instance_id"] = res.platform_instance_id
+            updates["platform"] = res.platform
+        if not updates:
+            return context
+        return replace(context, **updates)
+
     @staticmethod
     def _normalize_emotion_domain(
         *,
@@ -1018,6 +1182,7 @@ class MemoryCompanionBridge:
         platform: Any,
         user_id: Any,
         session_id: Any,
+        platform_instance_id: Any = "",
     ) -> dict[str, str] | None:
         normalized = {
             "bot_id": clean_text(bot_id, 160),
@@ -1028,8 +1193,14 @@ class MemoryCompanionBridge:
         }
         if not all(normalized.values()) or normalized["scope"] != "private":
             return None
+        inst = clean_text(platform_instance_id, 120)
         if not normalized["session_id"].startswith(f"{normalized['platform']}:"):
-            return None
+            if not (
+                inst
+                and normalized["platform"].casefold() in KNOWN_ADAPTER_PLATFORMS
+                and normalized["session_id"].startswith(f"{inst}:")
+            ):
+                return None
         return normalized
 
     def _is_valid_emotion_producer_context(self, context: Any) -> bool:
@@ -1043,6 +1214,7 @@ class MemoryCompanionBridge:
                 platform=context.platform,
                 user_id=context.user_id,
                 session_id=context.session_id,
+                platform_instance_id=context.platform_instance_id,
             ) is not None
         )
 
@@ -1057,6 +1229,7 @@ class MemoryCompanionBridge:
                 platform=context.platform,
                 user_id=context.user_id,
                 session_id=context.session_id,
+                platform_instance_id=context.platform_instance_id,
             ) is not None
         )
 
@@ -1077,6 +1250,7 @@ class MemoryCompanionBridge:
                 platform=context.platform,
                 user_id=context.user_id,
                 session_id=context.session_id,
+                platform_instance_id=context.platform_instance_id,
             ) is not None
         )
 
@@ -1104,6 +1278,7 @@ class MemoryCompanionBridge:
     ) -> dict[str, Any]:
         if not self._is_valid_private_companion_capability(capability):
             return {"status": "invalid", "read_only": True, "error_code": "producer_capability_required"}
+        platform_instance_id = ""
         if type(capability) is _EmotionProducerContext:
             bound = {
                 "bot_id": capability.bot_id,
@@ -1112,6 +1287,12 @@ class MemoryCompanionBridge:
                 "scope": capability.scope,
                 "session_id": capability.session_id,
             }
+            allowed_bot_ids = {bound["bot_id"]}
+            if capability.original_bot_id:
+                allowed_bot_ids.add(capability.original_bot_id)
+            allowed_platforms = {bound["platform"]}
+            if capability.platform_instance_id:
+                allowed_platforms.add(capability.platform_instance_id)
             supplied = {
                 "bot_id": clean_text(bot_id, 160),
                 "platform": clean_text(platform, 80),
@@ -1119,19 +1300,28 @@ class MemoryCompanionBridge:
                 "scope": clean_text(scope, 24).lower(),
                 "session_id": clean_text(session_id, 220),
             }
-            if any(supplied[key] and supplied[key] != bound[key] for key in supplied):
+            if (
+                (supplied["bot_id"] and supplied["bot_id"] not in allowed_bot_ids)
+                or (supplied["platform"] and supplied["platform"] not in allowed_platforms)
+                or any(
+                    supplied[key] and supplied[key] != bound[key]
+                    for key in ("user_id", "scope", "session_id")
+                )
+            ):
                 return {"status": "invalid", "read_only": True, "error_code": "projection_context_mismatch"}
             bot_id = bound["bot_id"]
             platform = bound["platform"]
             user_id = bound["user_id"]
             scope = bound["scope"]
             session_id = bound["session_id"]
+            platform_instance_id = capability.platform_instance_id
         domain = self._normalize_emotion_domain(
             bot_id=bot_id,
             scope=scope,
             platform=platform,
             user_id=user_id,
             session_id=session_id,
+            platform_instance_id=platform_instance_id,
         )
         if domain is None:
             return {"status": "invalid", "read_only": True, "error_code": "projection_domain_invalid"}
@@ -1459,8 +1649,20 @@ class MemoryCompanionBridge:
             string_keys=("role_id", "user_id", "user_name", "owner_bot_id", "bot_id", "persona_id", "bot_name"),
         )
         resolved_platform = clean_text(platform or meta.get("platform"), 80)
-        resolved_owner_bot = _clean_identity_token(
-            owner_bot_id or bot_id or meta.get("owner_bot_id") or meta.get("bot_id"),
+        explicit_runtime_self_id = _clean_identity_token(
+            meta.get("runtime_self_id"),
+            platform=resolved_platform,
+        )
+        explicit_owner_bot_id = _clean_identity_token(
+            owner_bot_id,
+            platform=resolved_platform,
+        )
+        preferred_canonical = explicit_runtime_self_id or explicit_owner_bot_id
+        resolved_owner_bot = _first_clean_identity_token(
+            preferred_canonical,
+            bot_id,
+            meta.get("owner_bot_id"),
+            meta.get("bot_id"),
             platform=resolved_platform,
         )
         resolved_bot_name = clean_text(bot_name or meta.get("bot_name"), 80)
@@ -1490,9 +1692,30 @@ class MemoryCompanionBridge:
             allow_bot_self_default=True,
         )
         if resolved_owner_bot:
-            meta["owner_bot_id"] = resolved_owner_bot
-            meta.setdefault("bot_id", resolved_owner_bot)
-            if not kwargs.get("subject"):
+            existing_subject = kwargs.get("subject")
+            if preferred_canonical:
+                prev_candidates = [
+                    clean_text(meta.get("bot_id"), 120),
+                    clean_text(meta.get("owner_bot_id"), 120),
+                ]
+                if isinstance(existing_subject, dict) and clean_text(existing_subject.get("kind"), 40) == "bot":
+                    prev_candidates.append(clean_text(existing_subject.get("id"), 120))
+                elif isinstance(existing_subject, EntityRef) and existing_subject.kind == "bot":
+                    prev_candidates.append(clean_text(existing_subject.id, 120))
+                prev_bot = next(
+                    (tok for tok in prev_candidates if tok.startswith("bot-") and tok != resolved_owner_bot),
+                    "",
+                )
+                if prev_bot:
+                    meta.setdefault("companion_original_bot_id", prev_bot)
+                meta["owner_bot_id"] = resolved_owner_bot
+                meta["bot_id"] = resolved_owner_bot
+            else:
+                if not _clean_identity_token(meta.get("owner_bot_id"), platform=resolved_platform):
+                    meta["owner_bot_id"] = resolved_owner_bot
+                if not _clean_identity_token(meta.get("bot_id"), platform=resolved_platform):
+                    meta["bot_id"] = resolved_owner_bot
+            if not existing_subject:
                 subject_ref = EntityRef.bot_self(bot_id=resolved_owner_bot, bot_name=resolved_bot_name)
                 kwargs["subject"] = {
                     "kind": subject_ref.kind,
@@ -1500,6 +1723,21 @@ class MemoryCompanionBridge:
                     "name": subject_ref.name,
                     "role": subject_ref.role,
                 }
+            elif isinstance(existing_subject, dict) and clean_text(existing_subject.get("kind"), 40) == "bot":
+                if preferred_canonical or not _clean_identity_token(
+                    existing_subject.get("id"), platform=resolved_platform
+                ):
+                    kwargs["subject"] = {**existing_subject, "id": resolved_owner_bot}
+            elif isinstance(existing_subject, EntityRef) and existing_subject.kind == "bot":
+                if preferred_canonical or not _clean_identity_token(
+                    existing_subject.id, platform=resolved_platform
+                ):
+                    kwargs["subject"] = {
+                        "kind": existing_subject.kind,
+                        "id": resolved_owner_bot,
+                        "name": existing_subject.name,
+                        "role": existing_subject.role,
+                    }
         if resolved_persona:
             meta["persona_id"] = resolved_persona
         if resolved_role:
@@ -1545,6 +1783,11 @@ class MemoryCompanionBridge:
         kwargs.setdefault("importance", 0.55)
         raw_meta = kwargs.get("metadata")
         meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+        platform_hint = clean_text(kwargs.get("platform") or meta.get("platform"), 80)
+        top_owner_bot_id = _clean_identity_token(
+            kwargs.get("owner_bot_id"),
+            platform=platform_hint,
+        )
         self._absorb_extra_event_kwargs(
             kwargs,
             meta,
@@ -1601,16 +1844,63 @@ class MemoryCompanionBridge:
         if user_name.casefold() in {"unknown", "none", "null", "n/a"}:
             user_name = ""
             meta.pop("user_name", None)
-        owner_bot_id = clean_text(meta.get("owner_bot_id") or meta.get("bot_id"), 120)
-        if owner_bot_id.casefold() in placeholders or (platform and owner_bot_id.casefold() == platform.casefold() and platform.casefold() != "webchat"):
-            owner_bot_id = ""
-        if owner_bot_id and not kwargs.get("subject"):
-            kwargs["subject"] = {
-                "kind": "bot",
-                "id": owner_bot_id,
-                "name": clean_text(meta.get("bot_name"), 120),
-                "role": "companion",
-            }
+        explicit_runtime_self_id = _clean_identity_token(
+            meta.get("runtime_self_id"),
+            platform=platform,
+        )
+        preferred_canonical = explicit_runtime_self_id or top_owner_bot_id
+        owner_bot_id = _first_clean_identity_token(
+            preferred_canonical,
+            meta.get("owner_bot_id"),
+            meta.get("bot_id"),
+            platform=platform,
+        )
+        if owner_bot_id:
+            existing_subject = kwargs.get("subject")
+            if preferred_canonical:
+                prev_candidates = [
+                    clean_text(meta.get("bot_id"), 120),
+                    clean_text(meta.get("owner_bot_id"), 120),
+                ]
+                if isinstance(existing_subject, dict) and clean_text(existing_subject.get("kind"), 40) == "bot":
+                    prev_candidates.append(clean_text(existing_subject.get("id"), 120))
+                elif isinstance(existing_subject, EntityRef) and existing_subject.kind == "bot":
+                    prev_candidates.append(clean_text(existing_subject.id, 120))
+                prev_bot = next(
+                    (tok for tok in prev_candidates if tok.startswith("bot-") and tok != owner_bot_id),
+                    "",
+                )
+                if prev_bot:
+                    meta.setdefault("companion_original_bot_id", prev_bot)
+                meta["owner_bot_id"] = owner_bot_id
+                meta["bot_id"] = owner_bot_id
+            else:
+                if not _clean_identity_token(meta.get("owner_bot_id"), platform=platform):
+                    meta["owner_bot_id"] = owner_bot_id
+                if not _clean_identity_token(meta.get("bot_id"), platform=platform):
+                    meta["bot_id"] = owner_bot_id
+            if not existing_subject:
+                kwargs["subject"] = {
+                    "kind": "bot",
+                    "id": owner_bot_id,
+                    "name": clean_text(meta.get("bot_name"), 120),
+                    "role": "companion",
+                }
+            elif isinstance(existing_subject, dict) and clean_text(existing_subject.get("kind"), 40) == "bot":
+                if preferred_canonical or not _clean_identity_token(
+                    existing_subject.get("id"), platform=platform
+                ):
+                    kwargs["subject"] = {**existing_subject, "id": owner_bot_id}
+            elif isinstance(existing_subject, EntityRef) and existing_subject.kind == "bot":
+                if preferred_canonical or not _clean_identity_token(
+                    existing_subject.id, platform=platform
+                ):
+                    kwargs["subject"] = {
+                        "kind": existing_subject.kind,
+                        "id": owner_bot_id,
+                        "name": existing_subject.name,
+                        "role": existing_subject.role,
+                    }
         if scope == "group" and group_id:
             if not kwargs.get("object"):
                 kwargs["object"] = {
@@ -1723,8 +2013,20 @@ class MemoryCompanionBridge:
             experience_tag = normalized_type or "shared"
         meta = dict(metadata) if isinstance(metadata, dict) else {}
         resolved_platform = clean_text(platform or meta.get("platform"), 80)
-        resolved_owner_bot = _clean_identity_token(
-            owner_bot_id or bot_id or meta.get("owner_bot_id") or meta.get("bot_id"),
+        explicit_runtime_self_id = _clean_identity_token(
+            meta.get("runtime_self_id"),
+            platform=resolved_platform,
+        )
+        explicit_owner_bot_id = _clean_identity_token(
+            owner_bot_id,
+            platform=resolved_platform,
+        )
+        preferred_canonical = explicit_runtime_self_id or explicit_owner_bot_id
+        resolved_owner_bot = _first_clean_identity_token(
+            preferred_canonical,
+            bot_id,
+            meta.get("owner_bot_id"),
+            meta.get("bot_id"),
             platform=resolved_platform,
         )
         resolved_persona = _clean_identity_token(persona_id or meta.get("persona_id"))
@@ -1748,8 +2050,27 @@ class MemoryCompanionBridge:
             allow_bot_self_default=False,
         )
         if resolved_owner_bot:
-            meta["owner_bot_id"] = resolved_owner_bot
-            meta.setdefault("bot_id", resolved_owner_bot)
+            if preferred_canonical:
+                prev_bot = next(
+                    (
+                        tok
+                        for tok in (
+                            clean_text(meta.get("bot_id"), 120),
+                            clean_text(meta.get("owner_bot_id"), 120),
+                        )
+                        if tok.startswith("bot-") and tok != resolved_owner_bot
+                    ),
+                    "",
+                )
+                if prev_bot:
+                    meta.setdefault("companion_original_bot_id", prev_bot)
+                meta["owner_bot_id"] = resolved_owner_bot
+                meta["bot_id"] = resolved_owner_bot
+            else:
+                if not _clean_identity_token(meta.get("owner_bot_id"), platform=resolved_platform):
+                    meta["owner_bot_id"] = resolved_owner_bot
+                if not _clean_identity_token(meta.get("bot_id"), platform=resolved_platform):
+                    meta["bot_id"] = resolved_owner_bot
         if resolved_persona:
             meta["persona_id"] = resolved_persona
         if resolved_role:
@@ -2109,6 +2430,7 @@ class MemoryCompanionBridge:
                 "pending": False,
                 "error_code": "requester_session_mismatch",
             }
+        requester_context = await self._resolve_emotion_context_async(requester_context)
         safe_session = requester_context.session_id
         base["session_id"] = safe_session
         try:
@@ -4669,6 +4991,7 @@ class MemoryCompanionBridge:
 
         if not self._is_valid_emotion_delivery_context(delivery_context):
             return self._emotion_delivery_forbidden_result("delivery_context_required")
+        delivery_context = await self._resolve_emotion_context_async(delivery_context)
         return await self._plugin.store.list_emotion_event_deliveries(
             consumer_id=delivery_context.consumer_id,
             bot_id=delivery_context.bot_id,
@@ -4692,6 +5015,7 @@ class MemoryCompanionBridge:
 
         if not self._is_valid_emotion_delivery_context(delivery_context):
             return self._emotion_ack_forbidden_result("delivery_context_required")
+        delivery_context = await self._resolve_emotion_context_async(delivery_context)
         return await self._plugin.store.ack_emotion_event_deliveries(
             consumer_id=delivery_context.consumer_id,
             event_refs=event_refs,
@@ -4713,6 +5037,7 @@ class MemoryCompanionBridge:
 
         if not self._is_valid_emotion_producer_context(producer_context):
             return self._emotion_forbidden_result("producer_context_required")
+        producer_context = await self._resolve_emotion_context_async(producer_context)
         return await self._plugin.store.upsert_emotion_event(
             self._attested_emotion_event(event, producer_context)
         )
@@ -4727,6 +5052,7 @@ class MemoryCompanionBridge:
 
         if not self._is_valid_emotion_producer_context(producer_context):
             return self._emotion_forbidden_result("producer_context_required")
+        producer_context = await self._resolve_emotion_context_async(producer_context)
         return await self._plugin.store.upsert_emotion_event(
             self._attested_emotion_event(event, producer_context)
         )

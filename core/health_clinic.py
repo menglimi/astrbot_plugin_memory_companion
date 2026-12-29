@@ -59,7 +59,13 @@ from .clinic_tool_availability import (
     scan_legacy_tool_availability_claims,
     warm_tool_availability_prototype,
 )
-from .companion_identity import apply_qq_companion_repair, plan_qq_companion_repairs
+from .companion_identity import (
+    apply_companion_alias_memory_repair,
+    apply_qq_companion_repair,
+    collect_qq_repair_reserved_dedupe_keys,
+    plan_companion_alias_memory_repairs,
+    plan_qq_companion_repairs,
+)
 from .identity import is_cron_system_prompt_text, is_synthetic_bot_id
 from .models import clean_text, json_dumps, json_loads, utc_now
 from .shadow_embedding import (
@@ -495,12 +501,33 @@ def _inspect_onebot_platform_alias_conflict(
         return bucket
 
     qq_repairs = {}
-    if has_timeline and has_batches and has_batch_events and _table_exists(conn, "memories"):
+    companion_alias_repairs = {}
+    has_memories = _table_exists(conn, "memories")
+    if has_memories:
         get_config = getattr(getattr(service, "config", None), "str", None)
         aliases = json_loads(get_config("identity.companion_bot_aliases", "{}"), {}) if get_config else {}
-        qq_repairs = plan_qq_companion_repairs(conn, aliases if isinstance(aliases, dict) else {})
-        for sid in qq_repairs:
-            bucket_for(sid, "private")
+        aliases_dict = aliases if isinstance(aliases, dict) else {}
+        qq_claimed_memory_ids: set[str] = set()
+        if has_timeline and has_batches and has_batch_events:
+            qq_repairs = plan_qq_companion_repairs(conn, aliases_dict)
+            for sid, qq_plan in qq_repairs.items():
+                bucket_for(sid, "private")
+                qq_claimed_memory_ids.update(qq_plan.memory_ids)
+        qq_reserved_dedupe = collect_qq_repair_reserved_dedupe_keys(conn, qq_repairs)
+        companion_alias_repairs = plan_companion_alias_memory_repairs(
+            conn,
+            aliases_dict,
+            exclude_memory_ids=qq_claimed_memory_ids,
+            reserved_dedupe_keys=qq_reserved_dedupe,
+        )
+        for sid, scope in companion_alias_repairs:
+            bucket_for(sid, scope)
+
+    has_companion_timeline_repairs = any(
+        bool(plan.timeline_ids) for plan in qq_repairs.values()
+    ) or any(
+        bool(plan.timeline_ids) for plan in companion_alias_repairs.values()
+    )
 
     batch_rows: list[Any] = []
     if has_batches:
@@ -541,7 +568,7 @@ def _inspect_onebot_platform_alias_conflict(
             b["has_bot_conflict_error"] = True
 
     used_fast_sql = False
-    if has_timeline and not include_payload and not batch_rows:
+    if has_timeline and not include_payload and not batch_rows and not has_companion_timeline_repairs:
         try:
             assigned_expr = (
                 "CASE WHEN EXISTS (SELECT 1 FROM summary_batch_events sbe WHERE sbe.event_id = timeline.id) "
@@ -757,10 +784,45 @@ def _inspect_onebot_platform_alias_conflict(
         bot_conflict_kind = ""
         canonical_bot = ""
         repair = qq_repairs.get(sid) if scope == "private" else None
+        alias_repair = companion_alias_repairs.get((sid, scope))
         if repair and set(all_real_bots) - {repair.source, repair.target}:
             # Leave ambiguous windows to the existing multi-account isolation path.
             del qq_repairs[sid]
             repair = None
+
+        repaired_tid_target: dict[str, tuple[str, str]] = {}
+        repaired_tid_item: dict[str, Any] = {}
+        if repair:
+            for tid in repair.timeline_ids:
+                repaired_tid_target[tid] = (repair.target, repair.platform)
+        if alias_repair:
+            for item in alias_repair.items:
+                for tid in item.timeline_ids:
+                    repaired_tid_target[tid] = (item.target, item.platform)
+                    repaired_tid_item[tid] = item
+        repaired_tids = set(repaired_tid_target.keys())
+
+        effective_unassigned_real_bots: set[str] = set()
+        if not used_fast_sql and repaired_tids:
+            for tid, (row_bot, content, assigned_bid, meta) in b["bot_rows"].items():
+                if assigned_bid:
+                    continue
+                if tid in repaired_tid_target:
+                    t_bot, _t_plat = repaired_tid_target[tid]
+                    if t_bot and not is_synthetic_bot_id(t_bot):
+                        effective_unassigned_real_bots.add(t_bot)
+                    continue
+                real_set, has_synth = _extract_real_and_synthetic_bots(
+                    row_bot,
+                    clean_text(meta.get("bot_id"), 160),
+                    clean_text(meta.get("owner_bot_id"), 160),
+                )
+                if not real_set and has_synth and is_cron_system_prompt_text(content):
+                    continue
+                effective_unassigned_real_bots.update(real_set)
+        else:
+            effective_unassigned_real_bots = set(unassigned_real_bots)
+
         if repair:
             bot_conflict_kind = "qq_companion_alias"
             canonical_bot = repair.target
@@ -768,13 +830,23 @@ def _inspect_onebot_platform_alias_conflict(
         elif len(all_real_bots) == 1 and (synthetic_total > 0 or b["has_bot_conflict_error"]):
             bot_conflict_kind = "synthetic_bot_pollution"
             canonical_bot = all_real_bots[0]
-        elif len(unassigned_real_bots) >= 2:
+        elif len(effective_unassigned_real_bots) >= 2:
             bot_conflict_kind = "multi_real_bot_split"
 
-        if not has_platform_alias_conflict and not bot_conflict_kind:
+        if alias_repair and not bot_conflict_kind:
+            bot_conflict_kind = "companion_alias_memory"
+            if not canonical_bot and len(alias_repair.target_bots) == 1:
+                canonical_bot = alias_repair.target_bots[0]
+            if not canonical_platform and len(alias_repair.target_platforms) == 1:
+                canonical_platform = alias_repair.target_platforms[0]
+
+        if not has_platform_alias_conflict and not bot_conflict_kind and not alias_repair:
             continue
 
-        # Collect per-session repair payloads
+        # Collect per-session repair payloads.
+        # Timeline rows owned by ``repaired_tids`` are updated directly by
+        # ``apply_qq_companion_repair`` / ``apply_companion_alias_memory_repair``;
+        # exclude them here so they are never double-counted or rewritten twice.
         if has_platform_alias_conflict:
             if used_fast_sql:
                 n_plat_rows = sum(
@@ -782,11 +854,17 @@ def _inspect_onebot_platform_alias_conflict(
                 )
                 plat_rows_to_fix: list[tuple[str, str, dict[str, Any]]] = []
             else:
-                plat_rows_to_fix = [
-                    (tid, canonical_platform, meta)
-                    for tid, (plat, meta) in b["timeline_rows"].items()
-                    if plat != canonical_platform
-                ]
+                plat_rows_to_fix = []
+                for tid, (plat, meta) in b["timeline_rows"].items():
+                    if plat == canonical_platform:
+                        continue
+                    if tid in repaired_tids:
+                        t_bot, t_plat = repaired_tid_target[tid]
+                        if not t_plat and tid in repaired_tid_item and canonical_platform:
+                            repaired_tid_item[tid].timeline_platform_overrides[tid] = canonical_platform
+                            repaired_tid_target[tid] = (t_bot, canonical_platform)
+                        continue
+                    plat_rows_to_fix.append((tid, canonical_platform, meta))
                 n_plat_rows = len(plat_rows_to_fix)
         else:
             plat_rows_to_fix = []
@@ -804,6 +882,8 @@ def _inspect_onebot_platform_alias_conflict(
                 n_bot_rows = synthetic_total
             else:
                 for tid, (row_bot, content, _assigned_bid, meta) in b["bot_rows"].items():
+                    if tid in repaired_tids:
+                        continue
                     real_set, has_synth = _extract_real_and_synthetic_bots(
                         row_bot,
                         clean_text(meta.get("bot_id"), 160),
@@ -828,10 +908,22 @@ def _inspect_onebot_platform_alias_conflict(
                 n_cron_discards = len(cron_discards_here)
         elif bot_conflict_kind == "multi_real_bot_split":
             if used_fast_sql:
-                n_split_batches = len(unassigned_real_bots)
+                n_split_batches = len(effective_unassigned_real_bots)
             else:
                 for tid, (row_bot, content, assigned_bid, meta) in b["bot_rows"].items():
                     if assigned_bid:
+                        continue
+                    if tid in repaired_tid_target:
+                        t_bot, t_plat = repaired_tid_target[tid]
+                        if t_bot and not is_synthetic_bot_id(t_bot):
+                            remapped_meta = dict(meta)
+                            remapped_meta["bot_id"] = t_bot
+                            remapped_meta["owner_bot_id"] = t_bot
+                            if t_plat:
+                                remapped_meta["platform"] = t_plat
+                            elif has_platform_alias_conflict and canonical_platform:
+                                remapped_meta["platform"] = canonical_platform
+                            split_groups_here.setdefault(t_bot, []).append((tid, remapped_meta))
                         continue
                     real_set, has_synth = _extract_real_and_synthetic_bots(
                         row_bot,
@@ -843,11 +935,67 @@ def _inspect_onebot_platform_alias_conflict(
                         continue
                     if len(real_set) == 1:
                         owner = next(iter(real_set))
-                        split_groups_here.setdefault(owner, []).append((tid, meta))
+                        eff_meta = dict(meta)
+                        if has_platform_alias_conflict and canonical_platform:
+                            eff_meta["platform"] = canonical_platform
+                        split_groups_here.setdefault(owner, []).append((tid, eff_meta))
                 n_cron_discards = len(cron_discards_here)
                 n_split_batches = len(split_groups_here)
 
         batches_to_fix: list[tuple[str, str, str, str, str, dict[str, Any]]] = []
+        alias_batch_targets: dict[str, tuple[str, str]] = {}
+        mixed_multi_bot_batch_ids: set[str] = set()
+        if alias_repair:
+            batch_repaired_sources: dict[str, set[str]] = {}
+            batch_repaired_bots: dict[str, set[str]] = {}
+            batch_repaired_plats: dict[str, set[str]] = {}
+            for item in alias_repair.items:
+                for linked_bid in item.batch_ids:
+                    if item.source:
+                        batch_repaired_sources.setdefault(linked_bid, set()).add(item.source)
+                    batch_repaired_bots.setdefault(linked_bid, set()).add(item.target)
+                    if item.platform:
+                        batch_repaired_plats.setdefault(linked_bid, set()).add(item.platform)
+            for linked_bid, rep_bots in batch_repaired_bots.items():
+                post_bots = set(rep_bots)
+                post_plats = set(batch_repaired_plats.get(linked_bid, set()))
+                for tid, (row_bot, _content, assigned_bid, ev_meta) in b["bot_rows"].items():
+                    if assigned_bid != linked_bid:
+                        continue
+                    if tid in repaired_tid_target:
+                        t_bot, t_plat = repaired_tid_target[tid]
+                        if t_bot and not is_synthetic_bot_id(t_bot):
+                            post_bots.add(t_bot)
+                        if t_plat:
+                            post_plats.add(t_plat)
+                        continue
+                    ev_real, _ev_synth = _extract_real_and_synthetic_bots(
+                        row_bot,
+                        clean_text(ev_meta.get("bot_id"), 160),
+                        clean_text(ev_meta.get("owner_bot_id"), 160),
+                    )
+                    post_bots.update(ev_real)
+                    if not _is_cron_transport_meta(ev_meta):
+                        ev_plat = clean_text(ev_meta.get("platform"), 80)
+                        if ev_plat:
+                            post_plats.add(
+                                canonical_platform if has_platform_alias_conflict else ev_plat
+                            )
+                if linked_bid in b["batches"]:
+                    _b_plat, _b_state, _b_err, b_meta = b["batches"][linked_bid]
+                    b_real, _b_synth = _extract_real_and_synthetic_bots(
+                        "",
+                        clean_text(b_meta.get("bot_id"), 160),
+                        clean_text(b_meta.get("owner_bot_id"), 160),
+                    )
+                    post_bots.update(b_real - batch_repaired_sources.get(linked_bid, set()))
+                if len(post_bots) == 1:
+                    alias_batch_targets[linked_bid] = (
+                        next(iter(post_plats)) if len(post_plats) == 1 else "",
+                        next(iter(post_bots)),
+                    )
+                elif len(post_bots) > 1:
+                    mixed_multi_bot_batch_ids.add(linked_bid)
         for bid, (plat, state, last_error, meta) in b["batches"].items():
             if repair and bid in repair.batch_ids:
                 batches_to_fix.append((bid, repair.platform, canonical_bot, state, last_error, meta))
@@ -860,6 +1008,14 @@ def _inspect_onebot_platform_alias_conflict(
                 or is_synthetic_bot_id(meta.get("bot_id"))
                 or is_synthetic_bot_id(meta.get("owner_bot_id"))
             )
+            if bid in alias_batch_targets:
+                a_plat, a_bot = alias_batch_targets[bid]
+                eff_plat = a_plat or (canonical_platform if need_plat else "")
+                eff_bot = a_bot or (canonical_bot if need_bot else "")
+                batches_to_fix.append((bid, eff_plat, eff_bot, state, last_error, meta))
+                continue
+            if bid in mixed_multi_bot_batch_ids and last_error in _BOT_CONFLICT_ERRORS:
+                continue
             if need_plat or need_bot:
                 batches_to_fix.append(
                     (
@@ -873,8 +1029,21 @@ def _inspect_onebot_platform_alias_conflict(
                 )
         n_batches_to_fix = len(batches_to_fix)
 
+        repaired_bids = (repair.batch_ids if repair else set()) | (
+            alias_repair.batch_ids if alias_repair else set()
+        )
+        if (
+            (repair or alias_repair)
+            and has_platform_alias_conflict
+            and n_plat_rows == 0
+            and not b["has_conflict_error"]
+            and not any(bid not in repaired_bids for bid, *_ in batches_to_fix)
+        ):
+            has_platform_alias_conflict = False
+
         if (
             not repair
+            and not alias_repair
             and n_plat_rows == 0
             and n_bot_rows == 0
             and n_cron_discards == 0
@@ -889,6 +1058,8 @@ def _inspect_onebot_platform_alias_conflict(
             conflict_kinds.append("platform_alias")
         if bot_conflict_kind:
             conflict_kinds.append(bot_conflict_kind)
+        if alias_repair and "companion_alias_memory" not in conflict_kinds:
+            conflict_kinds.append("companion_alias_memory")
 
         timeline_row_updates.extend(plat_rows_to_fix)
         timeline_bot_updates.extend(bot_rows_to_fix)
@@ -907,12 +1078,13 @@ def _inspect_onebot_platform_alias_conflict(
         timeline_cron_discard_count += n_cron_discards
         multi_bot_split_count += n_split_batches
         batch_update_count += n_batches_to_fix
-        conflict_session_ids.append(b["session_id"])
+        if b["session_id"]:
+            conflict_session_ids.append(b["session_id"])
         conflicted_sessions.append(
             {
                 "session_id": b["session_id"],
                 "scope": b["scope"] or "unknown",
-                "label": _display_session_label(b["session_id"], b["scope"]),
+                "label": _display_session_label(b["session_id"], b["scope"]) if b["session_id"] else "陪伴独立记忆（无聊天会话）",
                 "conflict_kinds": conflict_kinds,
                 "conflict_kind": conflict_kinds[0],
                 "observed_platforms": observed_platforms,
@@ -922,6 +1094,8 @@ def _inspect_onebot_platform_alias_conflict(
                 "qq_proactive_memories": len(repair.proactive_ids) if repair else 0,
                 "qq_shared_experiences": len(repair.memory_ids - repair.proactive_ids) if repair else 0,
                 "qq_companion_events": len(repair.timeline_ids) if repair else 0,
+                "companion_alias_memories": len(alias_repair.memory_ids) if alias_repair else 0,
+                "companion_alias_events": len(alias_repair.timeline_ids) if alias_repair else 0,
                 "timeline_rows_to_update": n_plat_rows,
                 "bot_rows_to_update": n_bot_rows,
                 "cron_rows_to_discard": n_cron_discards,
@@ -934,6 +1108,7 @@ def _inspect_onebot_platform_alias_conflict(
     return {
         "sessions": conflicted_sessions,
         "qq_repairs": qq_repairs,
+        "companion_alias_repairs": companion_alias_repairs,
         "timeline_row_updates": timeline_row_updates,
         "timeline_bot_updates": timeline_bot_updates,
         "timeline_cron_discards": timeline_cron_discards,
@@ -956,6 +1131,21 @@ def _describe_probe1_session_detail(item: dict[str, Any]) -> str:
             f"将陪伴小屋的 {item['qq_proactive_memories']} 条主动消息、"
             f"{item['qq_shared_experiences']} 条共同经历和 {item['qq_companion_events']} 条时间线"
             f"归回该 QQ 私聊的 {item['canonical_bot']}"
+        )
+    if "companion_alias_memory" in kinds and item.get("companion_alias_memories"):
+        target_label = item.get("canonical_bot") or "对应真实 Bot"
+        evt_note = (
+            f"及 {item['companion_alias_events']} 条关联时间线"
+            if item.get("companion_alias_events")
+            else ""
+        )
+        plat_note = (
+            f"（平台统一为 {item['canonical_platform']}）"
+            if item.get("canonical_platform")
+            else ""
+        )
+        parts.append(
+            f"将陪伴记忆中的 {item['companion_alias_memories']} 条分裂记录{evt_note}归回 {target_label}{plat_note}"
         )
     if "platform_alias" in kinds:
         parts.append(
@@ -1013,10 +1203,13 @@ def _scan_onebot_platform_alias_conflict(
     detail_bits: list[str] = []
     n_proactive = sum(item["qq_proactive_memories"] for item in sessions)
     n_shared = sum(item["qq_shared_experiences"] for item in sessions)
+    n_alias_memories = sum(item.get("companion_alias_memories", 0) for item in sessions)
     if n_proactive:
         detail_bits.append(f"{n_proactive} 条 QQ 私聊主动消息待统一归属")
     if n_shared:
         detail_bits.append(f"{n_shared} 条 QQ 私聊共同经历待统一归属")
+    if n_alias_memories:
+        detail_bits.append(f"{n_alias_memories} 条陪伴记忆待统一 Bot 归属与平台")
     if n_rows:
         detail_bits.append(f"{n_rows} 条平台别名待统一")
     if n_bot_rows or n_cron_discards:
@@ -1100,6 +1293,8 @@ def _apply_onebot_platform_alias_conflict_sync(store: Any, *, service: Any = Non
 
             for repair in raw["qq_repairs"].values():
                 apply_qq_companion_repair(store, repair, now)
+            for alias_repair in raw.get("companion_alias_repairs", {}).values():
+                apply_companion_alias_memory_repair(store, alias_repair, now)
 
             cron_discarded = 0
             if raw["timeline_cron_discards"]:
@@ -1217,6 +1412,8 @@ def _apply_onebot_platform_alias_conflict_sync(store: Any, *, service: Any = Non
                     "qq_proactive_memories": sum(item["qq_proactive_memories"] for item in sessions),
                     "qq_shared_experiences": sum(item["qq_shared_experiences"] for item in sessions),
                     "qq_companion_events": sum(item["qq_companion_events"] for item in sessions),
+                    "companion_alias_memories": sum(item.get("companion_alias_memories", 0) for item in sessions),
+                    "companion_alias_events": sum(item.get("companion_alias_events", 0) for item in sessions),
                     "timeline_rows_updated": len(raw["timeline_row_updates"]),
                     "bot_rows_updated": len(raw["timeline_bot_updates"]),
                     "cron_rows_discarded": cron_discarded,
@@ -3729,11 +3926,19 @@ def preview_health_clinic_fix_sync(
             n_proactive = sum(item["qq_proactive_memories"] for item in sessions)
             n_shared = sum(item["qq_shared_experiences"] for item in sessions)
             n_events = sum(item["qq_companion_events"] for item in sessions)
+            n_alias_memories = sum(item.get("companion_alias_memories", 0) for item in sessions)
+            n_alias_events = sum(item.get("companion_alias_events", 0) for item in sessions)
             planned: list[str] = []
             if n_proactive or n_shared:
                 planned.append(
                     f"按同一 QQ 私聊的聊天归属修复 {n_proactive} 条主动消息、"
                     f"{n_shared} 条共同经历和 {n_events} 条关联时间线，保留原始陪伴 Bot 标识。"
+                )
+            if n_alias_memories:
+                planned.append(
+                    f"按陪伴 Bot 标识映射或实例原生聊天归属修复 {n_alias_memories} 条历史陪伴记忆"
+                    + (f"及 {n_alias_events} 条关联时间线" if n_alias_events else "")
+                    + "，同步规范平台与检索索引，并保留原始陪伴 Bot 标识。"
                 )
             if n_rows:
                 planned.append(
@@ -3764,6 +3969,8 @@ def preview_health_clinic_fix_sync(
                 "qq_proactive_memories": n_proactive,
                 "qq_shared_experiences": n_shared,
                 "qq_companion_events": n_events,
+                "companion_alias_memories": n_alias_memories,
+                "companion_alias_events": n_alias_events,
                 "timeline_rows": n_rows,
                 "bot_rows": n_bot_rows,
                 "cron_discards": n_cron,
