@@ -12885,10 +12885,16 @@ class MemoryStore(SummaryBatchStore):
         platform: str = "",
         bot_id: str = "",
         max_age_seconds: int | None = None,
+        read_only: bool = False,
     ) -> dict[str, Any]:
-        """这个人现在在她心里有多重（缓存过旧就重算）。"""
+        """这个人现在在她心里有多重（缓存过旧就重算；read_only=True 时只算不写库）。"""
         return await self._run_sync(
-            self._person_weight_sync, user_id, platform, bot_id, max_age_seconds
+            self._person_weight_sync,
+            user_id,
+            platform,
+            bot_id,
+            max_age_seconds,
+            read_only=bool(read_only),
         )
 
     @staticmethod
@@ -12986,6 +12992,8 @@ class MemoryStore(SummaryBatchStore):
         platform: str = "",
         bot_id: str = "",
         max_age_seconds: int | None = None,
+        *,
+        read_only: bool = False,
     ) -> dict[str, Any]:
         user_id = clean_text(user_id, 120)
         raw_platform = clean_text(platform, 40)
@@ -13015,7 +13023,9 @@ class MemoryStore(SummaryBatchStore):
                 return self._person_weight_to_dict(best_existing)
             if self._person_weight_is_fresh(best_existing, max_age):
                 return self._person_weight_to_dict(best_existing)
-        refreshed = self._refresh_person_weight_sync(user_id, canon_platform, bot_id)
+        refreshed = self._refresh_person_weight_sync(
+            user_id, canon_platform, bot_id, read_only=bool(read_only)
+        )
         if (
             clamp_weight(refreshed.get("weight")) == 0
             and int(refreshed.get("correction") or 0) == 0
@@ -13469,10 +13479,12 @@ class MemoryStore(SummaryBatchStore):
         user_id: str,
         platform: str = "",
         bot_id: str = "",
+        *,
+        read_only: bool = False,
     ) -> dict[str, Any]:
-        """照记忆证据重算一遍。只写这一行，不碰记忆本身，绝不覆盖人工分量。"""
+        """照记忆证据重算一遍。只写这一行，不碰记忆本身，绝不覆盖人工分量（read_only=True 时只算不写库）。"""
         result, _ = self._refresh_person_weight_with_status_sync(
-            user_id, platform, bot_id
+            user_id, platform, bot_id, read_only=bool(read_only)
         )
         return result
 
@@ -13481,6 +13493,8 @@ class MemoryStore(SummaryBatchStore):
         user_id: str,
         platform: str = "",
         bot_id: str = "",
+        *,
+        read_only: bool = False,
     ) -> tuple[dict[str, Any], bool]:
         user_id = clean_text(user_id, 120)
         raw_platform = clean_text(platform, 40)
@@ -13561,6 +13575,19 @@ class MemoryStore(SummaryBatchStore):
                     "weight": 0,
                     "base": float(computed["weight"]),
                     "correction": 0,
+                    "band": band,
+                    "band_label": BAND_LABELS.get(band, BAND_LABELS["stranger"]),
+                    "source": "auto",
+                    "confidence": float(computed.get("confidence", 1.0) or 1.0),
+                    "components": computed.get("components", {}),
+                    "updated_at": now,
+                }, False
+            if read_only:
+                return {
+                    "user_id": user_id,
+                    "weight": weight,
+                    "base": float(computed["weight"]),
+                    "correction": correction,
                     "band": band,
                     "band_label": BAND_LABELS.get(band, BAND_LABELS["stranger"]),
                     "source": "auto",

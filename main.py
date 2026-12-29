@@ -27,6 +27,7 @@ from .core.latency import (
     bounded_memory_hook_budget_seconds,
 )
 from .core.query_session import bind_query_tool_schema, bind_query_tool_v3_schema, bind_source_query_v2_schema
+from .core.capture_runtime import is_non_whitelisted_group_read_only_isolated
 from .core.service import MemoryCompanionService
 
 PLUGIN_NAME = "astrbot_plugin_memory_companion"
@@ -187,6 +188,17 @@ class MemoryCompanionPlugin(Star):
             not config.bool("memory_reconstruction.enabled", True)
             or not config.bool("memory_tools.enable_reconstruction_tool", True)
         )
+
+    @staticmethod
+    def _non_whitelisted_read_only_tool_guard(event: Any) -> str | None:
+        """Reject persistent write tools during read-only isolated non-whitelisted group turns."""
+        if is_non_whitelisted_group_read_only_isolated(event):
+            return json_dumps({
+                "ok": False,
+                "code": "non_whitelisted_group_read_only",
+                "message": "当前非白名单群处于只读隔离模式，本次不写入长期记忆",
+            })
+        return None
 
     def _tool_gate(self) -> str | None:
         """工具入口的统一可用性检查。
@@ -477,6 +489,8 @@ class MemoryCompanionPlugin(Star):
         """群聊消息采集入口，转发给共用链路（A1）。"""
         if callable(getattr(event, "is_stopped", None)) and event.is_stopped() is True:
             return
+        if is_non_whitelisted_group_read_only_isolated(event, scope="group"):
+            return
         await self._observe_message_event(event)
 
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=1000)
@@ -503,6 +517,8 @@ class MemoryCompanionPlugin(Star):
             return
         if callable(getattr(event, "is_stopped", None)) and event.is_stopped() is True:
             return
+        if is_non_whitelisted_group_read_only_isolated(event):
+            return
         if await _is_cron_event(getattr(self, "service", None), event):
             return
         if not await self.service.initialize_database():
@@ -515,6 +531,8 @@ class MemoryCompanionPlugin(Star):
             return
         if callable(getattr(event, "is_stopped", None)) and event.is_stopped() is True:
             return
+        if is_non_whitelisted_group_read_only_isolated(event):
+            return
         if await _is_cron_event(getattr(self, "service", None), event):
             return
         if not await self.service.initialize_database():
@@ -525,6 +543,8 @@ class MemoryCompanionPlugin(Star):
     async def on_decorating_result(self, event: AstrMessageEvent):
         """观察宿主上下文重置信号（/reset、/new 等），为当前会话建立短时窗口边界。"""
         if getattr(self, "_terminated", False) or getattr(self, "_init_failed", False):
+            return
+        if is_non_whitelisted_group_read_only_isolated(event):
             return
         await self.service.handle_decorating_result(event)
 
@@ -820,6 +840,9 @@ class MemoryCompanionPlugin(Star):
             return blocked
         if not self.service.config.bool("memory_tools.enable_remember_tool", True):
             return json_dumps({"ok": False, "error": "remember tool disabled"})
+        ro_blocked = self._non_whitelisted_read_only_tool_guard(event)
+        if ro_blocked is not None:
+            return ro_blocked
         group_id = ""
         group_getter = getattr(event, "get_group_id", None)
         if callable(group_getter):
@@ -875,6 +898,10 @@ class MemoryCompanionPlugin(Star):
             return blocked
         if not self.service.config.bool("retrieval.fuzzy_correction_enabled", True):
             return json_dumps({"ok": False, "code": "fuzzy_correction_disabled", "error": "fuzzy correction disabled"})
+        if str(mode or "preview").strip().lower() != "preview":
+            ro_blocked = self._non_whitelisted_read_only_tool_guard(event)
+            if ro_blocked is not None:
+                return ro_blocked
         if selected_ids is not None and (
             not isinstance(selected_ids, list) or not all(isinstance(mid, str) for mid in selected_ids)
         ):
@@ -920,6 +947,10 @@ class MemoryCompanionPlugin(Star):
         blocked = self._tool_gate() if callable(getattr(self, "_tool_gate", None)) else None
         if blocked is not None:
             return blocked
+        if str(action or "").strip().lower() != "list":
+            ro_blocked = self._non_whitelisted_read_only_tool_guard(event)
+            if ro_blocked is not None:
+                return ro_blocked
         try:
             result = await self.service.tool_core_memory(
                 event,
@@ -967,6 +998,10 @@ class MemoryCompanionPlugin(Star):
             "memory_tools.enable_person_weight_tool", True
         ):
             return json_dumps({"ok": False, "error": "person weight tool disabled"})
+        if str(action or "get").strip().lower() != "get":
+            ro_blocked = self._non_whitelisted_read_only_tool_guard(event)
+            if ro_blocked is not None:
+                return ro_blocked
         try:
             result = await self.service.tool_person_weight(
                 event,
@@ -1060,6 +1095,10 @@ class MemoryCompanionPlugin(Star):
         if not self.service.config.bool("memory_tools.enable_note_tools", True):
             return json_dumps({"ok": False, "error": "note tools disabled"})
         normalized_action = str(action or "read").strip().lower()
+        if normalized_action != "read":
+            ro_blocked = self._non_whitelisted_read_only_tool_guard(event)
+            if ro_blocked is not None:
+                return ro_blocked
         if normalized_action == "create":
             result = await self.service.tool_note_create(
                 event,
