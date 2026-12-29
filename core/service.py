@@ -12892,35 +12892,27 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
         platform, error = identity_value(("platform",), normalize=platform_type)
         if error == "conflict":
-            # Compatibility fallback for custom-named OneBot UMO adapters:
-            # if the session UMO is `<adapter>:FriendMessage:<id>` or
-            # `<adapter>:GroupMessage:<id>` and the only observed platform
-            # values are the UMO's own primary adapter prefix and `aiocqhttp`,
-            # reconcile to `aiocqhttp` instead of permanently deadlocking.
-            umo_parts = batch_session.split(":")
-            umo_prefix = clean_text(umo_parts[0], 160).casefold() if len(umo_parts) >= 3 else ""
-            umo_msg_kind = clean_text(umo_parts[1], 80).casefold() if len(umo_parts) >= 3 else ""
+            # Compatibility fallback for custom-named UMO adapter instances:
+            # if the session UMO is `<instance>:FriendMessage:<id>` or
+            # `<instance>:GroupMessage:<id>` where `<instance>` is a custom
+            # instance ID (not itself a known adapter type) and the only
+            # observed platform values are `<instance>` plus one known adapter
+            # type (e.g. `aiocqhttp`, `qq_official`, `telegram`, `discord`),
+            # reconcile cleanly to that adapter type instead of deadlocking.
+            from .companion_identity import is_custom_instance_vs_adapter_pair
+
             raw_platforms = [
-                platform_type(clean_text(source.get("platform"), 160))
+                clean_text(source.get("platform"), 160)
                 for source in metadata_sources
                 if clean_text(source.get("platform"), 160)
             ]
-            synthetic_prefixes = {
-                "",
-                "cron",
-                "private",
-                "group",
-                "private_companion",
-                "private_companion_v2",
-                "together_companion",
-                "external",
-            }
-            if (
-                umo_prefix not in synthetic_prefixes
-                and umo_msg_kind in {"friendmessage", "groupmessage"}
-                and set(raw_platforms) == {platform_type(umo_prefix), "aiocqhttp"}
-            ):
-                platform, error = "aiocqhttp", ""
+            reconciled = is_custom_instance_vs_adapter_pair(
+                batch_session,
+                raw_platforms,
+                normalize_platform=platform_type,
+            )
+            if reconciled:
+                platform, error = platform_type(reconciled), ""
         if error or platform == "cron":
             return None, f"platform_{error or 'synthetic'}"
         bot_id, error = identity_value(("bot_id", "owner_bot_id"))

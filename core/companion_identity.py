@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -20,6 +21,83 @@ from .models import (
 COMPANION_PLUGIN = "astrbot_plugin_private_companion"
 QQ_C2C_SELF_ID = "unknown_selfid"
 QQ_OFFICIAL_PLATFORMS = frozenset({"qq_official", "qq_official_webhook", "qqofficial"})
+KNOWN_ADAPTER_PLATFORMS = frozenset(
+    {
+        "aiocqhttp",
+        "qq_official",
+        "qq_official_webhook",
+        "qqofficial",
+        "telegram",
+        "discord",
+        "wechat",
+        "wechat_native",
+        "wechatpadpro",
+        "gewechat",
+        "wecom",
+        "lark",
+        "feishu",
+        "dingtalk",
+        "slack",
+        "kook",
+        "matrix",
+        "line",
+        "whatsapp",
+        "webchat",
+        "satori",
+        "misskey",
+        "vtb",
+    }
+)
+SYNTHETIC_UMO_PREFIXES = frozenset(
+    {
+        "",
+        "cron",
+        "private",
+        "group",
+        "private_companion",
+        "private_companion_v2",
+        "together_companion",
+        "external",
+    }
+)
+_PLACEHOLDER_ACCOUNTS = frozenset({"", "self", "unknown", "bot", "bot_self", "none", "null", "astrbot"})
+
+
+def is_custom_instance_vs_adapter_pair(
+    session_id: str,
+    observed_platforms: Iterable[str],
+    *,
+    normalize_platform: Any = None,
+) -> str:
+    """Return the canonical adapter platform when ``observed_platforms`` is exactly
+    ``{custom_umo_instance, one_known_adapter}`` for a private/group UMO, else ``""``.
+    """
+    raw_sid = clean_text(session_id, 240)
+    parts = raw_sid.split(":")
+    if len(parts) < 3:
+        return ""
+    umo_prefix = clean_text(parts[0], 160).casefold()
+    umo_msg_kind = clean_text(parts[1], 80).casefold()
+    if umo_prefix in SYNTHETIC_UMO_PREFIXES or umo_msg_kind not in {"friendmessage", "groupmessage"}:
+        return ""
+    norm_fn = normalize_platform if callable(normalize_platform) else (lambda v: clean_text(v, 80).casefold())
+    umo_plat = norm_fn(umo_prefix)
+    if not umo_plat or umo_plat in KNOWN_ADAPTER_PLATFORMS:
+        return ""
+    raw_by_norm: dict[str, str] = {}
+    for raw in observed_platforms or ():
+        cleaned = clean_text(raw, 80)
+        if not cleaned:
+            continue
+        norm = norm_fn(cleaned)
+        if norm and norm not in raw_by_norm:
+            raw_by_norm[norm] = cleaned
+    if len(raw_by_norm) != 2 or umo_plat not in raw_by_norm:
+        return ""
+    other_norm = next(iter(set(raw_by_norm) - {umo_plat}))
+    if other_norm in KNOWN_ADAPTER_PLATFORMS:
+        return raw_by_norm[other_norm]
+    return ""
 
 
 def _instance_bot_id(instance: str) -> str:
@@ -44,7 +122,7 @@ def qq_companion_source(record: MemoryRecord) -> str:
     instance, sep, user = record.session_id.partition(":FriendMessage:")
     if not instance or not sep or not user or user != record.object.id:
         return ""
-    if record.platform not in {instance, "aiocqhttp"} and record.platform not in QQ_OFFICIAL_PLATFORMS:
+    if record.platform != instance and record.platform.casefold() not in KNOWN_ADAPTER_PLATFORMS:
         return ""
     meta = record.metadata
     if meta.get("group_id") or any(
@@ -60,8 +138,13 @@ def qq_companion_source(record: MemoryRecord) -> str:
     }
     source = _instance_bot_id(instance)
     target = QQ_C2C_SELF_ID
-    # OneBot supplies the native login alongside the V2 subject on shared experiences.
-    if account.isdecimal() and record.owner_bot_id == "bot-" + account:
+    # Native adapters supply the concrete login alongside the V2 subject on shared experiences.
+    if (
+        account
+        and account != instance
+        and account.casefold() not in _PLACEHOLDER_ACCOUNTS
+        and record.owner_bot_id == "bot-" + account
+    ):
         source = record.owner_bot_id
         target = account
     if source not in owners or owners - {source, instance, target, "", "self"}:
@@ -99,9 +182,19 @@ def qq_chat_identity(conn: sqlite3.Connection, session_id: str, source: str) -> 
         return "", ""
     owner = owners.pop()
     platform = platforms.pop()
-    if platform in QQ_OFFICIAL_PLATFORMS and owner == QQ_C2C_SELF_ID and source == _instance_bot_id(instance):
+    platform_cf = platform.casefold()
+    if platform_cf in QQ_OFFICIAL_PLATFORMS and owner == QQ_C2C_SELF_ID and source == _instance_bot_id(instance):
         return owner, platform
-    if platform == "aiocqhttp" and owner.isdecimal() and source == "bot-" + owner:
+    if platform_cf == "aiocqhttp" and owner.isdecimal() and source == "bot-" + owner:
+        return owner, platform
+    if (
+        platform_cf in KNOWN_ADAPTER_PLATFORMS
+        and platform_cf not in QQ_OFFICIAL_PLATFORMS
+        and platform_cf != "aiocqhttp"
+        and owner
+        and owner.casefold() not in _PLACEHOLDER_ACCOUNTS
+        and source in {_instance_bot_id(instance), "bot-" + owner}
+    ):
         return owner, platform
     return "", ""
 

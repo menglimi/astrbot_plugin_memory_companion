@@ -20209,11 +20209,39 @@ class MemoryStore(SummaryBatchStore):
             # An unavailable timeline cannot establish a shared group.
             return False
 
+    _ONEBOT_PARTICIPATION_ALIASES: frozenset[str] = frozenset(
+        {
+            "aiocqhttp",
+            "onebot",
+            "onebot11",
+            "onebot_v11",
+            "onebot_v12",
+            "onebot_qq",
+            "napcat",
+            "napcatqq",
+            "llonebot",
+            "lagrange",
+            "gocq",
+            "gocqhttp",
+            "go_cqhttp",
+            "go-cqhttp",
+        }
+    )
+
     def _has_group_participation_sync(self, ctx: SessionContext, memory: MemoryRecord) -> bool:
         conn, lock = self._timeline_read_connection()
+        ctx_plat = clean_text(ctx.platform, 80)
+        if ctx_plat.casefold() in self._ONEBOT_PARTICIPATION_ALIASES:
+            alias_list = sorted(self._ONEBOT_PARTICIPATION_ALIASES)
+            marks = ",".join("?" for _ in alias_list)
+            plat_sql = f"LOWER(COALESCE(json_extract(metadata, '$.platform'), '')) IN ({marks})"
+            plat_params: tuple[Any, ...] = tuple(alias_list)
+        else:
+            plat_sql = "json_extract(metadata, '$.platform')=?"
+            plat_params = (ctx.platform,)
         with lock:
             row = conn.execute(
-                """
+                f"""
                 SELECT 1 FROM timeline INDEXED BY idx_timeline_subject_event_time
                 WHERE scope='group' AND session_id=? AND subject_id=?
                   AND event_type='user_message' AND object_id=? AND bot_id=?
@@ -20221,12 +20249,20 @@ class MemoryStore(SummaryBatchStore):
                   AND json_valid(metadata)
                   AND json_extract(metadata, '$.participant_user_id')=?
                   AND json_extract(metadata, '$.owner_bot_id')=?
-                  AND json_extract(metadata, '$.platform')=?
+                  AND {plat_sql}
                   AND COALESCE(json_extract(metadata, '$.persona_id'), '')=?
                 LIMIT 1
                 """,
-                (memory.session_id, ctx.user_id, memory.group_id, ctx.bot_id,
-                 ctx.user_id, ctx.bot_id, ctx.platform, ctx.persona_id),
+                (
+                    memory.session_id,
+                    ctx.user_id,
+                    memory.group_id,
+                    ctx.bot_id,
+                    ctx.user_id,
+                    ctx.bot_id,
+                    *plat_params,
+                    ctx.persona_id,
+                ),
             ).fetchone()
         return row is not None
 
