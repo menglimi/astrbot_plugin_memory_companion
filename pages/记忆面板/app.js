@@ -1598,6 +1598,7 @@ function syncPeopleLinks() {
 }
 
 let themeSwitchRaf = 0;
+let themeSwitchRaf2 = 0;
 let themeSwitchTimer = 0;
 
 function applyTheme(theme, options = {}) {
@@ -1609,6 +1610,10 @@ function applyTheme(theme, options = {}) {
     if (themeSwitchRaf && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(themeSwitchRaf);
       themeSwitchRaf = 0;
+    }
+    if (themeSwitchRaf2 && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(themeSwitchRaf2);
+      themeSwitchRaf2 = 0;
     }
     if (themeSwitchTimer && typeof clearTimeout === "function") {
       clearTimeout(themeSwitchTimer);
@@ -1627,6 +1632,10 @@ function applyTheme(theme, options = {}) {
         cancelAnimationFrame(themeSwitchRaf);
         themeSwitchRaf = 0;
       }
+      if (themeSwitchRaf2 && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(themeSwitchRaf2);
+        themeSwitchRaf2 = 0;
+      }
       if (themeSwitchTimer && typeof clearTimeout === "function") {
         clearTimeout(themeSwitchTimer);
         themeSwitchTimer = 0;
@@ -1634,13 +1643,18 @@ function applyTheme(theme, options = {}) {
       root.classList.remove("is-theme-switching");
     };
     if (typeof requestAnimationFrame === "function") {
+      // Double-rAF ensures the browser actually composites the painted theme frame
+      // before transitions re-enable, eliminating the 1-frame card repaint flash.
       themeSwitchRaf = requestAnimationFrame(() => {
         themeSwitchRaf = 0;
-        clearSwitch();
+        themeSwitchRaf2 = requestAnimationFrame(() => {
+          themeSwitchRaf2 = 0;
+          clearSwitch();
+        });
       });
     }
     if (typeof setTimeout === "function") {
-      themeSwitchTimer = setTimeout(clearSwitch, 80);
+      themeSwitchTimer = setTimeout(clearSwitch, 120);
     } else if (!themeSwitchRaf) {
       clearSwitch();
     }
@@ -2159,6 +2173,7 @@ const SCOPE_META = {
 };
 
 const TYPE_LABEL = {
+  core_memory: "核心记忆",
   profile: "画像",
   user_profile: "画像",
   user_habit: "习惯",
@@ -17400,6 +17415,7 @@ function createAclViewHost(nodeRef) {
       aclPolicyDelete: (payload) => apiPost("/acl/policy/delete", payload),
       aclBatch: (payload) => apiPost("/acl/batch", payload),
       updateScopeControl: (values) => apiPost("/config/module/update", { module: "scope_control", values }),
+      updateShortTermConfig: (values) => apiPost("/config/module/update", { module: "conversation_memory_advanced", values }),
     },
     refreshInPlace() {
       invalidatePool();

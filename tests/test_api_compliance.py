@@ -33,7 +33,7 @@ EXPECTED_TOOL_PARAMS = {
     "memory_companion_discover_sources": {"query", "terms", "start_at", "end_at", "limit"},
     "memory_companion_sources": {
         "action", "terms", "start_at", "end_at", "source_ref", "direction",
-        "cursor", "limit", "excerpt_offset", "query_note",
+        "cursor", "limit", "excerpt_offset", "target_scope", "query_note",
     },
     "memory_companion_events": {"plan"},
     "memory_companion_navigate": {

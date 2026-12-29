@@ -25,7 +25,8 @@ _EMPTY_RANGE_HINT = "该时间段无消息，可扩大起止时间或换关键�
 
 def empty_search_hint(*, range_batch_enabled: bool = False) -> str:
     return _EMPTY_SEARCH_HINT_V2 if range_batch_enabled else _EMPTY_SEARCH_HINT
-_ALLOWED_QUERY_FIELDS = frozenset({"action", "terms", "start_at", "end_at", "source_ref", "direction", "excerpt_offset", "cursor", "limit"})
+_ALLOWED_QUERY_FIELDS = frozenset({"action", "terms", "start_at", "end_at", "source_ref", "direction", "excerpt_offset", "cursor", "limit", "target_scope"})
+_ALLOWED_TARGET_SCOPES = frozenset({"current", "authorized_groups", "authorized_all"})
 _LEGACY_TOGETHER_SESSION_PREFIX = "together_companion:"
 _LEGACY_TOGETHER_SHARED_EVENTS = frozenset({"shared_call", "shared_watch", "shared_activity"})
 
@@ -53,7 +54,7 @@ def explain_source_query_error(
     """Return concise self-correcting (detail, hint) for source query rejections."""
     params = parameters if isinstance(parameters, dict) else {}
     action = params.get("action", "search")
-    allowed_actions = ("search", "range", "range_batch", "context", "read") if range_batch_enabled else ("search", "range", "context", "read")
+    allowed_actions = ("search", "range", "recent", "range_batch", "context", "read") if range_batch_enabled else ("search", "range", "recent", "context", "read")
     if action not in allowed_actions:
         action = "search"
     code = str(error_code or "").strip()
@@ -121,13 +122,23 @@ def explain_source_query_error(
         )
     if code == "unsupported_action":
         supported_label = (
-            "'search'、'range'、'range_batch'、'context' 或 'read'"
+            "'search'、'range'、'recent'、'range_batch'、'context' 或 'read'"
             if range_batch_enabled
-            else "'search'、'range'、'context' 或 'read'"
+            else "'search'、'range'、'recent'、'context' 或 'read'"
         )
         return (
             "不支持的 action 参数值",
             f"action 仅支持 {supported_label}。",
+        )
+    if code == "unsupported_target_scope":
+        return (
+            "不支持的 target_scope 参数值",
+            "target_scope 仅支持 'current'、'authorized_groups' 或 'authorized_all'。",
+        )
+    if code == "recent_requires_no_filters":
+        return (
+            "action='recent' 不能同时传 terms、start_at、end_at、source_ref 或 excerpt_offset",
+            "读取近期往返请仅传 action='recent'（可选 target_scope 与 limit）。",
         )
     if code == "source_query_v2_not_offered":
         return (
@@ -142,7 +153,7 @@ def explain_source_query_error(
     if code == "unknown_parameter":
         return (
             "包含未定义的参数字段",
-            "仅支持 action、terms、start_at、end_at、source_ref、direction、cursor、limit、excerpt_offset。",
+            "仅支持 action、terms、start_at、end_at、source_ref、direction、cursor、limit、excerpt_offset、target_scope。",
         )
     if code == "invalid_limit":
         return (
@@ -216,7 +227,7 @@ def diagnose_source_query_parameters(
     allow_batch = advertise_batch or (
         range_batch_enabled is None and isinstance(raw_action, str) and raw_action.strip() == "range_batch"
     )
-    allowed_actions = {"search", "range", "range_batch", "context", "read"} if allow_batch else {"search", "range", "context", "read"}
+    allowed_actions = {"search", "range", "recent", "range_batch", "context", "read"} if allow_batch else {"search", "range", "recent", "context", "read"}
     if not isinstance(raw_action, str) or raw_action.strip() not in allowed_actions:
         return explain_source_query_error(
             "unsupported_action",
@@ -233,6 +244,9 @@ def diagnose_source_query_parameters(
     direction = parameters.get("direction", "around")
     if not isinstance(direction, str) or direction not in {"around", "before", "after"}:
         return explain_source_query_error("unsupported_direction", parameters, range_batch_enabled=advertise_batch)
+    target_scope = parameters.get("target_scope", "current")
+    if target_scope not in (None, "") and (not isinstance(target_scope, str) or target_scope.strip() not in _ALLOWED_TARGET_SCOPES):
+        return explain_source_query_error("unsupported_target_scope", parameters, range_batch_enabled=advertise_batch)
 
     terms = parameters.get("terms")
     if terms is not None and (
@@ -265,6 +279,9 @@ def diagnose_source_query_parameters(
             end_dt = datetime.fromisoformat(end_at.strip().replace("Z", "+00:00"))
             if start_dt >= end_dt:
                 return explain_source_query_error("time_range_reversed_or_empty", parameters, range_batch_enabled=allow_batch)
+    elif action == "recent":
+        if terms or start_at or end_at or source_ref or direction != "around" or offset:
+            return explain_source_query_error("recent_requires_no_filters", parameters, range_batch_enabled=advertise_batch)
     elif action == "search":
         if source_ref or direction != "around":
             return explain_source_query_error("source_ref_direction_require_context", parameters, range_batch_enabled=advertise_batch)
@@ -352,14 +369,19 @@ class SourceQuery:
     source_ref: str = ""
     direction: str = "around"
     excerpt_offset: int = 0
+    target_scope: str = "current"
 
     @classmethod
     def parse(cls, value: dict[str, Any]) -> "SourceQuery":
-        if set(value) - {"action", "terms", "start_at", "end_at", "source_ref", "direction", "excerpt_offset"}:
+        if set(value) - {"action", "terms", "start_at", "end_at", "source_ref", "direction", "excerpt_offset", "target_scope"}:
             raise SourceQueryError("unknown_parameter")
         action = _text(value.get("action", "search"), 20)
-        if action not in {"search", "range", "context", "read"}:
+        if action not in {"search", "range", "recent", "context", "read"}:
             raise SourceQueryError("unsupported_action")
+        raw_scope = value.get("target_scope", "current")
+        target_scope = "current" if raw_scope is None or raw_scope == "" else _text(raw_scope, 32)
+        if target_scope not in _ALLOWED_TARGET_SCOPES:
+            raise SourceQueryError("unsupported_target_scope")
         terms = value.get("terms")
         if terms is None:
             terms = []
@@ -394,11 +416,14 @@ class SourceQuery:
             raise SourceQueryError("source_ref_direction_require_context")
         elif offset:
             raise SourceQueryError("excerpt_offset_requires_read")
+        elif action == "recent":
+            if terms or start or end:
+                raise SourceQueryError("recent_requires_no_filters")
         elif action == "search" and not terms:
             raise SourceQueryError("search_requires_terms")
         elif action == "range" and (terms or not start or not end):
             raise SourceQueryError("range_requires_start_end_without_terms")
-        return cls(action, terms, start, end, source_ref, direction, offset)
+        return cls(action, terms, start, end, source_ref, direction, offset, target_scope)
 
     def as_dict(self) -> dict[str, Any]:
         value = asdict(self)
@@ -524,11 +549,14 @@ def source_visible(
     metadata: dict[str, Any],
     *,
     group_policy: dict[str, Any] | None = None,
+    target_scope: str = "current",
+    trusted_private_policy: dict[str, Any] | None = None,
 ) -> bool:
     """Never derive raw-source authority from a parent summary or supplied ID."""
     if ctx.scope not in {"private", "group"} or not ctx.session_id:
         return False
-    if _legacy_together_source_visible(ctx, row, metadata):
+    norm_scope = clean_text(target_scope, 32) or "current"
+    if norm_scope != "authorized_groups" and _legacy_together_source_visible(ctx, row, metadata):
         return True
     if row.get("event_type") not in {"user_message", "bot_response"}:
         return False
@@ -544,7 +572,11 @@ def source_visible(
     persona_id = clean_text(metadata.get("persona_id"), 96)
     if persona_id not in {"", "legacy"} and persona_id != clean_text(ctx.persona_id, 96):
         return False
-    if row.get("scope") == ctx.scope and row.get("session_id") == ctx.session_id:
+    if (
+        norm_scope != "authorized_groups"
+        and row.get("scope") == ctx.scope
+        and row.get("session_id") == ctx.session_id
+    ):
         if row.get("event_type") == "bot_response" and row.get("subject_id") != owner:
             return False
         if ctx.scope == "private":
@@ -557,29 +589,69 @@ def source_visible(
         elif not ctx.group_id or row.get("object_id") != ctx.group_id:
             return False
         return True
-    # Private chat with explicit group visibility / ACL authorization may read
-    # ONLY the current speaker's own messages from authorized groups; never
-    # expose another group member's messages or bot replies.
+
+    # Trusted-group private->group authorized reads (when target_scope="authorized_all" in a trusted group).
+    if (
+        ctx.scope == "group"
+        and norm_scope == "authorized_all"
+        and isinstance(trusted_private_policy, dict)
+        and trusted_private_policy.get("enabled")
+        and row.get("scope") == "private"
+    ):
+        allowed_owners = {
+            clean_text(u, 120)
+            for u in (trusted_private_policy.get("allowed_private_owners") or ())
+            if clean_text(u, 120)
+        }
+        if not allowed_owners:
+            return False
+        if trusted_private_policy.get("redact", True):
+            if clean_text(metadata.get("sensitivity"), 32).lower() in {"private", "restricted", "high"}:
+                return False
+        obj_id = clean_text(row.get("object_id"), 120)
+        part_id = clean_text(metadata.get("participant_user_id"), 120)
+        if obj_id not in allowed_owners:
+            return False
+        if part_id and part_id not in allowed_owners:
+            return False
+        if row.get("event_type") == "user_message":
+            return clean_text(row.get("subject_id"), 120) in allowed_owners
+        return clean_text(row.get("subject_id"), 120) == owner
+
+    # Private chat with explicit group visibility / ACL authorization:
+    # - target_scope="current": legacy behavior (user_message only)
+    # - target_scope in {"authorized_groups", "authorized_all"}: paired user_message + bot_response
+    #   strictly for this speaker (never another group member's messages or replies).
     policy = _authorized_group_read_policy(ctx, group_policy)
     if policy is None:
         return False
     allow_all, allowed_groups, denied_groups = policy
-    if row.get("scope") != "group" or row.get("event_type") != "user_message":
-        return False
-    if not ctx.user_id or row.get("subject_id") != ctx.user_id:
-        return False
-    if clean_text(metadata.get("participant_user_id"), 120) not in {"", ctx.user_id}:
+    if row.get("scope") != "group":
         return False
     row_group_id = clean_text(row.get("object_id"), 120)
     if not row_group_id or row_group_id in denied_groups:
         return False
-    return allow_all or row_group_id in allowed_groups
+    if not (allow_all or row_group_id in allowed_groups):
+        return False
+    if row.get("event_type") == "user_message":
+        if not ctx.user_id or row.get("subject_id") != ctx.user_id:
+            return False
+        return clean_text(metadata.get("participant_user_id"), 120) in {"", ctx.user_id}
+    if row.get("event_type") == "bot_response" and norm_scope in {"authorized_groups", "authorized_all"}:
+        return (
+            bool(ctx.user_id)
+            and clean_text(row.get("subject_id"), 120) == owner
+            and clean_text(metadata.get("participant_user_id"), 120) == ctx.user_id
+        )
+    return False
 
 
 def source_partition(
     ctx: Any,
     *,
     group_policy: dict[str, Any] | None = None,
+    target_scope: str = "current",
+    trusted_private_policy: dict[str, Any] | None = None,
 ) -> tuple[str, list[str]]:
     """SQL equivalent of source_visible, applied before page/candidate limits."""
     if ctx.scope not in {"private", "group"} or not all((ctx.session_id, ctx.bot_id, ctx.platform)) or ctx.bot_id == "self":
@@ -588,12 +660,54 @@ def source_partition(
     if not target:
         raise SourceQueryError("source_scope_unavailable")
     # Invalid legacy metadata is unavailable, never re-attributed to the caller.
+    norm_scope = clean_text(target_scope, 32) or "current"
     meta = "CASE WHEN json_valid(t.metadata) THEN t.metadata ELSE '{}' END"
     def field(name: str) -> str:
         return f"COALESCE(json_extract({meta}, '$.{name}'), '')"
+
+    # Group scope (optionally including trusted-group private->group authorized reads for authorized_all)
+    if ctx.scope == "group":
+        common_clauses = [
+            f"{field('owner_bot_id')}=?",
+            f"{field('platform')}=?",
+            f"{field('persona_id')} IN ('', 'legacy', ?)",
+            f"{field('bot_id')} IN ('',?)",
+        ]
+        params: list[str] = [ctx.bot_id, ctx.platform, ctx.persona_id, ctx.bot_id]
+        group_branch = (
+            "(t.scope='group' AND t.session_id=? AND t.object_id=? "
+            "AND t.event_type IN ('user_message','bot_response') "
+            "AND (t.event_type!='bot_response' OR t.subject_id=?))"
+        )
+        params.extend([ctx.session_id, target, ctx.bot_id])
+        if (
+            norm_scope == "authorized_all"
+            and isinstance(trusted_private_policy, dict)
+            and trusted_private_policy.get("enabled")
+            and trusted_private_policy.get("allowed_private_owners")
+        ):
+            owners = sorted({clean_text(u, 120) for u in trusted_private_policy["allowed_private_owners"] if clean_text(u, 120)})
+            omarks = ",".join("?" for _ in owners)
+            priv_conds = [
+                "t.scope='private'",
+                f"t.object_id IN ({omarks})",
+                "t.event_type IN ('user_message','bot_response')",
+                f"(t.event_type!='user_message' OR t.subject_id IN ({omarks}))",
+                "(t.event_type!='bot_response' OR t.subject_id=?)",
+                f"({field('participant_user_id')}='' OR {field('participant_user_id')} IN ({omarks}))",
+            ]
+            priv_params: list[str] = [*owners, *owners, ctx.bot_id, *owners]
+            if trusted_private_policy.get("redact", True):
+                priv_conds.append(f"LOWER({field('sensitivity')}) NOT IN ('private','restricted','high')")
+            priv_branch = "(" + " AND ".join(priv_conds) + ")"
+            return " AND ".join([*common_clauses, f"({group_branch} OR {priv_branch})"]), [*params, *priv_params]
+        return " AND ".join([*common_clauses, group_branch]), params
+
     policy = _authorized_group_read_policy(ctx, group_policy)
-    legacy_together = _legacy_together_source_sql(ctx, field)
+    legacy_together = _legacy_together_source_sql(ctx, field) if norm_scope != "authorized_groups" else None
     if policy is None:
+        if norm_scope == "authorized_groups":
+            return "1=0", []
         clauses = [
             "t.scope=?", "t.session_id=?", "t.object_id=?",
             "t.event_type IN ('user_message','bot_response')",
@@ -602,11 +716,10 @@ def source_partition(
             f"{field('persona_id')} IN ('', 'legacy', ?)",
             f"{field('bot_id')} IN ('',?)",
             "(t.event_type!='bot_response' OR t.subject_id=?)",
+            "(t.event_type!='user_message' OR t.subject_id=?)",
+            f"{field('participant_user_id')} IN ('',?)",
         ]
-        params = [ctx.scope, ctx.session_id, target, ctx.bot_id, ctx.platform, ctx.persona_id, ctx.bot_id, ctx.bot_id]
-        if ctx.scope == "private":
-            clauses.extend(["(t.event_type!='user_message' OR t.subject_id=?)", f"{field('participant_user_id')} IN ('',?)"])
-            params.extend([ctx.user_id, ctx.user_id])
+        params = [ctx.scope, ctx.session_id, target, ctx.bot_id, ctx.platform, ctx.persona_id, ctx.bot_id, ctx.bot_id, ctx.user_id, ctx.user_id]
         standard = " AND ".join(clauses)
         if legacy_together is not None:
             legacy_clause, legacy_params = legacy_together
@@ -627,27 +740,41 @@ def source_partition(
         "AND (t.event_type!='user_message' OR t.subject_id=?) "
         f"AND {field('participant_user_id')} IN ('',?))"
     )
-    params.extend([ctx.session_id, ctx.user_id, ctx.bot_id, ctx.user_id, ctx.user_id])
-    group_conditions = [
-        "t.scope='group'",
-        "t.event_type='user_message'",
-        "t.subject_id=?",
-        f"{field('participant_user_id')} IN ('',?)",
-        "t.object_id!=''",
-    ]
-    params.extend([ctx.user_id, ctx.user_id])
+    pair_bot = norm_scope in {"authorized_groups", "authorized_all"}
+    if pair_bot:
+        group_conditions = [
+            "t.scope='group'",
+            "t.object_id!=''",
+            "("
+            f"(t.event_type='user_message' AND t.subject_id=? AND {field('participant_user_id')} IN ('',?)) "
+            f"OR (t.event_type='bot_response' AND t.subject_id=? AND {field('participant_user_id')}=?)"
+            ")",
+        ]
+        group_params: list[str] = [ctx.user_id, ctx.user_id, ctx.bot_id, ctx.user_id]
+    else:
+        group_conditions = [
+            "t.scope='group'",
+            "t.event_type='user_message'",
+            "t.subject_id=?",
+            f"{field('participant_user_id')} IN ('',?)",
+            "t.object_id!=''",
+        ]
+        group_params = [ctx.user_id, ctx.user_id]
     if allow_all:
         if denied_groups:
             ordered_denied = sorted(denied_groups)
             marks = ",".join("?" for _ in ordered_denied)
             group_conditions.append(f"t.object_id NOT IN ({marks})")
-            params.extend(ordered_denied)
+            group_params.extend(ordered_denied)
     else:
         ordered_allowed = sorted(allowed_groups)
         marks = ",".join("?" for _ in ordered_allowed)
         group_conditions.append(f"t.object_id IN ({marks})")
-        params.extend(ordered_allowed)
+        group_params.extend(ordered_allowed)
     group_branch = "(" + " AND ".join(group_conditions) + ")"
+    if norm_scope == "authorized_groups":
+        return " AND ".join([*common_clauses, group_branch]), [*params, *group_params]
+    params.extend([ctx.session_id, ctx.user_id, ctx.bot_id, ctx.user_id, ctx.user_id, *group_params])
     standard = " AND ".join([*common_clauses, f"({private_branch} OR {group_branch})"])
     if legacy_together is not None:
         legacy_clause, legacy_params = legacy_together
@@ -675,6 +802,11 @@ async def query_sources(service: Any, event: Any, *, cursor: str = "", limit: in
             if ctx.scope == "private" and hasattr(service, "_authorized_private_group_read_policy")
             else None
         )
+        trusted_private_policy = (
+            await service._trusted_group_private_read_policy(ctx)
+            if ctx.scope == "group" and hasattr(service, "_trusted_group_private_read_policy")
+            else None
+        )
         source_partition(ctx, group_policy=group_policy)  # Reject unknown authority before querying.
         cursor = _text(cursor, 160)
         turn_key = service._reconstruction_budget_key(event, ctx)
@@ -688,10 +820,11 @@ async def query_sources(service: Any, event: Any, *, cursor: str = "", limit: in
             if raw_cursor_action is None or (isinstance(raw_cursor_action, str) and raw_cursor_action.strip() in ("", "cursor")):
                 raw_cursor_action = "search"
             if (
-                set(parameters) - {"action", "terms", "start_at", "end_at", "source_ref", "direction", "excerpt_offset"}
+                set(parameters) - {"action", "terms", "start_at", "end_at", "source_ref", "direction", "excerpt_offset", "target_scope"}
                 or any(parameters.get(name) for name in ("terms", "start_at", "end_at", "source_ref", "excerpt_offset"))
                 or raw_cursor_action != "search"
                 or parameters.get("direction", "around") != "around"
+                or parameters.get("target_scope", "current") not in ("", None, "current")
             ):
                 raise SourceQueryError("cursor_requires_no_query_parameters")
             async with service._reconstruction_lock:
@@ -727,20 +860,129 @@ async def query_sources(service: Any, event: Any, *, cursor: str = "", limit: in
         policy = await service.store.memory_revision()
         if previous and policy != previous["policy_revision"]:
             raise SourceQueryError("cursor_invalid")
-        page = await service.store.query_source_page(
-            ctx, query, limit=page_limit,
-            boundary=previous["boundary"] if previous else None,
-            expected_revision=previous["source_revision"] if previous else None,
-            group_policy=group_policy,
-        )
-        if time.monotonic() > expires_at or not service._scope_feature_enabled(ctx, "recall"):
-            raise SourceQueryError("source_query_expired_or_disabled")
-        if policy != await service.store.memory_revision() or page["revision"] != await service.store.source_revision():
-            raise SourceQueryError("source_changed_retry")
-        sources = [value for row in page["rows"] if (value := service._serialize_navigation_source(
-            ctx, row, excerpt_offset=query.excerpt_offset, terms=query.terms,
-            group_policy=group_policy,
-        ))]
+
+        def _buffered_source_item(entry: Any, *, excerpt_offset: int = 0) -> dict[str, Any] | None:
+            full_text = service.injection._redact_sensitive_text(clean_text(entry.message_text, 2000))
+            if not full_text:
+                return None
+            buf_id = "tl_buf_" + stable_fingerprint(
+                "buf", entry.session_id, entry.message_id, entry.observed_at, full_text[:800]
+            )[:16]
+            start_off = max(0, min(len(full_text), int(excerpt_offset or 0)))
+            end_off = min(len(full_text), start_off + 800)
+            return {
+                "source_ref": f"timeline:{buf_id}",
+                "source_version": "buf1",
+                "source_kind": "buffered_group_message",
+                "speaker_role": "user",
+                "speaker_id": entry.user_id,
+                "message_at": entry.observed_at,
+                "message_at_local": service._local_time_label(entry.observed_at) if hasattr(service, "_local_time_label") else entry.observed_at,
+                "recorded_at": entry.observed_at,
+                "time_basis": "timeline_observation_not_event_occurrence",
+                "excerpt": full_text[start_off:end_off],
+                "excerpt_offset": start_off,
+                "excerpt_end": end_off,
+                "next_excerpt_offset": end_off if end_off < len(full_text) else None,
+                "excerpt_truncated": start_off > 0 or end_off < len(full_text),
+                "capture_truncated": None,
+            }
+
+        def _peek_authorized_buffered_entries(fetch_limit: int) -> list[Any]:
+            gpol = _authorized_group_read_policy(ctx, group_policy)
+            window = getattr(service, "_group_capture_window", None)
+            if gpol is None or window is None or not callable(getattr(window, "peek_recent_user_messages", None)):
+                return []
+            allow_all_g, allowed_g, denied_g = gpol
+            excluded_g = service._cross_window_excluded_groups(ctx) if hasattr(service, "_cross_window_excluded_groups") else frozenset()
+            return window.peek_recent_user_messages(
+                clean_text(ctx.user_id, 120),
+                bot_id=clean_text(ctx.bot_id, 120),
+                platform=clean_text(ctx.platform, 80),
+                persona_id=clean_text(getattr(ctx, "persona_id", ""), 96),
+                strict_persona=True,
+                excluded_group_ids=excluded_g,
+                denied_group_ids=denied_g,
+                allowed_group_ids=None if allow_all_g else allowed_g,
+                limit=fetch_limit,
+            )
+
+        if query.action in {"context", "read"} and query.source_ref.startswith("timeline:tl_buf_"):
+            if ctx.scope != "private":
+                raise SourceQueryError("source_unavailable")
+            buffered_all = _peek_authorized_buffered_entries(32)
+            anchor_idx = -1
+            anchor_item: dict[str, Any] | None = None
+            for idx, entry in enumerate(buffered_all):
+                candidate = _buffered_source_item(entry, excerpt_offset=query.excerpt_offset if query.action == "read" else 0)
+                if candidate is not None and candidate["source_ref"] == query.source_ref:
+                    anchor_idx = idx
+                    anchor_item = candidate
+                    break
+            if anchor_idx < 0 or anchor_item is None:
+                raise SourceQueryError("source_unavailable")
+            if query.action == "read":
+                sources = [anchor_item]
+            else:
+                anchor_session = buffered_all[anchor_idx].session_id
+                same_session = [e for e in buffered_all if e.session_id == anchor_session]
+                items = [it for e in same_session if (it := _buffered_source_item(e)) is not None]
+                pos = next((i for i, it in enumerate(items) if it["source_ref"] == query.source_ref), 0)
+                if query.direction == "before":
+                    sources = items[max(0, pos - page_limit) : pos]
+                elif query.direction == "after":
+                    sources = items[pos + 1 : pos + 1 + page_limit]
+                else:
+                    before_n = (page_limit - 1) // 2
+                    after_n = page_limit - 1 - before_n
+                    sources = items[max(0, pos - before_n) : pos + 1 + after_n]
+            page = {
+                "rows": [],
+                "continuations": {},
+                "revision": await service.store.source_revision(),
+                "read_count": len(sources),
+                "path": "source_" + query.action,
+            }
+        else:
+            page = await service.store.query_source_page(
+                ctx, query, limit=page_limit,
+                boundary=previous["boundary"] if previous else None,
+                expected_revision=previous["source_revision"] if previous else None,
+                group_policy=group_policy,
+                trusted_private_policy=trusted_private_policy,
+            )
+            if time.monotonic() > expires_at or not service._scope_feature_enabled(ctx, "recall"):
+                raise SourceQueryError("source_query_expired_or_disabled")
+            if policy != await service.store.memory_revision() or page["revision"] != await service.store.source_revision():
+                raise SourceQueryError("source_changed_retry")
+            sources = [value for row in page["rows"] if (value := service._serialize_navigation_source(
+                ctx, row, excerpt_offset=query.excerpt_offset, terms=query.terms,
+                group_policy=group_policy,
+                target_scope=query.target_scope,
+                trusted_private_policy=trusted_private_policy,
+            ))]
+            # For action="recent" on authorized groups in private chat, merge read-only peeked
+            # GroupCaptureWindow silent messages (0 DB writes).
+            if (
+                query.action == "recent"
+                and ctx.scope == "private"
+                and query.target_scope in {"authorized_groups", "authorized_all"}
+                and not previous
+            ):
+                buffered = _peek_authorized_buffered_entries(page_limit)
+                existing_excerpts = {clean_text(item.get("excerpt"), 200) for item in sources}
+                for entry in reversed(buffered):
+                    item = _buffered_source_item(entry)
+                    if item is None:
+                        continue
+                    key_snip = clean_text(item["excerpt"], 200)
+                    if key_snip in existing_excerpts:
+                        continue
+                    existing_excerpts.add(key_snip)
+                    sources.append(item)
+                if buffered:
+                    sources.sort(key=lambda item: item.get("message_at") or "", reverse=True)
+                    sources = sources[:page_limit]
         cursors: dict[str, str] = {}
         async with service._reconstruction_lock:
             state = service._reconstruction_states.get(turn_key)
@@ -754,16 +996,21 @@ async def query_sources(service: Any, event: Any, *, cursor: str = "", limit: in
                     "source_revision": page["revision"], "policy_revision": policy, "expires_at": expires_at,
                 }
                 cursors[direction] = token
+        coverage_scope = (
+            "authorized_groups"
+            if query.target_scope == "authorized_groups"
+            else ("authorized_all" if query.target_scope == "authorized_all" else "current_session_only")
+        )
         coverage = {
-            "scope": "current_session_only", "time_basis": "message_observation",
+            "scope": coverage_scope, "time_basis": "message_observation",
             "start_at": query.start_at, "end_at": query.end_at, "interval": "[start,end)",
             "order": "message_time_asc" if query.action == "context" else ("single_message" if query.action == "read" else "message_time_desc"),
             "selection": "literal_terms_any" if query.action == "search" else query.action,
             "more_available": bool(cursors), "source_revision": page["revision"],
             "read_count": page["read_count"], "returned_count": len(sources),
-            "suppressed_count": len(page["rows"]) - len(sources),
+            "suppressed_count": max(0, len(page["rows"]) - len(sources)),
             "excerpt_truncated_count": sum(value["excerpt_truncated"] for value in sources),
-            "event_coverage": "not_established", "path": page["path"],
+            "event_coverage": "not_established", "path": "recent_sources" if query.action == "recent" else page["path"],
             "unknown_message_time": "excluded_from_time_order",
         }
         usage = {"step": budget["step"], "remaining_steps": budget["remaining_steps"],

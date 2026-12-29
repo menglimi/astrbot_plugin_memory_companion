@@ -16,6 +16,7 @@ strictly bounded by MemoryCompanion's ``ScopeEnvelope`` privacy wall:
 from __future__ import annotations
 
 from array import array
+import asyncio
 import base64
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -51,6 +52,9 @@ EVENT_OBSERVED_IMAGE_REFS_ATTR = "_memory_observed_image_asset_ids"
 EVENT_OBSERVED_NEW_IMAGE_REFS_ATTR = "_memory_observed_new_image_asset_ids"
 TIMELINE_IMAGE_ASSET_IDS_KEY = "image_asset_ids"
 TIMELINE_IMAGE_REFS_KEY = "image_refs"
+COMPANION_V2_IMAGE_OBSERVATIONS_KEY = "_companion_v2_image_observations"
+COMPANION_VISION_CAPTION_READY_EVENT = "vision.caption.ready"
+_READY_CAPTION_STATUSES: frozenset[str] = frozenset({"", "ready", "ok", "cached"})
 
 _IMAGE_CAPTION_TAG_RE = re.compile(
     r"<image_caption>(.*?)</image_caption>",
@@ -95,6 +99,19 @@ class ImageMemoryMatch:
     match_kind: str = "dhash_near"  # exact_sha256 | dhash_near | caption_vector
     hamming_distance: int | None = None
     similarity: float = 1.0
+
+
+@dataclass(slots=True)
+class CompanionImageObservation:
+    sha256: str = ""
+    md5: str = ""
+    dhash64: str = ""
+    caption: str = ""
+    caption_status: str = ""
+    thumb_path: str = ""
+    is_sticker: bool = False
+    message_id: str = ""
+    image_bytes: bytes | None = None
 
 
 def compute_sha256_hex(image_bytes: bytes) -> str:
@@ -270,13 +287,191 @@ def _collect_caption_values(raw: Any, *, max_chars: int = 320) -> list[str]:
     return []
 
 
+def _attachment_mask(event: Any) -> list[bool]:
+    """Read only the current message's structured image and sticker markers."""
+    obj = getattr(event, "message_obj", None)
+    raw = getattr(obj, "raw_message", None)
+    chain = raw.get("message") if isinstance(raw, Mapping) else None
+    if not isinstance(chain, (tuple, list)):
+        chain = getattr(obj, "message", None)
+    if not chain and callable(getattr(event, "get_messages", None)):
+        try:
+            chain = event.get_messages()
+        except (AttributeError, TypeError, ValueError):
+            return []
+    mask: list[bool] = []
+    for segment in chain if isinstance(chain, (list, tuple)) else ():
+        if isinstance(segment, Mapping):
+            if segment.get("type") != "image":
+                continue
+            info = segment.get("data")
+            source = info if isinstance(info, Mapping) else segment
+            sticker = source.get("emoji_id") or source.get("emoji_package_id")
+            subtype, summary = source.get("sub_type"), source.get("summary")
+        elif type(segment).__name__.casefold() == "image":
+            sticker = getattr(segment, "emoji_id", None) or getattr(segment, "emoji_package_id", None)
+            subtype, summary = getattr(segment, "sub_type", None), getattr(segment, "summary", None)
+        else:
+            continue
+        mask.append(not sticker and str(subtype) != "1" and clean_text(summary, 40) not in {"[动画表情]", "[表情]"})
+    if not mask:
+        extra = getattr(event, "extra", None)
+        payloads = extra.get("_memory_inbound_images") if isinstance(extra, Mapping) else None
+        if isinstance(payloads, (tuple, list)):
+            mask = [True for blob in payloads if blob]
+    return mask
+
+
+def _photo_captions(mask: list[bool], captions: list[str]) -> list[str]:
+    if not mask:
+        return captions
+    if all(mask) and len(captions) <= len(mask):
+        return captions
+    if len(captions) != len(mask):
+        return []
+    return [text for text, photo in zip(captions, mask) if photo]
+
+
+def _host_photo_captions(req: Any) -> list[str]:
+    """Read complete host-generated parts, never tags embedded in ordinary text."""
+    from .sensitive_data import redact_sensitive_text
+
+    parts = getattr(req, "extra_user_content_parts", None)
+    if not isinstance(parts, (list, tuple)):
+        return []
+    found: list[str] = []
+    for part in parts:
+        text = getattr(part, "text", None)
+        if isinstance(text, str) and _IMAGE_CAPTION_TAG_RE.fullmatch(text.strip()):
+            found.extend(redact_sensitive_text(value) for value in _extract_caption_tags(text))
+    return found
+
+
+def current_photo_terms(event: Any, req: Any) -> list[str]:
+    """Use a description for retrieval only while its current attachments are present."""
+    all_v2 = extract_companion_v2_image_observations(
+        event=event,
+        req=req,
+        max_images=4,
+        include_stickers=True,
+        load_local_bytes=False,
+    )
+    if all_v2:
+        photo_v2 = [obs.caption for obs in all_v2 if not obs.is_sticker and obs.caption]
+        if photo_v2:
+            return list(dict.fromkeys(photo_v2[:4]))
+        if all(obs.is_sticker for obs in all_v2):
+            return []
+    found = _host_photo_captions(req)
+    if not found:
+        return []
+    mask = _attachment_mask(event)
+    if not any(mask):
+        return []
+    captions = _photo_captions(mask, found)
+    return list(dict.fromkeys(captions[:4]))
+
+
+def _raw_companion_v2_observations(event: Any = None, req: Any = None) -> list[Mapping[str, Any]]:
+    """Read structured ``_companion_v2_image_observations`` from event.extra or req."""
+    raw: Any = None
+    if event is not None:
+        extra = getattr(event, "extra", None)
+        if isinstance(extra, Mapping):
+            raw = extra.get(COMPANION_V2_IMAGE_OBSERVATIONS_KEY)
+    if not isinstance(raw, (list, tuple)) and req is not None:
+        raw = getattr(req, COMPANION_V2_IMAGE_OBSERVATIONS_KEY, None)
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [item for item in raw if isinstance(item, Mapping)]
+
+
+def extract_companion_v2_image_observations(
+    event: Any = None,
+    req: Any = None,
+    *,
+    max_images: int = 4,
+    include_stickers: bool = False,
+    load_local_bytes: bool = True,
+) -> list[CompanionImageObservation]:
+    """Parse native ``private_companion`` v2 image observations without breaking standalone fallback."""
+    from .sensitive_data import redact_sensitive_text
+
+    raw_items = _raw_companion_v2_observations(event=event, req=req)
+    if not raw_items:
+        return []
+    cap = max(1, int(max_images or 4))
+    out: list[CompanionImageObservation] = []
+    seen_keys: set[str] = set()
+    for item in raw_items:
+        is_sticker = bool(item.get("is_sticker"))
+        if is_sticker and not include_stickers:
+            continue
+        sha = clean_text(item.get("sha256") or item.get("content_sha256"), 128).lower()
+        md5 = clean_text(item.get("md5"), 64).lower()
+        dhash = clean_text(item.get("dhash64"), 32).lower()
+        status = clean_text(item.get("caption_status"), 32).lower()
+        thumb_path = clean_text(item.get("thumb_path"), 512)
+        message_id = clean_text(item.get("message_id"), 160)
+        caption = ""
+        if status in _READY_CAPTION_STATUSES:
+            raw_cap = _clean_image_caption_candidate(item.get("caption"), max_chars=320)
+            if raw_cap:
+                caption = redact_sensitive_text(raw_cap)
+        raw_bytes: bytes | None = None
+        if load_local_bytes and thumb_path:
+            raw_bytes = _decode_local_image_source(thumb_path)
+            if raw_bytes:
+                if not sha:
+                    sha = compute_sha256_hex(raw_bytes)
+                if not dhash:
+                    dhash = compute_dhash64(raw_bytes) or ""
+        dedup_key = sha or dhash or md5 or thumb_path or (f"cap:{caption}" if caption else "")
+        if not dedup_key or dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        out.append(
+            CompanionImageObservation(
+                sha256=sha,
+                md5=md5,
+                dhash64=dhash,
+                caption=caption,
+                caption_status=status,
+                thumb_path=thumb_path,
+                is_sticker=is_sticker,
+                message_id=message_id,
+                image_bytes=raw_bytes,
+            )
+        )
+        if len(out) >= cap:
+            break
+    return out
+
+
+def extract_companion_v2_probe_hashes(
+    event: Any = None,
+    req: Any = None,
+    *,
+    max_images: int = 4,
+) -> list[tuple[str, str]]:
+    """Return deduplicated ``(sha256, dhash64)`` probes from Companion V2 observations."""
+    obs_list = extract_companion_v2_image_observations(
+        event=event,
+        req=req,
+        max_images=max_images,
+        include_stickers=False,
+        load_local_bytes=False,
+    )
+    return [(obs.sha256, obs.dhash64) for obs in obs_list if obs.sha256 or obs.dhash64]
+
+
 def _collect_turn_image_captions(
     event: Any = None,
     req: Any = None,
     *,
     max_images: int = 4,
 ) -> list[str]:
-    """Collect explicit VLM / multimodal image captions from AstrBot request and event context."""
+    """Collect explicit VLM / multimodal image captions from Companion V2, AstrBot request, and event context."""
     cap = max(1, int(max_images or 4))
     captions: list[str] = []
 
@@ -286,6 +481,18 @@ def _collect_turn_image_captions(
                 captions.append(item)
                 if len(captions) >= cap:
                     return
+
+    v2_obs = extract_companion_v2_image_observations(
+        event=event,
+        req=req,
+        max_images=cap,
+        include_stickers=False,
+        load_local_bytes=False,
+    )
+    if v2_obs:
+        _extend([obs.caption for obs in v2_obs if obs.caption])
+        if len(captions) >= cap:
+            return captions
 
     if req is not None:
         parts = getattr(req, "extra_user_content_parts", None)
@@ -338,11 +545,13 @@ def extract_inbound_image_entries(
     *,
     max_images: int = 4,
 ) -> list[tuple[bytes, str]]:
-    """Collect deduplicated ``(image_bytes, caption)`` pairs from AstrBot request/event."""
+    """Collect deduplicated ``(image_bytes, caption)`` pairs from Companion V2 or AstrBot request/event."""
     cap = max(1, int(max_images or 4))
     raw_items: list[tuple[str, bytes]] = []
     seen_sha: set[str] = set()
     seg_caption_by_sha: dict[str, str] = {}
+    v2_caption_by_sha: dict[str, str] = {}
+    v2_sticker_shas: set[str] = set()
 
     def _add(raw: bytes | None, seg_caption: str = "") -> None:
         if not raw:
@@ -355,6 +564,23 @@ def extract_inbound_image_entries(
         if digest not in seen_sha and len(raw_items) < cap:
             seen_sha.add(digest)
             raw_items.append((digest, raw))
+
+    v2_all = extract_companion_v2_image_observations(
+        event=event,
+        req=req,
+        max_images=cap * 2,
+        include_stickers=True,
+        load_local_bytes=True,
+    )
+    for obs in v2_all:
+        if obs.is_sticker:
+            if obs.sha256:
+                v2_sticker_shas.add(obs.sha256)
+            continue
+        if obs.sha256 and obs.caption:
+            v2_caption_by_sha[obs.sha256] = obs.caption
+        if obs.image_bytes:
+            _add(obs.image_bytes, seg_caption=obs.caption)
 
     if req is not None:
         for url_or_bytes in getattr(req, "image_urls", None) or ():
@@ -385,11 +611,14 @@ def extract_inbound_image_entries(
     turn_captions = _collect_turn_image_captions(event=event, req=req, max_images=cap)
     entries: list[tuple[bytes, str]] = []
     for idx, (digest, raw) in enumerate(raw_items[:cap]):
-        caption = ""
-        if idx < len(turn_captions):
-            caption = turn_captions[idx]
-        elif len(turn_captions) == 1:
-            caption = turn_captions[0]
+        if digest in v2_sticker_shas:
+            continue
+        caption = v2_caption_by_sha.get(digest, "")
+        if not caption:
+            if idx < len(turn_captions):
+                caption = turn_captions[idx]
+            elif len(turn_captions) == 1:
+                caption = turn_captions[0]
         if not caption:
             caption = seg_caption_by_sha.get(digest, "")
         entries.append((raw, caption))
@@ -786,20 +1015,36 @@ def parse_iso_utc(value: Any) -> datetime | None:
 async def record_image_observation(
     store: Any,
     *,
-    image_bytes: bytes,
+    image_bytes: bytes = b"",
     ctx: SessionContext,
     caption: str = "",
     memory_id: str = "",
     embedding: Sequence[float] | None = None,
+    embedding_space: str = "",
     visibility: str = "",
     max_hamming: int = DEFAULT_DHASH_MAX_HAMMING,
+    content_sha256: str = "",
+    dhash64: str = "",
 ) -> dict[str, Any] | None:
-    """Compute dHash + SHA-256 and upsert/deduplicate within the caller's ScopeEnvelope."""
-    if not image_bytes or not callable(getattr(store, "upsert_image_asset", None)):
+    """Compute dHash + SHA-256 (or reuse precomputed digests) and upsert within ScopeEnvelope."""
+    del embedding_space
+    if not callable(getattr(store, "upsert_image_asset", None)):
         return None
-    sha256_hex = compute_sha256_hex(image_bytes)
-    dhash_hex = compute_dhash64(image_bytes) or ""
+    sha256_hex = clean_text(content_sha256, 128).lower()
+    dhash_hex = clean_text(dhash64, 32).lower()
+    if image_bytes and (not sha256_hex or not dhash_hex):
+        def _compute_digests() -> tuple[str, str]:
+            return (
+                sha256_hex or compute_sha256_hex(image_bytes),
+                dhash_hex or (compute_dhash64(image_bytes) or ""),
+            )
+
+        sha256_hex, dhash_hex = await asyncio.to_thread(_compute_digests)
+    if not sha256_hex and not dhash_hex:
+        return None
     env = ScopeEnvelope.from_context(ctx)
+    if env.has_attribution_conflict:
+        return None
     effective_vis = clean_text(visibility, 32)
     if not effective_vis:
         effective_vis = "group_public" if env.is_group else "private_pair"
@@ -826,7 +1071,9 @@ async def recall_visual_memories(
     *,
     ctx: SessionContext,
     image_bytes_list: Sequence[bytes] = (),
+    probe_digests: Sequence[tuple[str, str]] = (),
     query_embedding: Sequence[float] | None = None,
+    embedding_space: str = "",
     limit: int = DEFAULT_VISUAL_HINT_LIMIT,
     max_hamming: int = DEFAULT_DHASH_MAX_HAMMING,
     min_caption_similarity: float = DEFAULT_CAPTION_MIN_SIMILARITY,
@@ -834,10 +1081,11 @@ async def recall_visual_memories(
     exclude_asset_ids: Sequence[str] | set[str] | frozenset[str] = (),
 ) -> tuple[list[ImageMemoryMatch], float]:
     """Recall scoped visual memories by perceptual dHash (<=6 bits) or caption embedding."""
+    del embedding_space
     t0 = time.perf_counter()
     if not callable(getattr(store, "list_scoped_image_assets", None)):
         return [], 0.0
-    if not image_bytes_list and not query_embedding:
+    if not image_bytes_list and not probe_digests and not query_embedding:
         return [], 0.0
 
     env = ScopeEnvelope.from_context(ctx)
@@ -861,12 +1109,21 @@ async def recall_visual_memories(
 
     excluded = {clean_text(x, 120) for x in (exclude_asset_ids or ()) if clean_text(x, 120)}
 
-    # Pre-hash inbound images
-    probe_hashes: list[tuple[str, str | None]] = [
-        (compute_sha256_hex(blob), compute_dhash64(blob))
-        for blob in (image_bytes_list or ())
-        if blob
-    ]
+    # Pre-hash inbound images off the event loop + include precomputed Companion V2 (sha256, dhash64) probes
+    raw_blobs = [blob for blob in (image_bytes_list or ()) if blob]
+    if raw_blobs:
+        probe_hashes: list[tuple[str, str | None]] = await asyncio.to_thread(
+            lambda: [(compute_sha256_hex(blob), compute_dhash64(blob)) for blob in raw_blobs]
+        )
+    else:
+        probe_hashes = []
+    seen_probes: set[tuple[str, str]] = {(s, d or "") for s, d in probe_hashes}
+    for raw_sha, raw_dh in probe_digests or ():
+        s = clean_text(raw_sha, 128).lower()
+        d = clean_text(raw_dh, 32).lower()
+        if (s or d) and (s, d) not in seen_probes:
+            seen_probes.add((s, d))
+            probe_hashes.append((s, d or None))
     safe_hamming = max(0, int(max_hamming))
     best_by_id: dict[str, ImageMemoryMatch] = {}
 

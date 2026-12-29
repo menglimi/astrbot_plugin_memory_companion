@@ -883,6 +883,22 @@ def build_laya_gate_status_snapshot(
         )
     except Exception:
         worthiness_enabled = True
+    try:
+        p5_bridge_gate = _config_bool(
+            config,
+            "private_companion_bridge.enable_p5_b1_bridge_gate",
+            False,
+        )
+    except Exception:
+        p5_bridge_gate = False
+    try:
+        temporal_llm_fallback = _config_bool(
+            config,
+            "retrieval.temporal_llm_fallback_enabled",
+            False,
+        )
+    except Exception:
+        temporal_llm_fallback = False
 
     port = resolve_laya_decision_port(context=context) if context is not None else None
     port_attached = port is not None
@@ -915,7 +931,9 @@ def build_laya_gate_status_snapshot(
         "write_gate_engine": write_engine,
         "write_gate_async_timeout_seconds": write_async_timeout,
         "enable_p5_b1_recall_gate": p5_recall_gate,
+        "enable_p5_b1_bridge_gate": p5_bridge_gate,
         "summary_worthiness_gate_enabled": worthiness_enabled,
+        "temporal_llm_fallback_enabled": temporal_llm_fallback,
         "laya_port_attached": port_attached,
         "laya_port_ready": port_ready,
         "laya_background_write_port_ready": bg_write_port_ready,

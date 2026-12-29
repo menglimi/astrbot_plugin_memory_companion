@@ -309,7 +309,7 @@ class PersonMemoryWiringTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((await store.set_private_card_link(**link, action="link"))["changed"])
             with patch.object(store, "person_weight", wraps=store.person_weight) as get_weight:
                 card = await service._compose_person_card_block(ctx)
-                get_weight.assert_awaited_once_with(user_id="main", platform="telegram", bot_id="b1")
+                get_weight.assert_awaited_once_with(user_id="main", platform="telegram", bot_id="b1", persona_id="")
             self.assertIn("小石头", card)
             self.assertIn("老朋友", card)
             for scope, bot, strict in (("private", "b2", False), ("private", "b1", True), ("group", "b1", False)):

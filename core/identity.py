@@ -381,17 +381,8 @@ def identity_merge_enabled() -> bool:
         return False
 
 
-def canonical_user_id(user_id):
-    """把同一人在不同平台的账号归一到主 id（补丁）。
-
-    映射表放在插件数据目录：data/plugin_data/astrbot_plugin_memory_companion/identity_alias.json
-    形如 {"ou_xxx": "302578963"}；文件改动后会在短 TTL 刷新周期内生效。
-    """
-    value = clean_text(user_id, 120)
-    if not value:
-        return value
-    if not identity_merge_enabled():
-        return value
+def _load_identity_alias_map() -> dict[str, str]:
+    """读取缓存的跨平台身份别名映射表（仅在 identity_merge_enabled() 开启时调用）。"""
     try:
         ttl = _identity_cache_ttl()
         now = time.monotonic()
@@ -402,7 +393,7 @@ def canonical_user_id(user_id):
                 and _ALIAS_CACHE._checked_key == _alias_cache_key()
                 and (now - _ALIAS_CACHE._checked_at) < ttl
             ):
-                return _ALIAS_CACHE["map"].get(value, value)
+                return dict(_ALIAS_CACHE["map"])
             path = _identity_alias_path()
             sig_path, mtime_ns, size = _stat_file_signature(path)
             cached_path = _ALIAS_CACHE.get("path")
@@ -412,14 +403,14 @@ def canonical_user_id(user_id):
             if cached_path == sig_path and cached_mtime == mtime_ns and cached_size == size:
                 _ALIAS_CACHE._checked_at = now
                 _ALIAS_CACHE._checked_key = fresh_key
-                return _ALIAS_CACHE["map"].get(value, value)
+                return dict(_ALIAS_CACHE["map"])
             if mtime_ns is None:
                 _ALIAS_CACHE._commit(
                     {"path": sig_path, "mtime": None, "size": None, "map": {}},
                     checked_at=now,
                     checked_key=fresh_key,
                 )
-                return value
+                return {}
             with open(sig_path, "r", encoding="utf-8-sig") as fh:
                 raw = json.load(fh)
             mapping: dict[str, str] = {}
@@ -434,9 +425,39 @@ def canonical_user_id(user_id):
                 checked_at=now,
                 checked_key=fresh_key,
             )
-            return mapping.get(value, value)
+            return dict(mapping)
     except Exception:
+        return {}
+
+
+def canonical_user_id(user_id):
+    """把同一人在不同平台的账号归一到主 id（补丁）。
+
+    映射表放在插件数据目录：data/plugin_data/astrbot_plugin_memory_companion/identity_alias.json
+    形如 {"ou_xxx": "302578963"}；文件改动后会在短 TTL 刷新周期内生效。
+    """
+    value = clean_text(user_id, 120)
+    if not value or not identity_merge_enabled():
         return value
+    return _load_identity_alias_map().get(value, value)
+
+
+def identity_alias_group(user_id: Any) -> tuple[str, tuple[str, ...]]:
+    """返回 ``(canonical_id, confirmed_alias_ids)``；仅基于显式 ``identity_alias.json``，绝不按昵称猜测。"""
+    value = clean_text(user_id, 120)
+    if not value:
+        return "", ()
+    if not identity_merge_enabled():
+        return value, (value,)
+    mapping = _load_identity_alias_map()
+    canonical = mapping.get(value, value)
+    members: list[str] = [value]
+    if canonical and canonical not in members:
+        members.append(canonical)
+    for src, dst in sorted(mapping.items()):
+        if dst == canonical and src not in members:
+            members.append(src)
+    return canonical, tuple(members)
 
 async def maybe_await(value: Any) -> Any:
     if inspect.isawaitable(value):

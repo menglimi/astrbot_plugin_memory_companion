@@ -795,6 +795,9 @@ def detect_private_companion_request(req: Any) -> dict[str, Any]:
     has_v2_group_context = has_v2_group_markers or bool(v2_sections & _COMPANION_V2_GROUP_CONTEXT_SECTIONS)
     has_v2_external_memory = bool(v2_sections & _COMPANION_V2_EXTERNAL_MEMORY_SECTIONS)
 
+    raw_cw_cov = str(getattr(req, "_companion_v2_cross_window_coverage", "") or "").strip().lower()
+    cross_window_coverage = raw_cw_cov if raw_cw_cov in {"none", "signal_only", "user_only_topics", "full_turns"} else ""
+
     return {
         "has_any": bool("private_companion_" in surface or markers or fragments or has_v2),
         "has_v2": has_v2,
@@ -805,6 +808,7 @@ def detect_private_companion_request(req: Any) -> dict[str, Any]:
         "has_self_timeline": "<!-- private_companion_self_timeline_v1 -->" in surface or has_v2_self_timeline,
         "has_user_profile": has_v2_user_profile,
         "has_cross_window": has_v2_cross_window,
+        "cross_window_coverage": cross_window_coverage,
         "has_address_hint": has_v2_address_hint,
         "has_external_memory": has_v2_external_memory,
         "has_recall_query": "<!-- private_companion_recall_query_v1 -->" in surface,

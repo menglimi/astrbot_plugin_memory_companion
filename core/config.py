@@ -74,6 +74,15 @@ class ConfigView:
         "conversation_memory.cross_window_group_to_private_enabled": (
             "conversation_memory_advanced.cross_window_group_to_private_enabled",
         ),
+        "conversation_memory.trusted_group_recent_private_mode": (
+            "conversation_memory_advanced.trusted_group_recent_private_mode",
+        ),
+        "conversation_memory.trusted_group_recent_private_owner_only": (
+            "conversation_memory_advanced.trusted_group_recent_private_owner_only",
+        ),
+        "conversation_memory.trusted_group_recent_private_redact": (
+            "conversation_memory_advanced.trusted_group_recent_private_redact",
+        ),
         "conversation_memory.cross_window_private_to_group_enabled": (
             "conversation_memory_advanced.cross_window_private_to_group_enabled",
         ),

@@ -748,6 +748,7 @@ class InjectionStalenessAndCrossWindowDedupTests(unittest.IsolatedAsyncioTestCas
                     prompt="什么情况",
                 )
                 req._companion_v2_injected_sections = frozenset({"role_state", "cross_window"})
+                req._companion_v2_cross_window_coverage = "full_turns"
 
                 await service.inject_memories(ctx, req)
 
@@ -771,6 +772,7 @@ class InjectionStalenessAndCrossWindowDedupTests(unittest.IsolatedAsyncioTestCas
                     prompt="什么情况",
                 )
                 req2._companion_v2_injected_sections = frozenset({"role_state", "cross_window"})
+                req2._companion_v2_cross_window_coverage = "full_turns"
                 await service.inject_memories(ctx, req2)
                 self.assertEqual("", captured.get("cross", ""))
             finally:
