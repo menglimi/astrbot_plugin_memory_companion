@@ -1471,7 +1471,9 @@ async def _call_text_chat_filtered(
         kwargs["tools"] = tools
     if tool_choice is not None and ("tool_choice" in names or has_var_kw):
         kwargs["tool_choice"] = tool_choice
-    return await provider.text_chat(**kwargs)
+    from .stream_fallback import call_text_chat_with_stream_fallback
+
+    return await call_text_chat_with_stream_fallback(provider, kwargs)
 
 
 async def _dispatch_native_query(
@@ -2263,8 +2265,22 @@ async def call_structured_json(
                 provider_id=effective_provider_id,
             )
 
-        # Extract JSON dict (forced tool_use first, then unified raw_decode parser).
+        # Extract JSON dict (forced tool_use first, then schema-validated text tool-call
+        # recovery for weak relays emitting <tool_call>/<invoke>/DSML tags, then raw_decode).
         parsed = _extract_tool_call_dict(resp)
+        if parsed is None and bounded_text and (
+            "<tool_call" in bounded_text.lower()
+            or "<invoke" in bounded_text.lower()
+            or "dsml" in bounded_text.lower()
+        ):
+            from .text_tool_call_recovery import recover_text_tool_calls
+
+            recovery = recover_text_tool_calls(
+                bounded_text,
+                {_ANTHROPIC_EMIT_TOOL_NAME: schema, schema_name: schema},
+            )
+            if recovery.calls:
+                parsed = dict(recovery.calls[0].arguments)
         if parsed is not None and not bounded_text:
             bounded_text = json.dumps(parsed, ensure_ascii=False)
         if parsed is None:

@@ -1,0 +1,588 @@
+"""Pure-NumPy 2-stage 8-bit Scalar Quantization (SQ8) coarse filter + exact float32 rerank.
+
+Compresses dense embedding matrices to 1 byte/dim (``uint8`` codes + per-dim
+``float32`` ``min_vals`` / ``scale``), cutting vector RAM by ~4x vs ``float32``
+while guaranteeing exact Stage-2 cosine precision:
+  - Stage 1: chunked vectorized SQ8 asymmetric inner-product coarse filter ->
+    Top-M (default ``coarse_top_k >= 64``, tier-scaled up to 256 / custom 2048),
+    bounding temporary float32 scratch buffers to <= 2 MiB per query;
+  - Stage 2: exact ``float32`` cosine rerank over the Stage-1 candidates.
+
+Zero external dependencies beyond NumPy (no FAISS required).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import threading
+import time
+from typing import Any, Callable, Sequence
+
+try:
+    import numpy as np
+except Exception:  # pragma: no cover - optional bare fallback
+    np = None  # type: ignore[assignment]
+
+VALID_SQ8_MODES = ("off", "auto", "sq8_rerank")
+DEFAULT_SQ8_AUTO_THRESHOLD = 2000
+MIN_SQ8_COARSE_TOP_K = 32
+MAX_SQ8_COARSE_TOP_K = 2048
+_SCRATCH_BUDGET_BYTES = 2 * 1024 * 1024  # 2 MiB cap for chunked uint8->f32 scoring
+
+# Generous per-tier SQ8 coarse candidate counts (before Stage-2 exact float32 rerank).
+TIER_SQ8_COARSE_TOP_K: dict[str, int] = {
+    "eco": 64,
+    "compat": 96,
+    "balanced": 128,
+    "turbo": 256,
+}
+
+
+@dataclass(frozen=True)
+class Sq8SearchStats:
+    """Telemetry snapshot emitted by 2-stage SQ8 coarse->exact search."""
+
+    active: bool
+    mode: str
+    total_vectors: int
+    coarse_candidates: int
+    exact_reranked: int
+    stage1_ms: float
+    stage2_ms: float
+    memory_bytes: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "active": bool(self.active),
+            "mode": self.mode,
+            "total_vectors": int(self.total_vectors),
+            "coarse_candidates": int(self.coarse_candidates),
+            "exact_reranked": int(self.exact_reranked),
+            "stage1_ms": round(float(self.stage1_ms), 3),
+            "stage2_ms": round(float(self.stage2_ms), 3),
+            "memory_bytes": int(self.memory_bytes),
+        }
+
+
+def normalize_sq8_mode(value: Any, *, default: str = "auto") -> str:
+    text = str(value or "").strip().lower()
+    if text in VALID_SQ8_MODES:
+        return text
+    return default
+
+
+def should_activate_sq8(
+    mode: Any,
+    vector_count: int,
+    *,
+    auto_threshold: int = DEFAULT_SQ8_AUTO_THRESHOLD,
+) -> bool:
+    norm = normalize_sq8_mode(mode, default="auto")
+    if np is None or vector_count <= 0:
+        return False
+    if norm == "off":
+        return False
+    if norm == "sq8_rerank":
+        return vector_count >= 2
+    return vector_count >= max(64, int(auto_threshold or DEFAULT_SQ8_AUTO_THRESHOLD))
+
+
+def _chunk_rows_for_dim(dim: int) -> int:
+    row_bytes = max(4, int(dim) * 4)
+    return max(64, min(2048, _SCRATCH_BUDGET_BYTES // row_bytes))
+
+
+class PureNumpySQ8Index:
+    """Per-dimension 8-bit scalar quantized vector index with incremental append."""
+
+    def __init__(self) -> None:
+        self._ids: list[str] = []
+        self._dim: int = 0
+        self._min_vals: Any = None  # float32[D]
+        self._scale: Any = None  # float32[D] (0.0 for constant/zero-span dims)
+        self._codes: Any = None  # uint8[N, D]
+
+    @property
+    def size(self) -> int:
+        return len(self._ids)
+
+    @property
+    def dim(self) -> int:
+        return self._dim
+
+    @property
+    def memory_bytes(self) -> int:
+        total = 0
+        for arr in (self._codes, self._min_vals, self._scale):
+            if arr is not None:
+                total += int(arr.nbytes)
+        return total
+
+    @classmethod
+    def fit(cls, ids: Sequence[str], matrix: Any) -> "PureNumpySQ8Index":
+        """Fit per-dimension uint8 quantization using bounded chunked passes (<= 2 MiB scratch)."""
+        if np is None:
+            raise RuntimeError("numpy is required for PureNumpySQ8Index")
+        raw = matrix if (hasattr(matrix, "ndim") and hasattr(matrix, "shape")) else np.asarray(matrix, dtype=np.float32)
+        if getattr(raw, "ndim", 0) != 2 or int(raw.shape[0]) != len(ids):
+            raise ValueError("matrix must have shape (len(ids), dim)")
+        n, d = int(raw.shape[0]), int(raw.shape[1])
+        index = cls()
+        index._ids = [str(i) for i in ids]
+        index._dim = d
+        if n == 0 or d == 0:
+            index._min_vals = np.zeros((d,), dtype=np.float32)
+            index._scale = np.zeros((d,), dtype=np.float32)
+            index._codes = np.zeros((0, d), dtype=np.uint8)
+            return index
+
+        chunk_rows = _chunk_rows_for_dim(d)
+        min_vals = np.full((d,), np.inf, dtype=np.float32)
+        max_vals = np.full((d,), -np.inf, dtype=np.float32)
+
+        # Pass 1: compute L2-normalized per-dimension min/max in bounded chunks.
+        for start in range(0, n, chunk_rows):
+            end = min(n, start + chunk_rows)
+            tile = np.asarray(raw[start:end], dtype=np.float32)
+            norms = np.linalg.norm(tile, axis=1, keepdims=True)
+            unit = tile / np.where(norms > 1e-12, norms, 1.0)
+            np.minimum(min_vals, unit.min(axis=0), out=min_vals)
+            np.maximum(max_vals, unit.max(axis=0), out=max_vals)
+
+        span = max_vals - min_vals
+        # Store 0.0 for constant (zero-span) dimensions so fit() and append() share exact semantics.
+        scale = np.where(span > 1e-8, span / 255.0, 0.0).astype(np.float32)
+        safe_scale = np.where(scale > 1e-12, scale, 1.0).astype(np.float32)
+        inv_scale = np.where(scale > 1e-12, 1.0 / safe_scale, 0.0).astype(np.float32)
+
+        # Pass 2: quantize directly into preallocated uint8[N, D] without full float32 copy.
+        codes = np.empty((n, d), dtype=np.uint8)
+        for start in range(0, n, chunk_rows):
+            end = min(n, start + chunk_rows)
+            tile = np.asarray(raw[start:end], dtype=np.float32)
+            norms = np.linalg.norm(tile, axis=1, keepdims=True)
+            unit = tile / np.where(norms > 1e-12, norms, 1.0)
+            scaled = (unit - min_vals) * inv_scale
+            np.clip(np.rint(scaled), 0.0, 255.0, out=scaled)
+            codes[start:end] = scaled.astype(np.uint8)
+
+        index._min_vals = min_vals
+        index._scale = scale
+        index._codes = codes
+        return index
+
+    def append(self, ids: Sequence[str], matrix: Any) -> None:
+        """Append new normalized vectors using current quantization bounds without full refit."""
+        if np is None or not ids:
+            return
+        arr = np.asarray(matrix, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        if self.size == 0:
+            built = self.fit(ids, arr)
+            self._ids = built._ids
+            self._dim = built._dim
+            self._min_vals = built._min_vals
+            self._scale = built._scale
+            self._codes = built._codes
+            return
+        if arr.shape[1] != self._dim:
+            raise ValueError(f"dimension mismatch: expected {self._dim}, got {arr.shape[1]}")
+        norms = np.linalg.norm(arr, axis=1, keepdims=True)
+        unit = arr / np.where(norms > 1e-12, norms, 1.0)
+        # Matches fit(): zero-span dimensions have self._scale == 0.0 -> inv_scale == 0.0 -> code == 0.
+        safe_scale = np.where(self._scale > 1e-12, self._scale, 1.0).astype(np.float32)
+        inv_scale = np.where(self._scale > 1e-12, 1.0 / safe_scale, 0.0).astype(np.float32)
+        new_codes = np.clip(np.rint((unit - self._min_vals) * inv_scale), 0.0, 255.0).astype(np.uint8)
+        self._codes = np.vstack([self._codes, new_codes])
+        self._ids.extend(str(i) for i in ids)
+
+    def dequantize_rows(self, indices: Sequence[int] | Any, *, dtype: Any = None) -> Any:
+        """Reconstruct approximate vectors for selected row indices on demand."""
+        if np is None or self._codes is None:
+            return None
+        target_dtype = dtype if dtype is not None else np.float32
+        sub = self._codes[indices]
+        recon = self._min_vals + sub.astype(np.float32) * self._scale
+        return recon.astype(target_dtype, copy=False)
+
+    def _chunked_dot_scores(self, weighted_q: Any, base_bias: float, idx_arr: Any = None) -> Any:
+        """Compute ``base_bias + codes @ weighted_q`` using a bounded <= 2 MiB float32 scratch tile."""
+        chunk_rows = _chunk_rows_for_dim(self._dim)
+        if idx_arr is not None:
+            total = int(idx_arr.size)
+            scores = np.empty((total,), dtype=np.float32)
+            buf = np.empty((min(chunk_rows, total), self._dim), dtype=np.float32)
+            for start in range(0, total, chunk_rows):
+                end = min(total, start + chunk_rows)
+                m = end - start
+                tile = buf[:m]
+                np.copyto(tile, self._codes[idx_arr[start:end]], casting="unsafe")
+                scores[start:end] = tile @ weighted_q
+            scores += base_bias
+            return scores
+
+        total = self.size
+        scores = np.empty((total,), dtype=np.float32)
+        buf = np.empty((min(chunk_rows, total), self._dim), dtype=np.float32)
+        for start in range(0, total, chunk_rows):
+            end = min(total, start + chunk_rows)
+            m = end - start
+            tile = buf[:m]
+            np.copyto(tile, self._codes[start:end], casting="unsafe")
+            scores[start:end] = tile @ weighted_q
+        scores += base_bias
+        return scores
+
+    def coarse_top_k(
+        self,
+        query: Any,
+        *,
+        coarse_k: int = 64,
+        allowed_indices: Any = None,
+    ) -> tuple[list[int], list[str], float]:
+        """Stage-1 chunked asymmetric SQ8 dot product: ``dot(q, min + code * scale)``."""
+        started = time.perf_counter()
+        if np is None or self.size == 0:
+            return [], [], 0.0
+        q = np.asarray(query, dtype=np.float32).reshape(-1)
+        if q.shape[0] != self._dim:
+            return [], [], 0.0
+        q_norm = float(np.linalg.norm(q))
+        if q_norm <= 1e-12:
+            return [], [], 0.0
+        q = q / q_norm
+
+        # Asymmetric exact-query vs quantized-code inner product:
+        # dot(q, min_vals + codes * scale) = dot(q, min_vals) + codes @ (q * scale)
+        base_bias = float(np.dot(q, self._min_vals))
+        weighted_q = (q * self._scale).astype(np.float32)
+
+        if allowed_indices is not None:
+            idx_arr = np.asarray(allowed_indices, dtype=np.int64)
+            if idx_arr.size == 0:
+                return [], [], (time.perf_counter() - started) * 1000.0
+            scores = self._chunked_dot_scores(weighted_q, base_bias, idx_arr=idx_arr)
+            take = min(max(1, int(coarse_k)), int(idx_arr.size))
+            if take < scores.shape[0]:
+                part = np.argpartition(scores, -take)[-take:]
+                top_local = part[np.argsort(scores[part])[::-1]]
+            else:
+                top_local = np.argsort(scores)[::-1]
+            chosen_idx = [int(idx_arr[i]) for i in top_local]
+        else:
+            scores = self._chunked_dot_scores(weighted_q, base_bias)
+            take = min(max(1, int(coarse_k)), self.size)
+            if take < self.size:
+                part = np.argpartition(scores, -take)[-take:]
+                top_idx = part[np.argsort(scores[part])[::-1]]
+            else:
+                top_idx = np.argsort(scores)[::-1]
+            chosen_idx = [int(i) for i in top_idx]
+
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        return chosen_idx, [self._ids[i] for i in chosen_idx], elapsed_ms
+
+    def search_two_stage(
+        self,
+        query: Any,
+        *,
+        exact_vectors: Any | None = None,
+        exact_loader: Callable[[Sequence[int], Sequence[str]], Any] | None = None,
+        top_k: int = 10,
+        coarse_k: int = 64,
+        allowed_indices: Any = None,
+        mode: str = "sq8_rerank",
+    ) -> tuple[list[tuple[str, float]], Sq8SearchStats]:
+        """2-stage SQ8 coarse filter followed by Stage-2 EXACT float32 cosine rerank."""
+        if np is None or self.size == 0:
+            return [], Sq8SearchStats(False, mode, 0, 0, 0, 0.0, 0.0, self.memory_bytes)
+        k = max(1, int(top_k or 10))
+        eff_coarse = max(k, min(self.size, max(MIN_SQ8_COARSE_TOP_K, int(coarse_k or 64))))
+        chosen_idx, chosen_ids, stage1_ms = self.coarse_top_k(
+            query,
+            coarse_k=eff_coarse,
+            allowed_indices=allowed_indices,
+        )
+        if not chosen_idx:
+            return [], Sq8SearchStats(True, mode, self.size, 0, 0, stage1_ms, 0.0, self.memory_bytes)
+
+        s2_start = time.perf_counter()
+        q = np.asarray(query, dtype=np.float32).reshape(-1)
+        q_norm = float(np.linalg.norm(q))
+        if q_norm <= 1e-12:
+            return [], Sq8SearchStats(True, mode, self.size, len(chosen_idx), 0, stage1_ms, 0.0, self.memory_bytes)
+        q_unit = q / q_norm
+
+        cand_mat: Any = None
+        if exact_loader is not None:
+            loaded = exact_loader(chosen_idx, chosen_ids)
+            if loaded is not None:
+                cand_mat = np.asarray(loaded, dtype=np.float32)
+        if cand_mat is None and exact_vectors is not None:
+            exact_arr = np.asarray(exact_vectors, dtype=np.float32)
+            cand_mat = exact_arr[chosen_idx]
+        if cand_mat is None:
+            # Dequantize fallback only if neither exact_loader nor exact_vectors was supplied.
+            cand_mat = self.dequantize_rows(chosen_idx, dtype=np.float32)
+
+        if cand_mat.ndim == 1:
+            cand_mat = cand_mat.reshape(1, -1)
+        c_norms = np.linalg.norm(cand_mat, axis=1, keepdims=True)
+        cand_unit = cand_mat / np.where(c_norms > 1e-12, c_norms, 1.0)
+        exact_scores = cand_unit @ q_unit
+
+        order = np.argsort(exact_scores)[::-1][:k]
+        results = [(chosen_ids[int(i)], float(exact_scores[int(i)])) for i in order]
+        stage2_ms = (time.perf_counter() - s2_start) * 1000.0
+        stats = Sq8SearchStats(
+            active=True,
+            mode=mode,
+            total_vectors=self.size,
+            coarse_candidates=len(chosen_idx),
+            exact_reranked=len(chosen_idx),
+            stage1_ms=stage1_ms,
+            stage2_ms=stage2_ms,
+            memory_bytes=self.memory_bytes,
+        )
+        return results, stats
+
+
+_SQ8_SEARCH_CTX = threading.local()
+
+
+def begin_sq8_search_context(
+    mode: str,
+    coarse_top_k: int,
+    *,
+    exact_loader: Callable[[Sequence[str], int], Any] | None = None,
+    compact_dense: bool = False,
+    total_vectors: int = 0,
+) -> None:
+    _SQ8_SEARCH_CTX.active = {
+        "mode": normalize_sq8_mode(mode, default="auto"),
+        "coarse_top_k": max(MIN_SQ8_COARSE_TOP_K, min(MAX_SQ8_COARSE_TOP_K, int(coarse_top_k or 128))),
+        "exact_loader": exact_loader,
+        "compact_dense": bool(compact_dense and exact_loader is not None),
+        "total_snapshot_vectors": max(0, int(total_vectors or 0)),
+        "seen_index_ids": set(),
+        "stats": None,
+    }
+
+
+def set_sq8_search_total_vectors(total_vectors: int) -> None:
+    """Record the total vector count across all blocks in the active partition/snapshot."""
+    ctx = getattr(_SQ8_SEARCH_CTX, "active", None)
+    if isinstance(ctx, dict):
+        ctx["total_snapshot_vectors"] = max(0, int(total_vectors or 0))
+
+
+def end_sq8_search_context() -> dict[str, Any] | None:
+    ctx = getattr(_SQ8_SEARCH_CTX, "active", None)
+    _SQ8_SEARCH_CTX.active = None
+    if isinstance(ctx, dict) and isinstance(ctx.get("stats"), dict):
+        return ctx["stats"]
+    return None
+
+
+def _read_block_matrix(block: Any) -> Any:
+    """Safely read ``VectorBlock.matrix`` (property on real blocks, callable on legacy stubs)."""
+    mat_attr = getattr(block, "matrix", None)
+    if callable(mat_attr):
+        return mat_attr()
+    return mat_attr
+
+
+def _extract_root_rows(
+    root: Any,
+    root_indices: Sequence[int],
+    chosen_ids: Sequence[str],
+    external_loader: Callable[[Sequence[str], int], Any] | None,
+    sq8_index: PureNumpySQ8Index,
+) -> Any:
+    """Fetch exact float32 vectors ONLY for the ``coarse_k`` Stage-2 candidates."""
+    # Prefer in-memory root dense matrix slice if still resident (zero SQLite roundtrip, tiny slice).
+    root_mat = getattr(root, "_matrix", None)
+    if root_mat is not None and getattr(root_mat, "ndim", 0) == 2:
+        return np.asarray(root_mat[list(root_indices)], dtype=np.float32)
+
+    # If root was compacted to SQ8-only (no resident float32 matrix), load exact rows from SQLite.
+    if external_loader is not None:
+        loaded = external_loader(chosen_ids, sq8_index.dim)
+        if isinstance(loaded, dict):
+            if loaded:
+                base = np.asarray(
+                    sq8_index.dequantize_rows(list(root_indices), dtype=np.float32),
+                    dtype=np.float32,
+                ).copy()
+                for pos, mid in enumerate(chosen_ids):
+                    exact_v = loaded.get(mid)
+                    if exact_v is not None and len(exact_v) == sq8_index.dim:
+                        base[pos] = np.asarray(exact_v, dtype=np.float32)
+                return base
+        elif loaded is not None and getattr(loaded, "shape", None) == (len(chosen_ids), sq8_index.dim):
+            return loaded
+
+    # Fallback: read raw bytes only for the chosen rows if `_values` exists without forcing full matrix.
+    raw_vals = getattr(root, "_values", b"")
+    if raw_vals and getattr(root, "dimension", 0) > 0:
+        mat = _read_block_matrix(root)
+        if mat is not None and getattr(mat, "ndim", 0) == 2:
+            return np.asarray(mat[list(root_indices)], dtype=np.float32)
+
+    # Last resort: dequantize from SQ8 codes.
+    return sq8_index.dequantize_rows(list(root_indices), dtype=np.float32)
+
+
+def maybe_block_top_k_sq8(
+    block: Any,
+    query: Sequence[float],
+    *,
+    top_k: int,
+    threshold: float = -1.0,
+    excluded_types: frozenset[str] = frozenset(),
+    ref_filter: Callable[[Any], bool] | None = None,
+) -> list[tuple[float, Any]] | None:
+    """Execute real 2-stage SQ8 coarse -> exact float32 rerank on a ``VectorBlock`` when active."""
+    ctx = getattr(_SQ8_SEARCH_CTX, "active", None)
+    if not isinstance(ctx, dict) or np is None:
+        return None
+    refs = getattr(block, "refs", ())
+    n_vecs = len(refs)
+    if n_vecs < 2:
+        return None
+    mode = str(ctx.get("mode") or "auto")
+    total_snapshot_vectors = int(ctx.get("total_snapshot_vectors") or 0)
+    if not should_activate_sq8(mode, max(n_vecs, total_snapshot_vectors)):
+        return None
+
+    is_view = bool(getattr(block, "is_view", False)) and getattr(block, "parent_block", None) is not None
+    root = block.parent_block if is_view else block
+    root_refs = getattr(root, "refs", ())
+    root_n = len(root_refs)
+    dim = int(getattr(root, "dimension", 0) or getattr(block, "dimension", 0) or 0)
+    if root_n <= 0 or dim <= 0:
+        return None
+
+    # Cache SQ8 index ONCE on the root VectorBlock so all queries & scope views share it.
+    index = getattr(root, "_sq8_index", None)
+    if not isinstance(index, PureNumpySQ8Index) or index.size != root_n or index.dim != dim:
+        root_mat = _read_block_matrix(root)
+        if root_mat is None or getattr(root_mat, "ndim", 0) != 2 or int(root_mat.shape[0]) != root_n:
+            return None
+        index = PureNumpySQ8Index.fit([r.memory_id for r in root_refs], root_mat)
+        setattr(root, "_sq8_index", index)
+        if ctx.get("compact_dense") and callable(getattr(root, "compact_to_sq8", None)):
+            root.compact_to_sq8(index)
+    elif (
+        ctx.get("compact_dense")
+        and callable(getattr(root, "compact_to_sq8", None))
+        and (getattr(root, "_matrix", None) is not None or bool(getattr(root, "_values", b"")))
+    ):
+        root.compact_to_sq8(index)
+
+    # Map view rows and optional filters directly onto root indices without copying the view matrix.
+    allowed_indices: Any = None
+    if is_view:
+        row_indices = block.row_indices
+        if isinstance(row_indices, slice):
+            start, stop, step = row_indices.indices(root_n)
+            view_root_indices = list(range(start, stop, step))
+        else:
+            view_root_indices = [int(i) for i in row_indices]
+        if excluded_types or ref_filter is not None:
+            allowed_list = [
+                view_root_indices[i]
+                for i, ref in enumerate(refs)
+                if (not excluded_types or ref.memory_type not in excluded_types)
+                and (ref_filter is None or ref_filter(ref))
+            ]
+        else:
+            allowed_list = view_root_indices
+        if not allowed_list:
+            return []
+        allowed_indices = allowed_list
+    elif excluded_types or ref_filter is not None:
+        allowed_list = [
+            i
+            for i, ref in enumerate(refs)
+            if (not excluded_types or ref.memory_type not in excluded_types)
+            and (ref_filter is None or ref_filter(ref))
+        ]
+        if not allowed_list:
+            return []
+        allowed_indices = allowed_list
+
+    external_loader = ctx.get("exact_loader")
+    coarse_k = max(int(top_k or 1), int(ctx.get("coarse_top_k") or 128))
+    pairs, stats = index.search_two_stage(
+        query,
+        exact_loader=lambda c_idx, c_ids: _extract_root_rows(
+            root, c_idx, c_ids, external_loader, index
+        ),
+        top_k=max(1, int(top_k or 1)),
+        coarse_k=coarse_k,
+        allowed_indices=allowed_indices,
+        mode=mode,
+    )
+    seen_index_ids = ctx.get("seen_index_ids")
+    if not isinstance(seen_index_ids, set):
+        seen_index_ids = set()
+        ctx["seen_index_ids"] = seen_index_ids
+    idx_identity = id(index)
+    is_new_index = idx_identity not in seen_index_ids
+    seen_index_ids.add(idx_identity)
+
+    prev = ctx.get("stats")
+    st_dict = stats.to_dict()
+    st_dict["total_vectors"] = n_vecs
+    if isinstance(prev, dict):
+        prev["total_vectors"] += st_dict["total_vectors"]
+        prev["coarse_candidates"] += st_dict["coarse_candidates"]
+        prev["exact_reranked"] += st_dict["exact_reranked"]
+        prev["stage1_ms"] = round(prev["stage1_ms"] + st_dict["stage1_ms"], 3)
+        prev["stage2_ms"] = round(prev["stage2_ms"] + st_dict["stage2_ms"], 3)
+        if is_new_index:
+            prev["memory_bytes"] += st_dict["memory_bytes"]
+    else:
+        ctx["stats"] = st_dict
+
+    ref_by_id = {r.memory_id: r for r in refs}
+    out: list[tuple[float, Any]] = []
+    for mid, score in pairs:
+        clamped = max(-1.0, min(1.0, float(score)))
+        if clamped < float(threshold):
+            continue
+        ref = ref_by_id.get(mid)
+        if ref is not None:
+            out.append((clamped, ref))
+    out.sort(key=lambda item: (-item[0], item[1].memory_id))
+    return out[: max(1, int(top_k or 1))]
+
+
+def build_sq8_diagnostics_for_search(
+    *,
+    mode: str,
+    total_vectors: int,
+    coarse_top_k: int,
+    actually_ran: bool = False,
+    stage1_ms: float = 0.0,
+    stage2_ms: float = 0.0,
+    memory_bytes: int = 0,
+) -> dict[str, Any]:
+    """Return normalized SQ8 trace diagnostics dict matching the panel trace API contract.
+
+    Never fabricates ``active=True`` when SQ8 did not genuinely execute during search.
+    """
+    active = bool(actually_ran) and should_activate_sq8(mode, total_vectors)
+    coarse_n = min(total_vectors, max(MIN_SQ8_COARSE_TOP_K, int(coarse_top_k or 64))) if active else 0
+    return Sq8SearchStats(
+        active=active,
+        mode=normalize_sq8_mode(mode, default="auto"),
+        total_vectors=max(0, int(total_vectors or 0)),
+        coarse_candidates=coarse_n,
+        exact_reranked=coarse_n,
+        stage1_ms=stage1_ms if active else 0.0,
+        stage2_ms=stage2_ms if active else 0.0,
+        memory_bytes=memory_bytes if active else 0,
+    ).to_dict()

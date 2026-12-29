@@ -4,7 +4,7 @@ import html
 import json
 import re
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Mapping
 
 from .models import MemoryRecord, SearchResult, SessionContext, clean_text
 from .memory_revision import MemoryContext, memory_ref
@@ -405,8 +405,10 @@ class InjectionComposer:
         include_current_user_message: bool = True,
         skip_empty_context: bool = False,
         offered_tools: set[str] | list[str] | tuple[str, ...] | None = None,
+        assertion_status_map: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> str:
         included_memory_ids = included_memory_ids if included_memory_ids is not None else []
+        self._current_assertion_status_map: Mapping[str, Mapping[str, Any]] | None = assertion_status_map
         self.humanize_pending = []
         try:
             self._current_bot_energy = float(companion_bot_energy or 0.0)
@@ -1141,6 +1143,7 @@ class InjectionComposer:
         compact: bool = False,
         detail_limit: int | None = None,
         query_text: str = "",
+        assertion_status_map: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> str:
         memory = item.memory
         if self._expression_value(item) == "tone":
@@ -1151,9 +1154,22 @@ class InjectionComposer:
         metadata = self._metadata_dict(memory)
         content_limit = detail_limit or (140 if compact else 360)
         key_facts = metadata.get("key_facts")
+        all_subfacts_expired = False
         if isinstance(key_facts, list):
-            fact_text = self._select_key_facts_for_query(
+            from .subfact_pruning import prune_expired_subfacts
+
+            live_status_map = (
+                assertion_status_map
+                if assertion_status_map is not None
+                else getattr(self, "_current_assertion_status_map", None)
+            )
+            pruned_facts, all_subfacts_expired = prune_expired_subfacts(
+                memory,
                 key_facts,
+                assertion_status_map=live_status_map,
+            )
+            fact_text = self._select_key_facts_for_query(
+                pruned_facts,
                 query_text=query_text,
                 max_chars=content_limit,
             )
@@ -1188,6 +1204,8 @@ class InjectionComposer:
             )
         detail = self._redact_sensitive_text(clean_text(detail_source, content_limit))
         staleness_guard = temporal_staleness_guard(memory)
+        if not staleness_guard and all_subfacts_expired:
+            staleness_guard = "其中记录的短期日程均已过期，请勿当作尚未发生的事"
         if evidence and evidence != detail and evidence not in detail and not compact and vividness == 0:
             # 模糊了的记忆不再附证据原文：证据会绕过上面的模糊化，把细节又还给模型。
             detail = clean_text(f"{detail}（证据：{evidence}）", content_limit + 120)
@@ -1764,7 +1782,9 @@ class InjectionComposer:
         if is_group_summary:
             return "归属：多人群聊摘要；发言、计划和经历只属于正文中明确点名的人，不代表 Bot 或当前对象"
         if getattr(memory, "visibility", "") == "bot_self":
-            return "归属：Bot自身记录"
+            from .subfact_pruning import format_epistemic_boundary_notice
+
+            return "归属：Bot自身记录" + format_epistemic_boundary_notice(memory)
         subject = getattr(memory, "subject", None)
         if (
             getattr(subject, "kind", "") == "bot"
@@ -1783,7 +1803,9 @@ class InjectionComposer:
         ):
             return "归属：多人群聊背景"
         if getattr(memory, "visibility", "") == "bot_self":
-            return "归属：Bot自身"
+            from .subfact_pruning import format_epistemic_boundary_notice
+
+            return "归属：Bot自身" + format_epistemic_boundary_notice(memory)
         return ""
 
     @staticmethod

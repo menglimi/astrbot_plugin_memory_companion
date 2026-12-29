@@ -186,7 +186,12 @@ def memory_embedding_text_hash_v1(record: Any, *, max_chars: int = 1200) -> str:
     return hashlib.sha1(text.encode("utf-8", errors="ignore")).hexdigest()
 
 
-def memory_embedding_text_v2(record: Any, *, max_chars: int = 1200) -> str:
+def memory_embedding_text_v2(
+    record: Any,
+    *,
+    max_chars: int = 1200,
+    smart_head_tail: bool = False,
+) -> str:
     """Build Dual-Key v2 denoised embedding text prioritizing high-SNR semantic anchors.
 
     - Strips internal boilerplate tags while retaining custom/topic tags so user
@@ -291,7 +296,13 @@ def memory_embedding_text_v2(record: Any, *, max_chars: int = 1200) -> str:
         elif memory_type:
             parts.append(memory_type)
 
-    return clean_text("\n".join(parts), limit)
+    joined = "\n".join(parts)
+    if smart_head_tail:
+        from .embedding_preprocess import fit_text_for_embedding
+
+        return fit_text_for_embedding(joined, max_chars=limit)
+    # Keep default v2 text/hash 100% byte-for-byte identical when no asymmetric doc_prefix is active.
+    return clean_text(joined, limit)
 
 
 def memory_embedding_text_hash_v2(record: Any, *, max_chars: int = 1200) -> str:

@@ -613,6 +613,38 @@
         "type": "bool",
         "default": true
       },
+      "window_split_by_day": {
+        "description": "跨自然日自动切分总结窗口",
+        "hint": "默认开启。按本地时区识别跨自然日消息边界，防止昨天睡前与今早的新聊混入同一条模糊摘要。",
+        "type": "bool",
+        "default": true
+      },
+      "window_split_gap_minutes": {
+        "description": "长静默间隔切分阈值（分钟）",
+        "hint": "相邻两条消息间隔超过该分钟数时自动拆分为独立总结段（0 表示关闭；默认 180 分钟，范围 0–1440）。",
+        "type": "int",
+        "default": 180,
+        "min": 0,
+        "max": 1440,
+        "slider": {
+          "min": 0,
+          "max": 1440,
+          "step": 15
+        }
+      },
+      "idle_flush_minutes": {
+        "description": "短对话空闲补总结等待（分钟）",
+        "hint": "少于常规触发条数但至少 2 条的短对话，在静默超过该分钟数后进入空闲补总结，并复用价值门控跳过纯寒暄（默认 0 保持兼容旧版 48 小时兜底，建议按需设为 60–180，范围 0–2880）。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 2880,
+        "slider": {
+          "min": 0,
+          "max": 2880,
+          "step": 15
+        }
+      },
       "max_input_chars": {
         "description": "总结输入字数",
         "hint": "单次总结最多发送给模型的时间线消息字符数。",
@@ -1564,6 +1596,66 @@
           "max": 10,
           "step": 1
         }
+      },
+      "sq8_quantization_mode": {
+        "description": "2 阶段 SQ8 标量量化加速",
+        "hint": "纯 NumPy 8-bit 标量量化仅作用于第一阶段粗筛，第二阶段立即执行精确 float32 余弦重排（零精度损失，万条大库向量内存直降约 4 倍）。",
+        "type": "string",
+        "default": "auto",
+        "options": [
+          "off",
+          "auto",
+          "sq8_rerank"
+        ],
+        "labels": [
+          "关闭：始终全量精确浮点扫描（off）",
+          "自动：>=2000 向量自动启用 SQ8 粗筛+精确重排（auto · 推荐）",
+          "强制启用：SQ8 粗筛 → float32 精确重排（sq8_rerank）"
+        ],
+        "search_aliases": [
+          "SQ8",
+          "标量量化",
+          "量化加速",
+          "sq8_rerank",
+          "2 阶段 SQ8 量化加速"
+        ]
+      },
+      "sq8_coarse_top_k": {
+        "description": "SQ8 第一阶段粗筛候选数",
+        "hint": "填 0 自动跟随当前性能档位（省资源 64 / 均衡 128 / 高性能 256）；手动可填 32–2048，送入第二阶段精确 float32 重排。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 2048,
+        "slider": {
+          "min": 0,
+          "max": 2048,
+          "step": 16
+        },
+        "search_aliases": [
+          "SQ8粗筛",
+          "粗筛宽度",
+          "sq8_coarse_top_k",
+          "SQ8 粗筛候选宽度"
+        ]
+      },
+      "embedding_query_prefix": {
+        "description": "非对称向量查询前缀",
+        "hint": "留空（默认）保持与既有行为完全一致；如使用 BGE / E5 / Qwen3-Embedding / Nomic 等非对称向量模型，可填写模型要求的查询前缀（如 \"query: \" 或 Instruct 前缀）。",
+        "type": "string",
+        "default": ""
+      },
+      "embedding_doc_prefix": {
+        "description": "非对称向量文档前缀",
+        "hint": "留空（默认）不改动向量空间；填写后仅作用于送入 Embedding 接口的文档文本（不修改记忆正文），并将前缀指纹纳入影子向量重建触发条件，切换模型/前缀零混算。",
+        "type": "string",
+        "default": ""
+      },
+      "dual_pool_reservation_enabled": {
+        "description": "授权群聊保留私聊直觉名额",
+        "hint": "仅当已显式授予 private->group ACL 规则的信任群聊且 top_k >= 4 时，在末位为相关私聊记忆保底 1 个槽位；非授权群与私聊完全不变。",
+        "type": "bool",
+        "default": true
       },
       "current_window_candidate_limit": {
         "description": "当前窗口候选保底",
@@ -3927,6 +4019,29 @@
           "跟随性能档位（auto · 默认）",
           "速度与安全兼顾（NORMAL · 推荐）",
           "每次提交强刷磁盘防断电（FULL）"
+        ]
+      },
+      "sqlite_journal_mode": {
+        "type": "string",
+        "description": "SQLite 数据库日志模式",
+        "hint": "auto（默认）启动时自动探测磁盘是否安全支持 WAL，在 Docker/virtiofs/9p/NFS/SMB 挂载上自动安全降级为 DELETE 避免 SQLITE_IOERR 崩溃；也可显式指定 wal 或 delete。",
+        "default": "auto",
+        "options": [
+          "auto",
+          "wal",
+          "delete"
+        ],
+        "labels": [
+          "自动探测与安全降级（auto · 推荐）",
+          "强制 WAL 高速并发模式（wal）",
+          "传统 DELETE 回滚日志模式（delete）"
+        ],
+        "search_aliases": [
+          "数据库日志模式",
+          "WAL",
+          "DELETE",
+          "Docker",
+          "NAS"
         ]
       }
     }

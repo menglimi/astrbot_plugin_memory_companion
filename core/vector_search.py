@@ -533,6 +533,7 @@ class VectorBlock:
         "dimension",
         "dtype",
         "_matrix",
+        "_sq8_index",
         "parent_block",
         "row_indices",
         "_byte_size",
@@ -555,6 +556,7 @@ class VectorBlock:
         self.parent_block: VectorBlock | None = parent_block
         self.row_indices: Any = row_indices
         self._matrix: Any = matrix
+        self._sq8_index: Any = None
         self._values: bytes = b""
 
         if parent_block is not None:
@@ -686,10 +688,30 @@ class VectorBlock:
     def owned_bytes(self) -> int:
         return self._owned_bytes
 
+    def compact_to_sq8(self, index: Any | None = None) -> Any:
+        """Replace resident float32/float16 dense matrix on a root block with its SQ8 index (~4x RAM cut)."""
+        if self.parent_block is not None:
+            return self.parent_block.compact_to_sq8(index)
+        sq8_idx = index if index is not None else self._sq8_index
+        if sq8_idx is None:
+            from .sq8_quantizer import PureNumpySQ8Index
+
+            mat = self.matrix
+            if mat is None or getattr(mat, "ndim", 0) != 2 or int(mat.shape[0]) != len(self.refs):
+                return None
+            sq8_idx = PureNumpySQ8Index.fit([r.memory_id for r in self.refs], mat)
+        # Publish SQ8 index BEFORE releasing dense backing so concurrent readers never see both empty.
+        self._sq8_index = sq8_idx
+        self._matrix = None
+        self._values = b""
+        self._owned_bytes = int(sq8_idx.memory_bytes) + _refs_overhead_bytes(self.refs)
+        return sq8_idx
+
     @property
     def matrix(self) -> Any:
-        if self._matrix is not None:
-            return self._matrix
+        mat = self._matrix
+        if mat is not None:
+            return mat
         np = _numpy()
         if np is None:
             return None
@@ -703,18 +725,27 @@ class VectorBlock:
             mat.flags.writeable = False
             self._matrix = mat
             return mat
-        mat = np.frombuffer(self._values, dtype=self.dtype).reshape(len(self.refs), self.dimension)
-        self._matrix = mat
-        return mat
+        raw_vals = self._values
+        if raw_vals:
+            mat = np.frombuffer(raw_vals, dtype=self.dtype).reshape(len(self.refs), self.dimension)
+            self._matrix = mat
+            return mat
+        sq8_idx = self._sq8_index
+        if sq8_idx is not None:
+            # Reconstruct on demand without re-pinning a redundant full dense matrix onto self._matrix.
+            return sq8_idx.dequantize_rows(slice(None), dtype=self.dtype)
+        return None
 
     @property
     def values(self) -> bytes:
-        if self._values:
-            return self._values
+        raw_vals = self._values
+        if raw_vals:
+            return raw_vals
         if not self.refs or self.dimension <= 0:
             return b""
-        if self._matrix is not None:
-            return self._matrix.tobytes()
+        mat = self._matrix
+        if mat is not None:
+            return mat.tobytes()
         if self.parent_block is not None:
             np = _numpy()
             if np is not None:
@@ -731,6 +762,10 @@ class VectorBlock:
             else:
                 idxs = self.row_indices
             return b"".join(parent_raw[int(idx) * row_bytes : (int(idx) + 1) * row_bytes] for idx in idxs)
+        sq8_idx = self._sq8_index
+        if sq8_idx is not None:
+            recon = sq8_idx.dequantize_rows(slice(None), dtype=self.dtype)
+            return recon.tobytes() if recon is not None else b""
         return b""
 
     def row_slice_bytes(self, row_index: int) -> memoryview | bytes:
@@ -742,11 +777,17 @@ class VectorBlock:
                 parent_idx = int(self.row_indices[row_index])
             return self.parent_block.row_slice_bytes(parent_idx)
         row_bytes = self.dimension * _dtype_itemsize(self.dtype)
-        if self._values:
+        raw_vals = self._values
+        if raw_vals:
             start = row_index * row_bytes
-            return memoryview(self._values)[start : start + row_bytes]
-        if self._matrix is not None:
-            return memoryview(self._matrix[row_index]).cast("B")
+            return memoryview(raw_vals)[start : start + row_bytes]
+        mat = self._matrix
+        if mat is not None:
+            return memoryview(mat[row_index]).cast("B")
+        sq8_idx = self._sq8_index
+        if sq8_idx is not None:
+            row_arr = sq8_idx.dequantize_rows([row_index], dtype=self.dtype)
+            return row_arr.tobytes() if row_arr is not None else b""
         return b""
 
 
@@ -2235,6 +2276,10 @@ def _build_snapshot_blocks_from_corpus(
         if evicted:
             truncated = True
 
+    from .sq8_quantizer import set_sq8_search_total_vectors
+
+    set_sq8_search_total_vectors(sum(len(rows) for rows in by_block.values()))
+
     for blk_idx, cblock in enumerate(corpus.vector_blocks):
         local_rows = by_block.get(blk_idx)
         if not local_rows:
@@ -2673,6 +2718,33 @@ def _build_corpus_cold_snapshot(
     """Perform a full corpus scan and build both ``VectorSnapshot`` and ``VectorCorpus``."""
     where = _candidate_where(store, include_pending)
     target_dtype = _precision_to_dtype(target_precision)
+    from .sq8_quantizer import _SQ8_SEARCH_CTX, set_sq8_search_total_vectors
+
+    sq8_ctx = getattr(_SQ8_SEARCH_CTX, "active", None)
+    defer_auto_accept = isinstance(sq8_ctx, dict) and sq8_ctx.get("mode") == "auto"
+    deferred_blocks: list[VectorBlock] = []
+    deferred_bytes = 0
+    deferred_flushed = False
+    deferred_seen_rows = 0
+
+    def _cold_accept(block: VectorBlock) -> None:
+        nonlocal deferred_bytes, deferred_flushed, deferred_seen_rows
+        if not defer_auto_accept:
+            accept(block)
+            return
+        deferred_seen_rows += len(block.refs)
+        if not deferred_flushed and deferred_bytes + block.byte_size <= budget:
+            deferred_blocks.append(block)
+            deferred_bytes += block.byte_size
+            return
+        set_sq8_search_total_vectors(deferred_seen_rows)
+        if deferred_blocks:
+            for pending_block in deferred_blocks:
+                accept(pending_block)
+            deferred_blocks.clear()
+        deferred_flushed = True
+        accept(block)
+
     if corpus is None or not corpus.partial_evicted:
         working = VectorCorpus(
             corpus_key=corpus_key,
@@ -2699,8 +2771,13 @@ def _build_corpus_cold_snapshot(
             check_cancelled,
             materialize_all=False,
             selection_time=selection_time,
-            on_block=accept,
+            on_block=_cold_accept,
         )
+        if deferred_blocks:
+            set_sq8_search_total_vectors(deferred_seen_rows)
+            for pending_block in deferred_blocks:
+                accept(pending_block)
+            deferred_blocks.clear()
         counts.update(
             {
                 "embedding_candidates": pop_counts["embedding_candidates"],
@@ -2754,13 +2831,18 @@ def _build_corpus_cold_snapshot(
         selection_time,
         counts,
         check_cancelled,
-        accept,
+        _cold_accept,
         budget,
         where,
         reusable_rows=reusable_rows,
         expected_revision=expected_revision,
         target_dtype=target_dtype,
     )
+    if deferred_blocks:
+        set_sq8_search_total_vectors(deferred_seen_rows)
+        for pending_block in deferred_blocks:
+            accept(pending_block)
+        deferred_blocks.clear()
     reused_rows = counts.pop("embedding_reused_rows", 0)
     publish = VectorSnapshot(
         revision,
@@ -2837,7 +2919,9 @@ def search_embeddings_sync(
     def accept(block: VectorBlock) -> None:
         check_cancelled()
         if block_scores is _DEFAULT_BLOCK_SCORES:
-            best = block_top_k(
+            from .sq8_quantizer import maybe_block_top_k_sq8
+
+            best = maybe_block_top_k_sq8(
                 block,
                 query,
                 top_k=top_k,
@@ -2845,6 +2929,15 @@ def search_embeddings_sync(
                 excluded_types=excluded_types,
                 ref_filter=ref_filter,
             )
+            if best is None:
+                best = block_top_k(
+                    block,
+                    query,
+                    top_k=top_k,
+                    threshold=threshold,
+                    excluded_types=excluded_types,
+                    ref_filter=ref_filter,
+                )
         else:
             scores = block_scores(block, query)
             best = _select_top_k_from_scores(
@@ -2895,7 +2988,15 @@ def search_embeddings_sync(
         hot_csls_corpus_size = 0
         hot_csls_median = 0.0
         hot_csls_raw_cos: dict[str, float] = {}
-        if csls_enabled and block_scores is _DEFAULT_BLOCK_SCORES:
+        from .sq8_quantizer import _SQ8_SEARCH_CTX, set_sq8_search_total_vectors, should_activate_sq8
+
+        hot_total_vectors = sum(len(b.refs) for b in hot_snapshot.blocks)
+        set_sq8_search_total_vectors(hot_total_vectors)
+        sq8_ctx = getattr(_SQ8_SEARCH_CTX, "active", None)
+        sq8_active_here = isinstance(sq8_ctx, dict) and should_activate_sq8(
+            sq8_ctx.get("mode"), hot_total_vectors
+        )
+        if csls_enabled and block_scores is _DEFAULT_BLOCK_SCORES and not sq8_active_here:
             hot_csls_index = ensure_csls_index(
                 store,
                 scope_key=key,
@@ -3137,6 +3238,14 @@ def search_embeddings_sync(
                             publish = snapshot
                     counts.update(dict(snapshot.counts))
                     valid_until = snapshot.valid_until
+                    from .sq8_quantizer import set_sq8_search_total_vectors
+
+                    cached_total_vectors = (
+                        len(snapshot.candidate_ids)
+                        if snapshot.candidate_ids is not None
+                        else sum(len(b.refs) for b in snapshot.blocks)
+                    )
+                    set_sq8_search_total_vectors(cached_total_vectors)
                     for block in snapshot.blocks:
                         accept(block)
                     if not snapshot.complete:
@@ -3221,9 +3330,16 @@ def search_embeddings_sync(
                 csls_corpus_size = 0
                 csls_median = 0.0
                 csls_raw_cos: dict[str, float] = {}
-                if csls_enabled and block_scores is _DEFAULT_BLOCK_SCORES:
-                    csls_target = publish if publish is not None else (snapshot if cache_hit else None)
-                    csls_blocks = csls_target.blocks if (csls_target is not None and getattr(csls_target, "complete", False)) else ()
+                from .sq8_quantizer import _SQ8_SEARCH_CTX, should_activate_sq8
+
+                csls_target = publish if publish is not None else (snapshot if cache_hit else None)
+                csls_blocks = csls_target.blocks if (csls_target is not None and getattr(csls_target, "complete", False)) else ()
+                csls_total_vectors = sum(len(b.refs) for b in csls_blocks)
+                sq8_ctx = getattr(_SQ8_SEARCH_CTX, "active", None)
+                sq8_active_here = isinstance(sq8_ctx, dict) and should_activate_sq8(
+                    sq8_ctx.get("mode"), csls_total_vectors
+                )
+                if csls_enabled and block_scores is _DEFAULT_BLOCK_SCORES and not sq8_active_here:
                     csls_index = ensure_csls_index(
                         store,
                         scope_key=key,

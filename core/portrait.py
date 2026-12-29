@@ -84,6 +84,8 @@ _OWNER_OVERRIDE_ALLOWED_DIMENSIONS = frozenset(
         "family",
         "lifestyle",
         "boundary",
+        "social_vibe",
+        "recurring_memes",
     }
 )
 # Cross-scene / third-party privacy floor only (used when private owner override is OFF or in group/cross-scene isolation).
@@ -101,6 +103,8 @@ _CROSS_SCENE_ALLOWED_DIMENSIONS = frozenset({
     "preference",
     "dietary_restriction",
     "birthday",
+    "social_vibe",
+    "recurring_memes",
 })
 
 

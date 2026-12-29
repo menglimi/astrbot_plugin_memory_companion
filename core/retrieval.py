@@ -659,6 +659,11 @@ class RetrievalEngine:
         mad_rrf_k: int = DEFAULT_RRF_K,
         multi_turn_window_enabled: bool = True,
         csls_hubness_enabled: bool = True,
+        sq8_quantization_mode: str = "auto",
+        sq8_coarse_top_k: int = 128,
+        embedding_query_prefix: str = "",
+        embedding_doc_prefix: str = "",
+        dual_pool_reservation_enabled: bool = True,
     ):
         self.store = store
         self.policy = policy
@@ -693,6 +698,11 @@ class RetrievalEngine:
         self.embedding_weight = max(0.0, min(2.0, float(embedding_weight or 0.0)))
         self.embedding_timeout_ms = bounded_model_call_timeout_ms(embedding_timeout_ms)
         self.embedding_max_text_chars = max(200, int(embedding_max_text_chars or 1200))
+        from .embedding_preprocess import normalize_embedding_prefix
+
+        self.embedding_query_prefix = normalize_embedding_prefix(embedding_query_prefix)
+        self.embedding_doc_prefix = normalize_embedding_prefix(embedding_doc_prefix)
+        self.dual_pool_reservation_enabled = bool(dual_pool_reservation_enabled)
         self._materialize_candidate_limit_override = (
             max(200, min(5000, int(materialize_candidate_limit)))
             if materialize_candidate_limit is not None
@@ -795,6 +805,11 @@ class RetrievalEngine:
         self.mad_rrf_k = max(1, int(mad_rrf_k or DEFAULT_RRF_K))
         self.multi_turn_window_enabled = bool(multi_turn_window_enabled)
         self.csls_hubness_enabled = bool(csls_hubness_enabled)
+        from .sq8_quantizer import normalize_sq8_mode
+
+        self.sq8_quantization_mode = normalize_sq8_mode(sq8_quantization_mode, default="auto")
+        self.sq8_coarse_top_k = max(32, min(2048, int(sq8_coarse_top_k or 128)))
+        self.last_sq8_stats: dict[str, Any] | None = None
         self.last_ppr_trace: dict[str, Any] = {}
         self._last_ppr_result: PPRDiffusionResult | None = None
         self._last_ppr_seed_labels: list[str] = []
@@ -1122,7 +1137,26 @@ class RetrievalEngine:
         if self.dedupe_content_ratio > 0:
             results = await self._dedupe_by_content_async(results, self.dedupe_content_ratio)
         results = await self._mmr_diversify_async(results, max(1, int(top_k or 1)))
-        selected = results[: max(1, int(top_k or 1))]
+        k_limit = max(1, int(top_k or 1))
+        if (
+            self.dual_pool_reservation_enabled
+            and clean_text(getattr(ctx, "scope", ""), 20).lower() == "group"
+            and bool(getattr(self.policy, "enable_acl_rules", False))
+            and k_limit >= 4
+            and len(results) > k_limit
+        ):
+            from .dual_pool_reservation import apply_dual_pool_reservation
+
+            acl_map = await self._acl_state()
+            trusted_priv = self._group_has_private_to_group_acl(ctx, acl_map)
+            selected = apply_dual_pool_reservation(
+                results,
+                top_k=k_limit,
+                current_scope="group",
+                trusted_private_to_group_enabled=trusted_priv,
+            )
+        else:
+            selected = results[:k_limit]
         selected, mutable_blocked = self._collapse_mutable_fact_results(
             query, ctx, selected, time_intent=time_intent
         )
@@ -1145,6 +1179,19 @@ class RetrievalEngine:
             total_ms=(time.perf_counter() - total_started) * 1000.0,
         )
         return selected, blocked
+
+    async def aggregate_recall(
+        self,
+        query: str,
+        ctx: SessionContext,
+        top_k: int = 8,
+        *,
+        time_intent: TimeIntent | None = None,
+    ) -> dict[str, Any]:
+        """3-way concurrent aggregate RRF: ``vector`` + ``fts5_bm25`` + ``episode_kg_ppr``."""
+        from .aggregate_recall import run_aggregate_recall
+
+        return await run_aggregate_recall(self, query, ctx, top_k=top_k, time_intent=time_intent)
 
     @staticmethod
     def is_other_group_memory(memory: MemoryRecord, ctx: SessionContext) -> bool:
@@ -3042,6 +3089,7 @@ class RetrievalEngine:
         self._last_ppr_result = None
         self._last_ppr_seed_labels = []
         self.last_ppr_trace = {}
+        self.last_sq8_stats = None
         bundle_error_type = ""
         fts_ms = 0.0
         vector_ms = 0.0
@@ -4403,6 +4451,7 @@ class RetrievalEngine:
         acl_revision: str | None = None,
         evt_context_out: dict[str, Any] | None = None,
         apply_csls: bool = False,
+        precomputed_vector: Sequence[float] | None = None,
     ) -> tuple[list[MemoryRecord], dict[str, float], dict[str, Any]]:
         info: dict[str, Any] = {
             "embedding_enabled": bool(self.embedding_enabled),
@@ -4424,50 +4473,62 @@ class RetrievalEngine:
             info["embedding_reason"] = "empty_query"
             return [], {}, info
 
-        cached_vec = self._cached_query_vector(query)
-        if cached_vec:
-            query_vector = self._normalize_vector(cached_vec)
-            info["embedding_query_cache_hit"] = True
+        precomputed_norm: list[float] = []
+        if precomputed_vector is not None:
+            raw_pre = (
+                precomputed_vector.tolist()
+                if hasattr(precomputed_vector, "tolist") and callable(precomputed_vector.tolist)
+                else precomputed_vector
+            )
+            precomputed_norm = self._normalize_vector(raw_pre)
+        if precomputed_norm:
+            query_vector = precomputed_norm
+            info["embedding_query_precomputed"] = True
         else:
-            emb_breaker = getattr(self, "embedding_circuit_breaker", None)
-            emb_provider_key = self.embedding_provider_id or "<auto>"
-            emb_obj_id = id(self.embedding_provider) if self.embedding_provider is not None else None
-            self._notify_auth("embedding", emb_provider_key, self.embedding_provider, reload_check_only=True)
-            emb_is_probe = False
-            emb_probe_settled = False
-            if emb_breaker is not None:
-                allowed, emb_is_probe = emb_breaker.allow_request(emb_provider_key, provider_obj_id=emb_obj_id)
-                if not allowed:
-                    info["embedding_reason"] = "embedding_circuit_open"
+            cached_vec = self._cached_query_vector(query)
+            if cached_vec:
+                query_vector = self._normalize_vector(cached_vec)
+                info["embedding_query_cache_hit"] = True
+            else:
+                emb_breaker = getattr(self, "embedding_circuit_breaker", None)
+                emb_provider_key = self.embedding_provider_id or "<auto>"
+                emb_obj_id = id(self.embedding_provider) if self.embedding_provider is not None else None
+                self._notify_auth("embedding", emb_provider_key, self.embedding_provider, reload_check_only=True)
+                emb_is_probe = False
+                emb_probe_settled = False
+                if emb_breaker is not None:
+                    allowed, emb_is_probe = emb_breaker.allow_request(emb_provider_key, provider_obj_id=emb_obj_id)
+                    if not allowed:
+                        info["embedding_reason"] = "embedding_circuit_open"
+                        info["embedding_fallback"] = "local_fts_keyword"
+                        return [], {}, info
+                try:
+                    query_vector, was_leader = await self._call_embedding_provider_with_role(query)
+                    query_vector = self._normalize_vector(query_vector)
+                    if query_vector:
+                        self._notify_auth("embedding", emb_provider_key, self.embedding_provider)
+                    if emb_breaker is not None and query_vector and (was_leader or emb_is_probe):
+                        emb_breaker.record_success(emb_provider_key, provider_obj_id=emb_obj_id)
+                        emb_probe_settled = True
+                except _SharedInflightEmbeddingError as shared_err:
+                    error = shared_err.cause
+                    self._notify_auth("embedding", emb_provider_key, self.embedding_provider, error=error)
+                    info["embedding_reason"] = f"embedding_query_error:{clean_text(self._describe_exception(error), 120)}"
                     info["embedding_fallback"] = "local_fts_keyword"
+                    info["embedding_timeout_ms"] = self.embedding_timeout_ms
                     return [], {}, info
-            try:
-                query_vector, was_leader = await self._call_embedding_provider_with_role(query)
-                query_vector = self._normalize_vector(query_vector)
-                if query_vector:
-                    self._notify_auth("embedding", emb_provider_key, self.embedding_provider)
-                if emb_breaker is not None and query_vector and (was_leader or emb_is_probe):
-                    emb_breaker.record_success(emb_provider_key, provider_obj_id=emb_obj_id)
-                    emb_probe_settled = True
-            except _SharedInflightEmbeddingError as shared_err:
-                error = shared_err.cause
-                self._notify_auth("embedding", emb_provider_key, self.embedding_provider, error=error)
-                info["embedding_reason"] = f"embedding_query_error:{clean_text(self._describe_exception(error), 120)}"
-                info["embedding_fallback"] = "local_fts_keyword"
-                info["embedding_timeout_ms"] = self.embedding_timeout_ms
-                return [], {}, info
-            except Exception as error:
-                self._notify_auth("embedding", emb_provider_key, self.embedding_provider, error=error)
-                if emb_breaker is not None and is_transient_provider_failure(error):
-                    emb_breaker.record_failure(emb_provider_key, is_probe=emb_is_probe, provider_obj_id=emb_obj_id)
-                    emb_probe_settled = True
-                info["embedding_reason"] = f"embedding_query_error:{clean_text(self._describe_exception(error), 120)}"
-                info["embedding_fallback"] = "local_fts_keyword"
-                info["embedding_timeout_ms"] = self.embedding_timeout_ms
-                return [], {}, info
-            finally:
-                if emb_breaker is not None and emb_is_probe and not emb_probe_settled:
-                    emb_breaker.release_probe(emb_provider_key)
+                except Exception as error:
+                    self._notify_auth("embedding", emb_provider_key, self.embedding_provider, error=error)
+                    if emb_breaker is not None and is_transient_provider_failure(error):
+                        emb_breaker.record_failure(emb_provider_key, is_probe=emb_is_probe, provider_obj_id=emb_obj_id)
+                        emb_probe_settled = True
+                    info["embedding_reason"] = f"embedding_query_error:{clean_text(self._describe_exception(error), 120)}"
+                    info["embedding_fallback"] = "local_fts_keyword"
+                    info["embedding_timeout_ms"] = self.embedding_timeout_ms
+                    return [], {}, info
+                finally:
+                    if emb_breaker is not None and emb_is_probe and not emb_probe_settled:
+                        emb_breaker.release_probe(emb_provider_key)
         if not query_vector:
             info["embedding_reason"] = "empty_query_vector"
             return [], {}, info
@@ -4583,9 +4644,21 @@ class RetrievalEngine:
                         search_kwargs["post_filter"] = post_filter
                     if apply_csls and self.csls_hubness_enabled:
                         search_kwargs["csls_hubness_enabled"] = True
-                    memories, scores, diagnostics = await self.store.search_memory_embeddings(
-                        **search_kwargs
-                    )
+                    sq8_kwargs = {
+                        "sq8_mode": self.sq8_quantization_mode,
+                        "sq8_coarse_top_k": self.sq8_coarse_top_k,
+                    }
+                    try:
+                        memories, scores, diagnostics = await self.store.search_memory_embeddings(
+                            **search_kwargs,
+                            **sq8_kwargs,
+                        )
+                    except TypeError:
+                        memories, scores, diagnostics = await self.store.search_memory_embeddings(
+                            **search_kwargs
+                        )
+                    if isinstance(diagnostics, dict) and isinstance(diagnostics.get("sq8"), dict):
+                        self.last_sq8_stats = dict(diagnostics["sq8"])
                 except asyncio.CancelledError:
                     if not getattr(self.store, "_closing", False) and not getattr(self.store, "_closed", False):
                         warmup_key = (
@@ -4657,13 +4730,26 @@ class RetrievalEngine:
             for name in ("get_embedding", "get_embeddings", "get_embeddings_batch")
         )
 
+    def _prepare_query_embedding_cache_keys(self, text: str) -> tuple[str, str]:
+        """Return ``(provider_input_text, cache_key_text)`` honoring ``embedding_query_prefix``."""
+        from .embedding_preprocess import apply_embedding_prefix, query_prefix_cache_tag
+
+        q_prefix = getattr(self, "embedding_query_prefix", "")
+        provider_text = apply_embedding_prefix(text, q_prefix, max_chars=2000)
+        if not provider_text:
+            return "", ""
+        cache_tag = query_prefix_cache_tag(q_prefix)
+        cache_text = f"{cache_tag}|{provider_text}" if cache_tag else provider_text
+        return provider_text, cache_text
+
     def _cached_query_vector(self, text: str) -> list[float]:
         """A repeated question should not pay for a second embedding call."""
         if self.query_vector_cache_ttl_seconds <= 0 or not text:
             return []
         from .vector_search import get_shared_query_embedding, normalize_query_embedding_text
 
-        norm_text = normalize_query_embedding_text(text)
+        _, cache_text = self._prepare_query_embedding_cache_keys(text)
+        norm_text = normalize_query_embedding_text(cache_text)
         if not norm_text:
             return []
         cache_key = (self.embedding_provider_id, norm_text)
@@ -4690,7 +4776,8 @@ class RetrievalEngine:
             return
         from .vector_search import normalize_query_embedding_text, put_shared_query_embedding
 
-        norm_text = normalize_query_embedding_text(text)
+        _, cache_text = self._prepare_query_embedding_cache_keys(text)
+        norm_text = normalize_query_embedding_text(cache_text)
         if not norm_text:
             return
         cache_key = (self.embedding_provider_id, norm_text)
@@ -4714,18 +4801,19 @@ class RetrievalEngine:
             raise shared_err.cause from None
 
     async def _call_embedding_provider_with_role(self, text: str) -> tuple[list[float], bool]:
+        raw_text = text
         provider = self.embedding_provider
-        text = clean_text(text, 2000)
-        if provider is None:
+        provider_text, cache_lookup_text = self._prepare_query_embedding_cache_keys(raw_text)
+        if provider is None or not provider_text:
             return [], True
-        cached = self._cached_query_vector(text)
+        cached = self._cached_query_vector(raw_text)
         if cached:
             return cached, False
         deadline = time.monotonic() + self.embedding_timeout_ms / 1000.0
 
         from .vector_search import normalize_query_embedding_text
 
-        norm_text = normalize_query_embedding_text(text)
+        norm_text = normalize_query_embedding_text(cache_lookup_text)
         inflight_key: tuple[int, int, str, str] | None = None
         leader_future: asyncio.Future[_InflightEmbeddingOutcome] | None = None
         if self.query_vector_cache_ttl_seconds > 0 and norm_text:
@@ -4804,18 +4892,18 @@ class RetrievalEngine:
         try:
             if callable(get_embedding):
                 called_provider = True
-                payload = await maybe_wait(get_embedding, text)
+                payload = await maybe_wait(get_embedding, provider_text)
                 success = True
                 result_vector = self._coerce_vector(payload)
-                self._store_query_vector(text, result_vector)
+                self._store_query_vector(raw_text, result_vector)
                 return result_vector, True
 
             if callable(get_embeddings):
                 called_provider = True
-                payload = await maybe_wait(get_embeddings, [text])
+                payload = await maybe_wait(get_embeddings, [provider_text])
                 success = True
                 result_vector = self._first_vector(payload)
-                self._store_query_vector(text, result_vector)
+                self._store_query_vector(raw_text, result_vector)
                 return result_vector, True
 
             if callable(get_embeddings_batch):
@@ -4823,16 +4911,16 @@ class RetrievalEngine:
                 try:
                     payload = await maybe_wait(
                         get_embeddings_batch,
-                        [text],
+                        [provider_text],
                         batch_size=1,
                         tasks_limit=1,
                         max_retries=1,
                     )
                 except TypeError:
-                    payload = await maybe_wait(get_embeddings_batch, [text])
+                    payload = await maybe_wait(get_embeddings_batch, [provider_text])
                 success = True
                 result_vector = self._first_vector(payload)
-                self._store_query_vector(text, result_vector)
+                self._store_query_vector(raw_text, result_vector)
                 return result_vector, True
             return [], True
         except BaseException as exc:
@@ -4860,7 +4948,7 @@ class RetrievalEngine:
                 self._record_usage(
                     task="memory_embedding_query",
                     provider_id=self.embedding_provider_id or "<auto>",
-                    prompt=text,
+                    prompt=provider_text,
                     completion="",
                     resp=payload,
                     success=success,
@@ -5753,9 +5841,58 @@ class RetrievalEngine:
             return True
         return bool(tags & {"open_loop", "promise", "todo", "unfinished", "emotional_debt"})
 
-    async def _acl_state(self) -> dict[str, object]:
-        rules = await self.store.list_acl_rules(enabled_only=True)
-        policies = await self.store.list_acl_policies()
+    @staticmethod
+    def _group_has_private_to_group_acl(ctx: SessionContext, acl_state: dict[str, Any]) -> bool:
+        """Return True ONLY when an explicit private->group ALLOW rule applies to ``ctx``."""
+        if clean_text(getattr(ctx, "scope", ""), 20).lower() != "group":
+            return False
+        gid = clean_text(getattr(ctx, "group_id", ""), 120)
+        if not gid or not isinstance(acl_state, dict):
+            return False
+        disabled = acl_state.get("disabled_scopes")
+        if isinstance(disabled, (set, frozenset, list, tuple)) and (
+            "private" in disabled or "group" in disabled
+        ):
+            return False
+        allow_pairs = acl_state.get("allow")
+        if not isinstance(allow_pairs, (set, frozenset, list, tuple)) or not allow_pairs:
+            return False
+        raw_deny = acl_state.get("deny")
+        deny_set = raw_deny if isinstance(raw_deny, (set, frozenset)) else set(raw_deny or ())
+        uid = clean_text(getattr(ctx, "user_id", ""), 120)
+        for pair in allow_pairs:
+            if not isinstance(pair, tuple) or len(pair) != 4:
+                continue
+            src_scope, src_id, dst_scope, dst_id = pair
+            if src_scope != "private" or dst_scope != "group":
+                continue
+            if dst_id not in {gid, "*"}:
+                continue
+            # Fail-closed when ctx.user_id is empty unless the allow rule explicitly grants '*'.
+            if not uid:
+                if src_id != "*":
+                    continue
+            elif src_id not in {uid, "*"}:
+                continue
+            if pair in deny_set:
+                continue
+            if (
+                ("private", src_id, "group", gid) in deny_set
+                or ("private", src_id, "group", "*") in deny_set
+                or ("private", "*", "group", gid) in deny_set
+                or ("private", "*", "group", "*") in deny_set
+                or (uid and ("private", uid, "group", gid) in deny_set)
+                or (uid and ("private", uid, "group", "*") in deny_set)
+            ):
+                continue
+            return True
+        return False
+
+    def _build_acl_state(
+        self,
+        rules: list[dict[str, Any]],
+        policies: list[dict[str, Any]],
+    ) -> dict[str, object]:
         allow_pairs: set[tuple[str, str, str, str]] = set()
         deny_pairs: set[tuple[str, str, str, str]] = set()
         disabled_scopes = {
@@ -5799,6 +5936,11 @@ class RetrievalEngine:
             "policies": policy_map,
             "disabled_scopes": disabled_scopes,
         }
+
+    async def _acl_state(self) -> dict[str, object]:
+        rules = await self.store.list_acl_rules(enabled_only=True)
+        policies = await self.store.list_acl_policies()
+        return self._build_acl_state(rules, policies)
 
     def _empty_acl_state(self) -> dict[str, object]:
         return {"allow": set(), "deny": set(), "policies": {}, "disabled_scopes": set()}

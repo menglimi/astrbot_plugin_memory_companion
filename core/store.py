@@ -944,6 +944,7 @@ class MemoryStore(SummaryBatchStore):
     ):
         self.db_path = Path(db_path)
         self._read_only = bool(read_only)
+        self._kg_edge_lifecycle_ready: bool = False
         self._performance_plan: MemoryPerformancePlan | None = performance_plan
         self._plugin_version: str = clean_text(plugin_version, 64)
         self._backup_max_total_mb: int = max(0, int(backup_max_total_mb))
@@ -972,6 +973,7 @@ class MemoryStore(SummaryBatchStore):
                     "[MemoryCompanion] 自定义备份目录无效，已回退默认 backups/ 目录: %s",
                     exc,
                 )
+        self._wal_probe_result: Any = None
         if self._read_only:
             if not self.db_path.is_file():
                 raise FileNotFoundError(
@@ -979,6 +981,7 @@ class MemoryStore(SummaryBatchStore):
                 )
         else:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._probe_wal_safety_sync()
         self._conn = self._open_connection()
         self._lock = threading.RLock()
         # 专用只读连接（WAL 下与主连接写入真正并行）：候选加载等纯读操作
@@ -1108,7 +1111,76 @@ class MemoryStore(SummaryBatchStore):
         pragmas.setdefault("synchronous", "NORMAL")
         return pragmas
 
+    def _probe_wal_safety_sync(self) -> Any:
+        from .sqlite_wal_probe import WalProbeResult, probe_sqlite_wal_safety
+
+        plan = getattr(self, "_performance_plan", None)
+        req_mode = getattr(plan, "sqlite_journal_mode", "auto") if plan is not None else "auto"
+        # NEVER create/write/unlink temporary probe files on disk when store is read-only!
+        probe = probe_sqlite_wal_safety(
+            self.db_path,
+            requested_mode=req_mode,
+            run_live_probe=not self._read_only,
+        )
+        if self._read_only and getattr(self, "_conn", None) is not None:
+            try:
+                with self._lock:
+                    row = self._conn.execute("PRAGMA journal_mode").fetchone()
+                actual = str(row[0] if row else "").strip().upper()
+                if actual and actual != probe.journal_mode:
+                    is_wal = actual == "WAL"
+                    probe = WalProbeResult(
+                        wal_mode=is_wal,
+                        journal_mode=actual,
+                        requested_mode=probe.requested_mode,
+                        healthy=True if is_wal else probe.healthy,
+                        fallback_reason="" if is_wal else (probe.fallback_reason or "readonly_observed_mode"),
+                        filesystem=probe.filesystem,
+                        probe_ms=probe.probe_ms,
+                    )
+            except sqlite3.Error:
+                pass
+        self._wal_probe_result = probe
+        return probe
+
+    def wal_health_status(self) -> dict[str, Any]:
+        probe = getattr(self, "_wal_probe_result", None)
+        if probe is None:
+            probe = self._probe_wal_safety_sync()
+        return probe.to_dict()
+
+    def _apply_probed_journal_mode_sync(self, connection: sqlite3.Connection) -> None:
+        from .sqlite_wal_probe import apply_journal_mode_safely
+
+        probe = getattr(self, "_wal_probe_result", None)
+        if probe is None:
+            probe = self._probe_wal_safety_sync()
+        updated = apply_journal_mode_safely(connection, probe, read_only=self._read_only)
+        self._wal_probe_result = updated
+        if not updated.wal_mode:
+            idle_to_close: list[sqlite3.Connection] = []
+            cond = getattr(self, "_read_pool_cond", None)
+            if cond is not None:
+                with cond:
+                    self._read_pool_max = 1
+                    self._read_pool_generation += 1
+                    idle = getattr(self, "_read_pool_idle", None)
+                    if isinstance(idle, list) and idle:
+                        idle_to_close = list(idle)
+                        idle.clear()
+                    cond.notify_all()
+            else:
+                self._read_pool_max = 1
+            for idle_conn in idle_to_close:
+                try:
+                    idle_conn.close()
+                except Exception:
+                    pass
+
     def _effective_read_pool_capacity(self) -> int:
+        probe = getattr(self, "_wal_probe_result", None)
+        if probe is not None and not getattr(probe, "wal_mode", True):
+            return 1
         plan = getattr(self, "_performance_plan", None)
         if plan is not None:
             return min(4, max(1, int(plan.sqlite_read_pool_size)))
@@ -1222,7 +1294,9 @@ class MemoryStore(SummaryBatchStore):
             f"PRAGMA mmap_size={mmap_size}",
         ]
         if role == "main" and not self._read_only:
-            sync_mode = str(pragmas.get("synchronous", "NORMAL") or "NORMAL").upper()
+            wal_probe = getattr(self, "_wal_probe_result", None)
+            wal_active = True if wal_probe is None else bool(getattr(wal_probe, "wal_mode", True))
+            sync_mode = "FULL" if not wal_active else str(pragmas.get("synchronous", "NORMAL") or "NORMAL").upper()
             if sync_mode not in {"NORMAL", "FULL"}:
                 sync_mode = "NORMAL"
             statements.append(f"PRAGMA synchronous={sync_mode}")
@@ -1252,8 +1326,10 @@ class MemoryStore(SummaryBatchStore):
                         self._apply_memory_pragmas(conn, role="read")
 
         idle_to_close: list[sqlite3.Connection] = []
+        wal_probe = getattr(self, "_wal_probe_result", None)
+        wal_active = True if wal_probe is None else bool(getattr(wal_probe, "wal_mode", True))
         with self._read_pool_cond:
-            self._read_pool_max = min(4, max(1, int(plan.sqlite_read_pool_size)))
+            self._read_pool_max = 1 if not wal_active else min(4, max(1, int(plan.sqlite_read_pool_size)))
             self._read_pool_generation += 1
             new_generation = self._read_pool_generation
             idle_to_close = list(self._read_pool_idle)
@@ -1875,7 +1951,7 @@ class MemoryStore(SummaryBatchStore):
         """Open a replacement connection and verify it is still our database."""
         replacement = self._open_connection()
         try:
-            replacement.execute("PRAGMA journal_mode=WAL")
+            self._apply_probed_journal_mode_sync(replacement)
             replacement.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
             if self._schema_ready and not self._connection_has_table(replacement, "memories"):
                 raise MemoryStoreUnavailableError(
@@ -2451,7 +2527,7 @@ class MemoryStore(SummaryBatchStore):
                     self._conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
             except sqlite3.OperationalError:
                 pass
-            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._apply_probed_journal_mode_sync(self._conn)
             self._apply_memory_pragmas(self._conn, role="main")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self.last_schema_backup_path = self._backup_before_schema_upgrade_sync()
@@ -3502,9 +3578,13 @@ class MemoryStore(SummaryBatchStore):
                 )
             self._initialize_summary_batches()
             self._initialize_recallable_memory_view()
+            from .episode_store import ensure_episodes_schema_sync
+            from .kg_edge_lifecycle import ensure_kg_edge_lifecycle_schema_sync
             from .mutation_ledger import ensure_mutation_ledger_schema_sync
 
             ensure_mutation_ledger_schema_sync(self._conn)
+            ensure_episodes_schema_sync(self._conn)
+            self._kg_edge_lifecycle_ready = bool(ensure_kg_edge_lifecycle_schema_sync(self._conn))
             self._conn.commit()
             try:
                 from .proactive_identity_repair import run_startup_auto_heal_sync
@@ -4966,40 +5046,120 @@ class MemoryStore(SummaryBatchStore):
     def _rebuild_memory_fts_sync(self) -> int:
         if not self._fts_enabled:
             return 0
-        self._conn.execute("DELETE FROM memory_fts")
-        cursor = self._conn.execute(
-            f"SELECT rowid AS _fts_rowid, * FROM memories WHERE {self._fts_indexable_memory_sql()}"
+        from .shadow_fts_rebuild import rebuild_memory_fts_atomic_shadow_sync
+
+        plan = getattr(self, "_performance_plan", None)
+        batch_size = int(getattr(plan, "fts_rebuild_batch_size", 1500) or 1500)
+        # Callers of _rebuild_memory_fts_sync (e.g. _init_db / consistency repair)
+        # already hold self._lock inside an outer transaction: preserve atomicity.
+        report = rebuild_memory_fts_atomic_shadow_sync(
+            self._conn,
+            self._lock,
+            indexable_where_sql=self._fts_indexable_memory_sql(),
+            text_builder=self._memory_fts_text,
+            batch_size=batch_size,
+            in_outer_transaction=True,
         )
-        count = 0
-        while True:
-            rows = cursor.fetchmany(500)
-            if not rows:
-                break
-            batch: list[tuple[int, str]] = []
-            for row in rows:
-                search_text = self._memory_fts_text(row)
-                # Always write an FTS row (empty string for empty/symbol-only/placeholder
-                # records) so COUNT(*) stays equal to indexable memories and never loops
-                # full-table rebuilds on cold startup.
-                batch.append((int(row["_fts_rowid"]), search_text))
-            if batch:
-                self._conn.executemany(
-                    "INSERT INTO memory_fts(rowid, search_text) VALUES(?, ?)",
-                    batch,
-                )
-                count += len(batch)
-        return count
+        return int(report.get("rebuilt") or 0)
+
+    async def rebuild_memory_fts_shadow(
+        self,
+        *,
+        batch_size: int | None = None,
+        shadow_threshold: int | None = None,
+    ) -> dict[str, Any]:
+        """Run top-level lock-releasing batched shadow FTS5 rebuild without blocking chat."""
+        return await self._run_sync(
+            self._rebuild_memory_fts_shadow_sync,
+            batch_size,
+            shadow_threshold,
+        )
+
+    def _rebuild_memory_fts_shadow_sync(
+        self,
+        batch_size: int | None = None,
+        shadow_threshold: int | None = None,
+    ) -> dict[str, Any]:
+        from .shadow_fts_rebuild import (
+            DEFAULT_SHADOW_FTS_THRESHOLD,
+            rebuild_memory_fts_atomic_shadow_sync,
+        )
+
+        with self._lock:
+            self._ensure_memory_fts_sync()
+            if self._conn.in_transaction:
+                self._conn.commit()
+            fts_enabled = bool(self._fts_enabled)
+        if not fts_enabled:
+            return {"mode": "disabled", "rebuilt": 0, "replayed": 0}
+        plan = getattr(self, "_performance_plan", None)
+        eff_batch = int(batch_size or (getattr(plan, "fts_rebuild_batch_size", 1500) if plan is not None else 1500))
+        eff_thr = DEFAULT_SHADOW_FTS_THRESHOLD if shadow_threshold is None else int(shadow_threshold)
+        return rebuild_memory_fts_atomic_shadow_sync(
+            self._conn,
+            self._lock,
+            indexable_where_sql=self._fts_indexable_memory_sql(),
+            text_builder=self._memory_fts_text,
+            batch_size=eff_batch,
+            shadow_threshold=eff_thr,
+            in_outer_transaction=False,
+        )
 
     async def rebuild_memory_indexes(self) -> dict[str, Any]:
         """Ensure local lexical indexes exist after an external database import."""
         return await self._run_sync(self._rebuild_memory_indexes_sync)
 
     def _rebuild_memory_indexes_sync(self) -> dict[str, Any]:
+        report = self._rebuild_memory_fts_shadow_sync()
+        return {"fts_enabled": self._fts_enabled, "fts_rebuilt": int(report.get("rebuilt") or 0)}
+
+    async def attach_summary_linked_assertion_refs(
+        self,
+        summary_memory_id: str,
+        linked_refs: list[dict[str, Any]],
+    ) -> bool:
+        """Merge ``linked_assertion_refs`` into a parent summary memory's metadata JSON."""
+        sid = clean_text(summary_memory_id, 120)
+        if not sid or not linked_refs:
+            return False
+        return await self._run_sync(self._attach_summary_linked_assertion_refs_sync, sid, linked_refs)
+
+    def _attach_summary_linked_assertion_refs_sync(
+        self,
+        summary_memory_id: str,
+        linked_refs: list[dict[str, Any]],
+    ) -> bool:
         with self._lock:
-            self._ensure_memory_fts_sync()
-            rebuilt = self._rebuild_memory_fts_sync() if self._fts_enabled else 0
+            row = self._conn.execute(
+                "SELECT metadata FROM memories WHERE id=?",
+                (summary_memory_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            meta = json_loads(row["metadata"], {}) if row["metadata"] else {}
+            if not isinstance(meta, dict):
+                meta = {}
+            existing = meta.get("linked_assertion_refs")
+            merged: list[dict[str, Any]] = list(existing) if isinstance(existing, list) else []
+            seen = {
+                clean_text(r.get("assertion_id"), 120) or clean_text(r.get("claim"), 180)
+                for r in merged
+                if isinstance(r, dict)
+            }
+            for item in linked_refs:
+                if not isinstance(item, dict):
+                    continue
+                key = clean_text(item.get("assertion_id"), 120) or clean_text(item.get("claim"), 180)
+                if key and key not in seen:
+                    seen.add(key)
+                    merged.append(item)
+            meta["linked_assertion_refs"] = merged[:24]
+            self._conn.execute(
+                "UPDATE memories SET metadata=?, updated_at=? WHERE id=?",
+                (json_dumps(meta), utc_now(), summary_memory_id),
+            )
             self._conn.commit()
-            return {"fts_enabled": self._fts_enabled, "fts_rebuilt": rebuilt}
+            return True
 
     def _memory_rowid_sync(self, memory_id: str) -> int | None:
         row = self._conn.execute(
@@ -15364,6 +15524,8 @@ class MemoryStore(SummaryBatchStore):
                     continue
                 groups.setdefault(user_id, []).append(row)
             cards: list[dict[str, Any]] = []
+            profile_by_uid: dict[str, dict[str, Any]] = {}
+            platform_scope_by_uid: dict[str, str] = {}
             for user_id, group in groups.items():
                 # 同一个人可能因为 bot / 平台不同被记成多行（空 bot_id、QQ、飞书、导入来源），
                 # 面板按人只给一张卡：取分量最高的那行当主卡，其余只用来合并平台。
@@ -15372,9 +15534,9 @@ class MemoryStore(SummaryBatchStore):
                 platforms: list[str] = []
                 bot_ids: list[str] = []
                 for item in group:
-                    platform = clean_text(item.get("platform"), 40)
-                    if platform and platform not in platforms:
-                        platforms.append(platform)
+                    item_platform = clean_text(item.get("platform"), 40)
+                    if item_platform and item_platform not in platforms:
+                        platforms.append(item_platform)
                     item_bot = clean_text(item.get("bot_id"), 120)
                     if item_bot and item_bot not in bot_ids:
                         bot_ids.append(item_bot)
@@ -15418,6 +15580,9 @@ class MemoryStore(SummaryBatchStore):
                 )
                 if needle and needle not in haystack:
                     continue
+                if isinstance(profile, dict):
+                    profile_by_uid[user_id] = profile
+                platform_scope_by_uid[user_id] = identity_platform
                 memory_count = int(stat.get("memory_count") or 0)
                 direct_memory_count = int(stat.get("direct_memory_count") or 0)
                 group_memory_count = int(stat.get("group_memory_count") or 0)
@@ -15461,6 +15626,7 @@ class MemoryStore(SummaryBatchStore):
             page_items = cards[max(0, offset) :][:limit]
             # 批量一次拉取本页全部人物的 Top-3 记忆，彻底消除 24× N+1 查询往返。
             top_by_bot: dict[str, list[str]] = {}
+            trait_by_scope: dict[tuple[str, str], list[str]] = {}
             for card in page_items:
                 if filter_by_bot:
                     scope_bot = (
@@ -15470,12 +15636,28 @@ class MemoryStore(SummaryBatchStore):
                     )
                 else:
                     scope_bot = ""
-                top_by_bot.setdefault(scope_bot, []).append(card["user_id"])
+                uid = card["user_id"]
+                top_by_bot.setdefault(scope_bot, []).append(uid)
+                card_platform = platform_scope_by_uid.get(uid, "")
+                trait_by_scope.setdefault((scope_bot, card_platform), []).append(uid)
             top_map: dict[tuple[str, str], list[dict[str, Any]]] = {}
             for scope_bot, uids in top_by_bot.items():
                 batched = self._person_top_memories_batch_sync(conn, uids, scope_bot, 3)
                 for uid, items in batched.items():
                     top_map[(scope_bot, uid)] = items
+            from .person_review import extract_social_traits, query_person_traits_and_pending_counts_sync
+
+            trait_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+            for (scope_bot, card_platform), uids in trait_by_scope.items():
+                batched_traits = query_person_traits_and_pending_counts_sync(
+                    conn,
+                    None,
+                    uids,
+                    bot_id=scope_bot,
+                    platform=card_platform,
+                )
+                for uid, info in batched_traits.items():
+                    trait_map[(scope_bot, card_platform, uid)] = info
         for card in page_items:
             if filter_by_bot:
                 scope_bot = (
@@ -15485,7 +15667,8 @@ class MemoryStore(SummaryBatchStore):
                 )
             else:
                 scope_bot = ""
-            top_rows = top_map.get((scope_bot, card["user_id"]), ())
+            uid = card["user_id"]
+            top_rows = top_map.get((scope_bot, uid), ())
             card["top"] = [
                 {
                     "id": clean_text(item.get("id"), 120),
@@ -15509,6 +15692,14 @@ class MemoryStore(SummaryBatchStore):
                 }
                 for item in top_rows
             ]
+            card_platform = platform_scope_by_uid.get(uid, "")
+            info = trait_map.get((scope_bot, card_platform, uid)) or {}
+            vibes, memes = extract_social_traits(
+                profile=profile_by_uid.get(uid),
+            )
+            card["pending_review_count"] = int(info.get("pending_review_count") or 0)
+            card["social_vibe"] = list(dict.fromkeys([*vibes, *(info.get("social_vibe") or [])]))[:8]
+            card["recurring_memes"] = list(dict.fromkeys([*memes, *(info.get("recurring_memes") or [])]))[:8]
         return {
             "items": page_items,
             "total": total,
@@ -15919,7 +16110,7 @@ class MemoryStore(SummaryBatchStore):
                     "source_plugin": clean_text(item.get("source_plugin"), 60),
                 }
             )
-        return {
+        detail = {
             "user_id": user_id,
             "platform": clean_text(identity.get("platform"), 40) or platform,
             "bot_id": self.EMPTY_BOT_ID_SENTINEL
@@ -15938,6 +16129,20 @@ class MemoryStore(SummaryBatchStore):
             "type_counts": type_counts,
             "memories": memories,
         }
+        from .person_review import hydrate_person_detail_traits_sync
+
+        with self._read_conn_sync() as read_conn:
+            hydrate_person_detail_traits_sync(
+                read_conn,
+                None,
+                detail,
+                profile=identity.get("profile"),
+                memories=rows,
+                user_id=user_id,
+                bot_id=detail["bot_id"] if filter_by_bot else "",
+                platform=clean_text(detail.get("platform"), 40) or platform,
+            )
+        return detail
 
     async def upsert_knowledge_node(
         self,
@@ -16417,23 +16622,35 @@ class MemoryStore(SummaryBatchStore):
         group_id: str,
         node: str,
     ) -> list[dict[str, Any]]:
+        from .kg_edge_lifecycle import active_edge_sql_filter, has_kg_edge_lifecycle_schema_sync
+
         params: list[Any] = []
-        where = "1=1"
-        if scope:
-            where += " AND e.scope=?"
-            params.append(clean_text(scope, 40))
-        if session_id:
-            where += " AND e.session_id=?"
-            params.append(clean_text(session_id, 200))
-        if group_id:
-            where += " AND e.group_id=?"
-            params.append(clean_text(group_id, 120))
-        node = clean_text(node, 160)
-        if node:
-            where += " AND (s.label LIKE ? ESCAPE '\\' OR t.label LIKE ? ESCAPE '\\')"
-            like = self._like_pattern(node)
-            params.extend([like, like])
         with self._read_conn_sync() as conn:
+            lifecycle_ready = self._kg_edge_lifecycle_ready
+            if not lifecycle_ready:
+                lifecycle_ready = has_kg_edge_lifecycle_schema_sync(conn)
+                if lifecycle_ready:
+                    self._kg_edge_lifecycle_ready = True
+            where, edge_params = active_edge_sql_filter(
+                "e",
+                lifecycle_ready=lifecycle_ready,
+                now_iso=utc_now(),
+            )
+            params.extend(edge_params)
+            if scope:
+                where += " AND e.scope=?"
+                params.append(clean_text(scope, 40))
+            if session_id:
+                where += " AND e.session_id=?"
+                params.append(clean_text(session_id, 200))
+            if group_id:
+                where += " AND e.group_id=?"
+                params.append(clean_text(group_id, 120))
+            node = clean_text(node, 160)
+            if node:
+                where += " AND (s.label LIKE ? ESCAPE '\\' OR t.label LIKE ? ESCAPE '\\')"
+                like = self._like_pattern(node)
+                params.extend([like, like])
             rows = conn.execute(
                 f"""
                 SELECT
@@ -16606,7 +16823,21 @@ class MemoryStore(SummaryBatchStore):
             if priority_cases
             else ""
         )
+        from .kg_edge_lifecycle import active_edge_sql_filter, has_kg_edge_lifecycle_schema_sync
+
         with self._lock:
+            lifecycle_ready = self._kg_edge_lifecycle_ready
+            if not lifecycle_ready:
+                lifecycle_ready = has_kg_edge_lifecycle_schema_sync(self._conn)
+                if lifecycle_ready:
+                    self._kg_edge_lifecycle_ready = True
+            active_clause, active_params = active_edge_sql_filter(
+                "e",
+                lifecycle_ready=lifecycle_ready,
+                now_iso=utc_now(),
+            )
+            clauses.append(active_clause)
+            params.extend(active_params)
             rows = self._conn.execute(
                 f"""
                 SELECT
@@ -17695,6 +17926,18 @@ class MemoryStore(SummaryBatchStore):
             if not nodes:
                 return empty
 
+            from .kg_edge_lifecycle import active_edge_sql_filter, has_kg_edge_lifecycle_schema_sync
+
+            lifecycle_ready = self._kg_edge_lifecycle_ready
+            if not lifecycle_ready:
+                lifecycle_ready = has_kg_edge_lifecycle_schema_sync(conn)
+                if lifecycle_ready:
+                    self._kg_edge_lifecycle_ready = True
+            active_edge_sql, active_edge_params = active_edge_sql_filter(
+                "e",
+                lifecycle_ready=lifecycle_ready,
+                now_iso=utc_now(),
+            )
             edge_rows = conn.execute(
                 f"""
                 SELECT e.source_node_id, e.target_node_id, e.relation_type,
@@ -17712,6 +17955,7 @@ class MemoryStore(SummaryBatchStore):
                 FROM knowledge_edges e
                 LEFT JOIN memories m ON m.id = e.source_memory_id AND e.source_memory_id != ''
                 WHERE 1 = 1 {edge_filter}
+                  AND {active_edge_sql}
                   AND (
                       e.source_memory_id = ''
                       OR (
@@ -17725,7 +17969,7 @@ class MemoryStore(SummaryBatchStore):
                 ORDER BY e.updated_at DESC
                 LIMIT ?
                 """,
-                [*edge_params, edge_cap],
+                [*edge_params, *active_edge_params, edge_cap],
             ).fetchall()
 
             edges: list[dict[str, Any]] = []
@@ -30333,14 +30577,117 @@ class MemoryStore(SummaryBatchStore):
             )
             self._conn.commit()
 
+    async def lazy_prune_expired_knowledge_edges(self, *, limit: int = 200) -> dict[str, int]:
+        """Lazily freeze expired unprotected KG edges and recycle edges from superseded memories."""
+        from .kg_edge_lifecycle import lazy_prune_expired_edges_sync
+
+        return await self._run_sync(
+            lazy_prune_expired_edges_sync,
+            self._conn,
+            self._lock,
+            limit=limit,
+        )
+
+    def load_memory_embedding_vectors_sync(
+        self,
+        provider_id: str,
+        memory_ids: Sequence[str],
+        dimension: int,
+    ) -> dict[str, list[float]]:
+        """Read exact stored embedding vectors for a bounded list of memory IDs via the read pool."""
+        mids = [clean_text(m, 120) for m in (memory_ids or ()) if clean_text(m, 120)]
+        dim = int(dimension or 0)
+        if not mids or dim <= 0:
+            return {}
+        out: dict[str, list[float]] = {}
+        pid = clean_text(provider_id, 160)
+        with self._read_conn_sync() as conn:
+            for start in range(0, len(mids), 500):
+                chunk = mids[start : start + 500]
+                marks = ",".join("?" for _ in chunk)
+                if pid:
+                    rows = conn.execute(
+                        f"SELECT memory_id, vector FROM memory_embeddings WHERE provider_id=? AND memory_id IN ({marks})",
+                        [pid, *chunk],
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"SELECT memory_id, vector FROM memory_embeddings WHERE memory_id IN ({marks})",
+                        chunk,
+                    ).fetchall()
+                for row in rows:
+                    vec = _unpack_embedding_vector(row["vector"], dimension=dim)
+                    if len(vec) == dim:
+                        out[str(row["memory_id"])] = vec
+        return out
+
     async def search_memory_embeddings(self, **kwargs: Any) -> Any:
+        from .sq8_quantizer import (
+            begin_sq8_search_context,
+            build_sq8_diagnostics_for_search,
+            end_sq8_search_context,
+            normalize_sq8_mode,
+        )
         from .vector_search import search_embeddings_sync
 
+        plan = getattr(self, "_performance_plan", None)
+        sq8_mode = normalize_sq8_mode(
+            kwargs.pop("sq8_mode", None)
+            or (getattr(plan, "sq8_quantization_mode", "auto") if plan is not None else "auto"),
+            default="auto",
+        )
+        sq8_coarse_k = int(
+            kwargs.pop("sq8_coarse_top_k", 0)
+            or (getattr(plan, "sq8_coarse_top_k", 128) if plan is not None else 128)
+        )
+        provider_id_arg = clean_text(kwargs.get("provider_id", ""), 160)
         cancelled = threading.Event()
-        try:
-            return await self._run_recoverable_database_operation(
-                lambda: search_embeddings_sync(self, **kwargs, cancelled=cancelled),
+
+        def _sqlite_exact_loader(chosen_ids: Sequence[str], dim: int) -> Any:
+            try:
+                import numpy as np
+            except Exception:
+                return None
+            vec_map = self.load_memory_embedding_vectors_sync(provider_id_arg, chosen_ids, dim)
+            if not vec_map:
+                return None
+            if len(vec_map) == len(chosen_ids):
+                return np.asarray([vec_map[mid] for mid in chosen_ids], dtype=np.float32)
+            return vec_map
+
+        def _run_with_sq8() -> Any:
+            begin_sq8_search_context(
+                sq8_mode,
+                sq8_coarse_k,
+                exact_loader=_sqlite_exact_loader if provider_id_arg else None,
+                compact_dense=(sq8_mode == "sq8_rerank" and bool(provider_id_arg)),
             )
+            try:
+                memories, scores, diagnostics = search_embeddings_sync(
+                    self, **kwargs, cancelled=cancelled
+                )
+            finally:
+                sq8_real = end_sq8_search_context()
+            if isinstance(diagnostics, dict):
+                if sq8_real is not None:
+                    diagnostics["sq8"] = sq8_real
+                else:
+                    total_vecs = int(
+                        diagnostics.get("embedding_snapshot_rows")
+                        or diagnostics.get("embedding_scanned_rows")
+                        or diagnostics.get("compared")
+                        or len(scores or ())
+                    )
+                    diagnostics["sq8"] = build_sq8_diagnostics_for_search(
+                        mode=sq8_mode,
+                        total_vectors=total_vecs,
+                        coarse_top_k=sq8_coarse_k,
+                        actually_ran=False,
+                    )
+            return memories, scores, diagnostics
+
+        try:
+            return await self._run_recoverable_database_operation(_run_with_sq8)
         except asyncio.CancelledError:
             cancelled.set()
             raise
