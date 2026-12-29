@@ -94,7 +94,17 @@ from .context_orchestrator import RetrievalIntent, RetrievalIntentBuilder
 from .continuity import build_context_snapshot
 from .memory_revision import current_memory, memory_ref
 from .memory_lifecycle import is_open_loop_candidate, is_open_loop_resolved, open_loop_expired
-from .scope_envelope import ScopeEnvelope, normalize_persona_id
+from .prospective_loops import (
+    collect_summary_open_loop_resolutions,
+    compute_record_open_loop_valid_to,
+    consolidate_summary_relational_glossary,
+    extract_structured_open_loop_payload,
+    is_playful_seed_open_loop,
+    reconcile_preserved_relational_glossary,
+    should_surface_open_loop_for_recency,
+)
+from .scope_envelope import ScopeEnvelope, extract_record_persona_id, normalize_persona_id
+from .sensitive_data import redact_sensitive_text
 from .emotion_event_contract import normalize_emotion_event
 from .emotion_targeting import memory_emotion_refs
 from .topic_segmentation import (
@@ -8033,20 +8043,48 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 selected.update(clean_text(memory_id, 160) for memory_id in ids if clean_text(memory_id, 160))
         return selected
 
-    async def bridge_search_open_loops(self, *, session_id: str = "", limit: int = 3) -> list[dict[str, Any]]:
+    async def bridge_search_open_loops(
+        self,
+        *,
+        session_id: str = "",
+        limit: int = 3,
+        owner_bot_id: str = "",
+        persona_id: str = "",
+    ) -> list[dict[str, Any]]:
         """Search for unresolved open-loop / promise memories for proactive companionship."""
-        ctx = SessionContext(session_id=session_id or "", scope="private")
+        ctx = SessionContext(
+            session_id=session_id or "",
+            scope="private",
+            bot_id=clean_text(owner_bot_id, 120),
+            persona_id=clean_text(persona_id, 96),
+        )
         now = time.time()
         recently_injected = await self._recently_injected_memory_ids(
             session_id=session_id, scope="private",
         )
         open_loops: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
+        clean_owner_bot = clean_text(owner_bot_id, 120)
+        query_persona_env = ScopeEnvelope.from_fields(
+            owner_bot_id=clean_owner_bot,
+            persona_id=clean_text(persona_id, 96),
+            scope="private",
+            session_id=session_id or "",
+        )
 
         def _append_candidate(memory: MemoryRecord) -> bool:
             if memory.id in seen_ids or memory.id in recently_injected:
                 return False
             if clean_text(memory.sensitivity, 24).lower() == "restricted":
+                return False
+            rec_env = ScopeEnvelope.from_record(memory)
+            if rec_env.has_attribution_conflict:
+                return False
+            if clean_owner_bot and rec_env.owner_bot_id and rec_env.owner_bot_id != clean_owner_bot:
+                return False
+            if query_persona_env.persona_id and not query_persona_env.persona_matches(
+                extract_record_persona_id(memory)
+            ):
                 return False
             metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
             try:
@@ -8067,19 +8105,32 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     age_days = (
                         datetime.fromtimestamp(now, tz=timezone.utc) - dt
                     ).total_seconds() / 86400.0
-            if age_days is not None and age_days < 0.5:
+            now_dt = datetime.fromtimestamp(now, tz=timezone.utc)
+            if not should_surface_open_loop_for_recency(memory, now=now_dt):
                 return False
+            payload = extract_structured_open_loop_payload(memory)
             seen_ids.add(memory.id)
             open_loops.append({
                 "memory_id": memory.id,
-                "content": clean_text(memory.content, 300),
+                "content": clean_text(payload.get("content"), 300),
                 "session_id": memory.session_id,
                 "occurred_at": occurred,
                 "age_days": round(age_days, 1) if age_days is not None else None,
                 "open_loop_weight": round(open_loop_w, 3),
                 "promise_weight": round(promise_w, 3),
-                "memory_reason": clean_text(metadata.get("memory_reason"), 200),
-                "open_loops": list(metadata.get("open_loops") or []) if isinstance(metadata.get("open_loops"), list) else [],
+                "memory_reason": redact_sensitive_text(clean_text(metadata.get("memory_reason"), 200)),
+                "open_loops": list(payload.get("open_loops") or []),
+                "topic": payload.get("topic", ""),
+                "kind": payload.get("kind", "unfinished_topic"),
+                "owner": payload.get("owner", "both"),
+                "due_at": payload.get("due_at", ""),
+                "surface_phrase": payload.get("surface_phrase", ""),
+                "true_meaning": payload.get("true_meaning", ""),
+                "recurrence": payload.get("recurrence", ""),
+                "playful_seed": bool(payload.get("playful_seed")),
+                "soft_miss_count": int(payload.get("soft_miss_count") or 0),
+                "valid_to": payload.get("valid_to", ""),
+                "supersedes_id": payload.get("supersedes_id", ""),
             })
             return True
 
@@ -8087,7 +8138,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             try:
                 structured_rows = await self.store.list_active_open_loops(
                     session_id=session_id,
+                    owner_bot_id=clean_owner_bot,
                     scope="private",
+                    persona_id=clean_text(persona_id, 96),
                     limit=max(limit * 2, 6),
                 )
             except Exception:
@@ -8115,6 +8168,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             if len(open_loops) >= limit:
                 break
         return open_loops
+
+    async def update_open_loop_lifecycle(self, **kwargs: Any) -> dict[str, Any]:
+        """Apply a scoped open-loop lifecycle action (fulfilled/soft_miss/cancelled/retired/superseded)."""
+        updater = getattr(self.store, "update_open_loop_lifecycle", None)
+        if not callable(updater):
+            return {"ok": False, "code": "unsupported"}
+        return await updater(**kwargs)
 
     _MEMORY_RECALL_EMOTION_COOLDOWN_SECONDS = 21600.0
     _MEMORY_RECALL_EMOTION_COOLDOWN_MAX = 4096
@@ -14923,32 +14983,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                     )
                     return ""
                 self._schedule_memory_embedding(memory_id, record)
-            if (
-                ctx.scope == "private"
-                and evidence_gate_passed
-                and active_open_loops
-                and isinstance((payload or {}).get("resolved_open_loop_ids"), list)
-                and (payload or {}).get("resolved_open_loop_ids")
-            ):
-                allowed_loop_ids = {
-                    clean_text(item.get("memory_id"), 120)
-                    for item in active_open_loops
-                    if isinstance(item, dict) and clean_text(item.get("memory_id"), 120)
-                }
-                valid_row_ids = {
-                    clean_text(row.get("id"), 160)
-                    for row in rows
-                    if clean_text(row.get("id"), 160)
-                }
-                checked_resolutions = [
-                    item
-                    for item in (payload or {}).get("resolved_open_loop_ids") or []
-                    if isinstance(item, dict)
-                    and clean_text(item.get("memory_id"), 120) in allowed_loop_ids
-                    and isinstance(item.get("refs"), list)
-                    and item["refs"]
-                    and all(clean_text(ref, 160) in valid_row_ids for ref in item["refs"])
-                ]
+            if ctx.scope == "private" and evidence_gate_passed and active_open_loops:
+                checked_resolutions = collect_summary_open_loop_resolutions(
+                    payload,
+                    active_open_loops,
+                    rows,
+                    summary_memory_id=memory_id,
+                )
                 if checked_resolutions:
                     try:
                         await self.store.resolve_open_loops(
@@ -14965,6 +15006,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                             ctx.session_id,
                             self._describe_exception(exc),
                         )
+            if ctx.scope == "private" and evidence_gate_passed and (payload or {}).get("relational_glossary"):
+                try:
+                    await consolidate_summary_relational_glossary(
+                        self,
+                        summary_ctx,
+                        payload["relational_glossary"],
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "[MemoryCompanion] 双人默契整理跳过: session=%s error=%s",
+                        ctx.session_id,
+                        self._describe_exception(exc),
+                    )
             await self._persist_assertions(
                 summary_ctx,
                 payload or {},
@@ -15284,6 +15338,12 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 extra["open_loops"] = list(payload.get("open_loops") or [])
             elif isinstance(payload.get("open_loops"), list) and payload.get("open_loops"):
                 extra["open_loops"] = list(payload.get("open_loops") or [])
+            if extra.get("open_loops"):
+                if is_playful_seed_open_loop({"open_loops": extra["open_loops"]}):
+                    extra["playful_seed"] = True
+                record_valid_to = compute_record_open_loop_valid_to(extra["open_loops"])
+                if record_valid_to:
+                    extra["open_loop_valid_to"] = record_valid_to
             wa = normalize_weight_adjustment(payload.get("weight_adjustment"))
             if wa["action"] != "none":
                 extra["weight_adjustment"] = wa
@@ -17562,8 +17622,10 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             existing_blocks = await self.store.list_core_memories(limit=1000, include_expired=True)
         except TypeError:
             existing_blocks = await self.store.list_core_memories(limit=1000)
+        existing_same_id: MemoryRecord | None = None
         for existing in existing_blocks:
             if existing.id == memory_id:
+                existing_same_id = existing
                 continue
             existing_metadata = existing.metadata if isinstance(existing.metadata, dict) else {}
             same_key = (
@@ -17610,6 +17672,21 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             "owner_bot_id": bot_id,
             "managed_by": managed_by,
         }
+        if existing_same_id is not None and isinstance(existing_same_id.metadata, dict):
+            prior_glossary = existing_same_id.metadata.get("relational_glossary")
+            if prior_glossary is not None:
+                reconciled = reconcile_preserved_relational_glossary(
+                    prior_glossary,
+                    content,
+                    existing_content=clean_text(existing_same_id.content, 4000),
+                )
+                if reconciled:
+                    metadata["relational_glossary"] = reconciled
+        extra_meta = payload.get("extra_metadata")
+        if isinstance(extra_meta, dict):
+            for k in ("relational_glossary", "playful_seed"):
+                if k in extra_meta:
+                    metadata[k] = extra_meta[k]
         if auto_distilled:
             metadata["managed_by"] = "auto_distillation"
             source_refs = list(payload.get("core_source_refs") or [])

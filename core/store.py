@@ -79,6 +79,12 @@ from .memory_lifecycle import (
     is_open_loop_resolved,
     open_loop_expired,
 )
+from .prospective_loops import (
+    apply_open_loop_closure,
+    extract_structured_open_loop_payload,
+    record_matches_open_loop_scope_envelope,
+    update_open_loop_lifecycle_sync,
+)
 from .models import memory_embedding_text_hash
 from .memory_revision import (
     MemoryRevisionError, correction_owner, correction_scope, current_memory, digest, memory_ref, revised_memory,
@@ -9255,9 +9261,8 @@ class MemoryStore(SummaryBatchStore):
         results: list[dict[str, Any]] = []
         for row in rows:
             record = MemoryRecord.from_row(row)
-            if not env.persona_matches(
-                extract_record_persona_id(record),
-                allow_legacy_empty=include_legacy_persona,
+            if not record_matches_open_loop_scope_envelope(
+                record, env, include_legacy_persona=include_legacy_persona
             ):
                 continue
             if is_open_loop_resolved(record) or open_loop_expired(record):
@@ -9265,35 +9270,30 @@ class MemoryStore(SummaryBatchStore):
             if not is_open_loop_candidate(record):
                 continue
             metadata = record.metadata if isinstance(record.metadata, dict) else {}
-            structured = metadata.get("open_loops")
-            topics: list[str] = []
-            if isinstance(structured, list):
-                for item in structured:
-                    if isinstance(item, dict):
-                        topic = clean_text(item.get("topic") or item.get("summary"), 100)
-                    else:
-                        topic = clean_text(item, 100)
-                    if topic and topic not in topics:
-                        topics.append(topic)
-            topic_summary = clean_text("；".join(topics), 140) if topics else clean_text(record.content, 140)
-            if not topic_summary:
+            payload = extract_structured_open_loop_payload(record)
+            if not payload["topic"]:
                 continue
             results.append(
                 {
-                    "memory_id": record.id,
-                    "topic": topic_summary,
-                    "occurred_at": clean_text(record.occurred_at or record.created_at, 40),
+                    **payload,
                     "open_loop_weight": float(metadata.get("open_loop_weight") or 0.0),
                     "promise_weight": float(metadata.get("promise_weight") or 0.0),
                     "emotional_debt_weight": float(metadata.get("emotional_debt_weight") or 0.0),
-                    "memory_reason": clean_text(metadata.get("memory_reason"), 200),
-                    "content": clean_text(record.content, 300),
-                    "session_id": record.session_id,
+                    "memory_reason": clean_text(
+                        redact_sensitive_text(str(metadata.get("memory_reason") or "")),
+                        200,
+                    ),
                 }
             )
             if len(results) >= bounded_limit:
                 break
         return results
+
+    async def update_open_loop_lifecycle(self, **kwargs: Any) -> dict[str, Any]:
+        """Run a strictly scoped open-loop lifecycle action (soft_miss/resolved/cancelled/retired/superseded)."""
+        return await self._run_recoverable_database_operation(
+            update_open_loop_lifecycle_sync, self, **kwargs
+        )
 
     async def resolve_open_loops(
         self,
@@ -9369,7 +9369,7 @@ class MemoryStore(SummaryBatchStore):
                     if not refs:
                         continue
                     status = clean_text(item.get("status"), 24).lower()
-                    if status not in {"resolved", "cancelled"}:
+                    if status not in {"resolved", "cancelled", "retired", "superseded"}:
                         status = "resolved"
                     row = self._conn.execute(
                         """
@@ -9382,21 +9382,23 @@ class MemoryStore(SummaryBatchStore):
                     if row is None:
                         continue
                     record = MemoryRecord.from_row(row)
-                    if not env.persona_matches(
-                        extract_record_persona_id(record),
-                        allow_legacy_empty=include_legacy_persona,
+                    if not record_matches_open_loop_scope_envelope(
+                        record, env, include_legacy_persona=include_legacy_persona
                     ):
                         continue
                     if is_open_loop_resolved(record) or not is_open_loop_candidate(record):
                         continue
-                    metadata = dict(record.metadata) if isinstance(record.metadata, dict) else {}
-                    metadata["resolved_at"] = now
-                    metadata["open_loop_status"] = status
-                    if batch_id:
-                        metadata["resolved_by_batch_id"] = batch_id
-                    if summary_memory_id:
-                        metadata["resolved_by_memory_id"] = summary_memory_id
-                    metadata["resolved_refs"] = refs
+                    metadata, _ = apply_open_loop_closure(
+                        record.metadata,
+                        status=status,
+                        now_iso=now,
+                        reason=clean_text(item.get("reason"), 160),
+                        refs=refs,
+                        superseded_by=clean_text(item.get("superseded_by"), 120),
+                        valid_to=clean_text(item.get("valid_to"), 80),
+                        batch_id=batch_id,
+                        summary_memory_id=summary_memory_id,
+                    )
                     self._conn.execute(
                         "UPDATE memories SET metadata=?, updated_at=? WHERE id=?",
                         (json_dumps(metadata), now, memory_id),

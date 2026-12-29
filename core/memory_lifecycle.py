@@ -12,6 +12,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .models import MemoryRecord, SessionContext, clean_text, clamp_float
+from .prospective_loops import (
+    OPEN_LOOP_CLOSED_STATUSES,
+    PLAYFUL_SEED_DEFAULT_TTL,
+    SOFT_MISS_RETIRE_THRESHOLD,
+    get_soft_miss_count,
+    is_playful_seed_open_loop,
+)
 
 
 ACTIVE_STATUSES = frozenset({"active"})
@@ -28,7 +35,6 @@ HALF_LIFE_DAYS = {
 OPEN_LOOP_DEFAULT_TTL = timedelta(days=30)
 OPEN_LOOP_MEMORY_TYPES = frozenset({"open_loop", "promise", "todo_memory", "emotional_debt"})
 OPEN_LOOP_TAGS = frozenset({"open_loop", "promise", "todo", "unfinished", "emotional_debt"})
-OPEN_LOOP_CLOSED_STATUSES = frozenset({"resolved", "closed", "completed", "cancelled"})
 REINFORCEMENT_HEAT_DEFAULT_HALF_LIFE_DAYS = 30.0
 REINFORCEMENT_HEAT_ZERO_EPSILON = 0.001
 TRANSIENT_TOOL_CLAIM_HALF_LIFE_DAYS = 3.0
@@ -123,14 +129,18 @@ def _field(memory: MemoryRecord, name: str, default: Any = "") -> Any:
 
 
 def is_open_loop_resolved(memory: MemoryRecord) -> bool:
-    """Return True when an open loop has been softly resolved or cancelled."""
+    """Return True when an open loop has been softly resolved, cancelled, retired, or superseded."""
     metadata = _metadata(memory)
     if clean_text(metadata.get("resolved_at"), 80):
+        return True
+    if clean_text(metadata.get("superseded_by"), 120):
         return True
     status = clean_text(
         metadata.get("open_loop_status") or metadata.get("status"), 40
     ).lower()
-    return status in OPEN_LOOP_CLOSED_STATUSES
+    if status in OPEN_LOOP_CLOSED_STATUSES:
+        return True
+    return get_soft_miss_count(metadata) >= SOFT_MISS_RETIRE_THRESHOLD
 
 
 def is_open_loop_candidate(memory: MemoryRecord) -> bool:
@@ -159,19 +169,22 @@ def open_loop_expired(memory: MemoryRecord, *, now: datetime | None = None) -> b
     metadata = _metadata(memory)
     explicit_ends = [
         clean_text(_field(memory, "valid_to", ""), 96),
+        clean_text(metadata.get("open_loop_valid_to"), 96),
         clean_text(metadata.get("expires_at"), 96),
     ]
     explicit_ends = [value for value in explicit_ends if value]
     if explicit_ends:
-        parsed = [_moment(value) for value in explicit_ends]
-        if any(value is None for value in parsed):
-            return True
-        return current >= min(value for value in parsed if value is not None)
+        from .prospective_loops import parse_open_loop_valid_to
+
+        parsed = [dt for value in explicit_ends if (dt := parse_open_loop_valid_to(value)) is not None]
+        if parsed:
+            return current >= min(parsed)
     created = _moment(getattr(memory, "created_at", ""))
     occurred = _moment(getattr(memory, "occurred_at", ""))
     updated = _moment(getattr(memory, "updated_at", ""))
     base = created or occurred or updated
-    return base is not None and current >= base + OPEN_LOOP_DEFAULT_TTL
+    ttl = PLAYFUL_SEED_DEFAULT_TTL if is_playful_seed_open_loop(metadata) else OPEN_LOOP_DEFAULT_TTL
+    return base is not None and current >= base + ttl
 
 
 def _is_dedicated_open_loop(memory: MemoryRecord) -> bool:
