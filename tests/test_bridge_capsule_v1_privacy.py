@@ -38,6 +38,94 @@ def _make_service(tmp_dir: str) -> MemoryCompanionService:
 
 
 class BridgeCapsuleV1ContractTests(unittest.IsolatedAsyncioTestCase):
+    async def test_map_receipts_only_acknowledge_a_matching_durable_target(self):
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as directory:
+            service = _make_service(directory)
+            try:
+                bridge = MemoryCompanionBridge(service)
+                payload = dict(role_id="r1", user_id="u1", owner_bot_id="b1", platform="qq", persona_id="p1",
+                               session_id="qq:FriendMessage:u1", scope="private", geo_world_id="w1",
+                               content="同一张照片", idempotency_key="cap_1234567890abcdef",
+                               geo_place_id="place", metadata={"furniture_id":"desk"}, return_receipt=True)
+                for patch in ({"user_id": ""}, {"role_id": ""}, {"persona_id": ""}, {"session_id": "map:role:r1"},
+                              {"session_id": "qq:FriendMessage:u2"}, {"metadata": {"persona_id": "p2"}},
+                              {"visibility": "group_public"}, {"bot_id": "other"}):
+                    result = await bridge.record_capsule(**{**payload, **patch})
+                    self.assertEqual("rejected", result["status"], patch)
+                    self.assertFalse(result["memory_id"])
+                self.assertEqual([], await service.store.list_memories())
+                first, repeat = await asyncio.gather(bridge.record_capsule(**payload), bridge.record_capsule(**payload))
+                self.assertEqual("recorded", first["status"])
+                self.assertEqual("deduplicated", repeat["status"])
+                self.assertEqual(first["memory_id"], repeat["memory_id"])
+                saved = await service.store.get_memory(first["memory_id"])
+                policy = VisibilityPolicy()
+                reader = SessionContext(platform="qq", session_id="qq:FriendMessage:u1", scope="private",
+                                        bot_id="b1", persona_id="p1", user_id="u1")
+                self.assertTrue(policy.is_visible(saved, reader)[0])
+                saved.owner_bot_id = ""
+                saved.metadata.pop("owner_bot_id", None)
+                saved.metadata.pop("persona_id", None)
+                self.assertEqual((False, "map_scope_unverified"), policy.is_visible(saved, reader))
+                for patch in ({"role_id": "r2"}, {"persona_id": "p2"}, {"geo_world_id": "w2"}):
+                    another = await bridge.record_capsule(**{**payload, **patch})
+                    self.assertEqual("recorded", another["status"])
+                    self.assertNotEqual(first["memory_id"], another["memory_id"])
+                self.assertEqual(4, len(await service.store.list_memories()))
+                query = {k: payload[k] for k in ("user_id", "role_id", "owner_bot_id", "platform", "persona_id",
+                                                  "session_id", "geo_world_id", "geo_place_id")}
+                [match] = await bridge.query_geo_memories(**query)
+                self.assertEqual("cap_1234567890abcdef", match["external_event_id"])
+                self.assertEqual("desk", match["furniture_id"])
+                self.assertFalse(await bridge.delete_capsule(memory_id=first["memory_id"], user_id="u1", owner_bot_id="b1"))
+            finally:
+                await service.aclose()
+
+    async def test_host_verified_private_session_can_use_a_non_user_route_key(self):
+        from types import SimpleNamespace as NS
+
+        with tempfile.TemporaryDirectory() as directory:
+            service = _make_service(directory)
+            try:
+                bridge = MemoryCompanionBridge(service)
+                proof = {"extension_id":"astrbot_plugin_map_companion", "authorization_version":"opaque-1",
+                         "account_id":"account-a","window_id":"window-a"}
+                scope = {"user_id":"u1", "role_id":"role-a", "persona_id":"persona-a", "platform":"wechat",
+                         "owner_bot_id":"login-a", "session_id":"wechat:FriendMessage:session-73"}
+                verified = {**scope, **proof}
+                accept = NS(allowed=True)
+                def authorize(payload):
+                    return accept.allowed and payload == verified
+                ext = NS(authorize_extension_memory_target=authorize)
+                service.context = NS(get_registered_star=lambda name: NS(activated=True,star_cls=NS(extension_api=ext)))
+                target = {**scope, "geo_world_id":"world-a"}
+                request = {**target, "content":"今天看了展览。", "idempotency_key":"cap_0000000000000001",
+                           "return_receipt":True}
+                for bad in (None, {}, {**proof,"window_id":"other"}, {**proof,"authorization_version":"invalid"}):
+                    rejected = await bridge.record_capsule(**request,target_authorization=bad)
+                    self.assertFalse(rejected["ok"])
+                self.assertEqual([],await service.store.list_memories())
+                response = await bridge.record_capsule(**request,target_authorization=proof)
+                self.assertTrue(response["ok"], response["reason"])
+                key = response["memory_id"]
+                row = await service.store.get_memory(key)
+                self.assertNotIn("opaque-1",str(row.metadata))
+                self.assertNotIn("window-a",str(row.metadata))
+                self.assertEqual([],await bridge.query_geo_memories(**target))
+                self.assertEqual(1,len(await bridge.query_geo_memories(**target,target_authorization=proof)))
+                self.assertFalse(await bridge.delete_capsule(**target,memory_id=key))
+                self.assertTrue(await bridge.update_capsule(**target,memory_id=key,target_authorization=proof,
+                                                            content="又去了公园。"))
+                accept.allowed = False
+                self.assertEqual([],await bridge.query_geo_memories(**target,target_authorization=proof))
+                self.assertFalse(await bridge.delete_capsule(**target,memory_id=key,target_authorization=proof))
+                accept.allowed = True
+                self.assertTrue(await bridge.soft_delete_capsule(**target,memory_id=key,target_authorization=proof))
+            finally:
+                await service.aclose()
+
     def test_capsule_methods_declare_explicit_keywords_without_var_keyword(self) -> None:
         bridge = MemoryCompanionBridge(object())
         expected = {
@@ -140,13 +228,12 @@ class BridgeCapsuleV1ContractTests(unittest.IsolatedAsyncioTestCase):
                 geo_place_id="place_kyoto_tower",
                 geo_city="京都",
             )
-            self.assertTrue(anon_id)
-            anon_row = await service.store.get_memory(anon_id)
-            self.assertIsNotNone(anon_row)
-            assert anon_row is not None
-            self.assertEqual("private", anon_row.scope)
-            self.assertEqual("private_pair", anon_row.visibility)
-            self.assertNotEqual("bot_self", anon_row.visibility)
+            # Unattributed data cannot be reconstructed from an arbitrary role.
+            self.assertEqual("", anon_id)
+            with service.store._lock:
+                self.assertEqual(0, service.store._conn.execute(
+                    "SELECT count(*) FROM memories WHERE content LIKE '%SECRET_NO_UID_CAPSULE_777%'"
+                ).fetchone()[0])
 
             # 3) Hardened record_shared_experience & record_persona_life NEVER write bot_self for private/user
             shared_id = await bridge.record_shared_experience(
@@ -394,6 +481,7 @@ class BridgeCapsuleV1ContractTests(unittest.IsolatedAsyncioTestCase):
                 owner_bot_id="38890001",
                 platform="onebot_qq",
                 persona_id="persona_aria",
+                session_id="onebot_qq:FriendMessage:10086999",
                 title="海边写真",
                 content="ORIGINAL_PHOTO_CAPTION_664",
                 capsule_kind="photo_pin",
@@ -411,6 +499,7 @@ class BridgeCapsuleV1ContractTests(unittest.IsolatedAsyncioTestCase):
                 owner_bot_id="38890001",
                 platform="onebot_qq",
                 persona_id="persona_aria",
+                session_id="onebot_qq:FriendMessage:10086999",
                 title="海边写真",
                 content="ORIGINAL_PHOTO_CAPTION_664",
                 capsule_kind="photo_pin",
@@ -461,6 +550,8 @@ class BridgeCapsuleV1ContractTests(unittest.IsolatedAsyncioTestCase):
                 user_id="10086999",
                 owner_bot_id="38890001",
                 persona_id="persona_aria",
+                session_id="onebot_qq:FriendMessage:10086999",
+                platform="onebot_qq", geo_world_id="world_main",
                 title="镰仓日落写真",
                 content="EDITED_PHOTO_CAPTION_999",
                 metadata={"mood": "warm", "geo_city": "镰仓"},
@@ -500,7 +591,9 @@ class BridgeCapsuleV1ContractTests(unittest.IsolatedAsyncioTestCase):
                 idempotency_key="cap_pin_664",
                 role_id="companion",
                 user_id="10086999",
-                owner_bot_id="38890001",
+                owner_bot_id="38890001", persona_id="persona_aria",
+                session_id="onebot_qq:FriendMessage:10086999",
+                platform="onebot_qq", geo_world_id="world_main",
             )
             self.assertTrue(deleted)
             deleted_row = await service.store.get_memory(first_id)
@@ -558,6 +651,7 @@ class BridgeCapsuleV1ContractTests(unittest.IsolatedAsyncioTestCase):
                 scope="group",
                 visibility="public",
                 group_id="grp_100",
+                user_id="u1", session_id="onebot_qq:GroupMessage:grp_100",
                 content="PUBLIC_PLAZA_GIG_772 广场音乐会演出",
                 geo_world_id="world_main",
                 geo_place_id="place_plaza",
@@ -601,6 +695,7 @@ class BridgeCapsuleV1ContractTests(unittest.IsolatedAsyncioTestCase):
                 user_id="u1",
                 owner_bot_id="b1",
                 platform="onebot_qq",
+                persona_id="p1", session_id="onebot_qq:FriendMessage:u1",
                 content="BEFORE_SHUTDOWN",
                 geo_place_id="p1",
             )
@@ -671,6 +766,7 @@ class BridgeCapsuleV1ContractTests(unittest.IsolatedAsyncioTestCase):
                 owner_bot_id="b1",
                 platform="onebot_qq",
                 persona_id="p1",
+                session_id="onebot_qq:FriendMessage:u1",
                 title="清水寺枫叶",
                 content="一起在清水寺看红叶",
                 geo_world_id="world_jp",
@@ -687,6 +783,7 @@ class BridgeCapsuleV1ContractTests(unittest.IsolatedAsyncioTestCase):
                 owner_bot_id="b1",
                 platform="onebot_qq",
                 persona_id="p1",
+                session_id="onebot_qq:FriendMessage:u1",
                 title="道顿堀章鱼烧",
                 content="吃热乎乎的章鱼烧",
                 geo_world_id="world_jp",

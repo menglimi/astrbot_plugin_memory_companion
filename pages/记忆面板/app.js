@@ -17557,6 +17557,9 @@ function fmtPerfValue(param, rawVal) {
   const scale = Number(param.display_scale) || 1;
   const numeric = Number(rawVal);
   if (!Number.isFinite(numeric)) return "-";
+  if (param.key === "memory_tools.turn_engine_budget_ms" && numeric === 0) {
+    return "不限时长（0 毫秒）";
+  }
   const shown = scale > 1 ? num(numeric / scale, 1) : num(numeric, param.value_type === "float" ? 1 : 0);
   return param.unit ? shown + " " + param.unit : shown;
 }

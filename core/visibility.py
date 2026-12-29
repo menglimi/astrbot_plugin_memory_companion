@@ -169,6 +169,14 @@ class VisibilityPolicy:
             if memory.visibility == "bot_self" and not self.allow_self_timeline_everywhere:
                 return False, "bot_self"
             return True, "legacy_together_private_session"
+        if memory.source_plugin == "astrbot_plugin_map_companion" and (
+            not record_env.owner_bot_id
+            or not record_env.persona_id
+            or record_env.owner_bot_id != ctx_env.owner_bot_id
+            or not memory.session_id
+            or memory.session_id != ctx.session_id
+        ):
+            return False, "map_scope_unverified"
         # Enforce persona boundary before explicit_person_link_matches and all visibility branches.
         if record_env.persona_id:
             if not ctx_env.persona_id:

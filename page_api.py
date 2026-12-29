@@ -7787,7 +7787,7 @@ class PluginPageApi:
                 return self._err(str(exc), 400)
             changed_sections = {
                 sec: updated_full[sec]
-                for sec in ("performance", "retrieval_advanced", "memory_injection", "maintenance", "startup", "atlas")
+                for sec in ("performance", "retrieval_advanced", "memory_injection", "memory_tools", "maintenance", "startup", "atlas")
                 if sec in updated_full
             }
             await self._write_plugin_config_async(changed_sections)
@@ -7824,7 +7824,7 @@ class PluginPageApi:
         else:
             await self._write_plugin_config_async({module: target})
         self._search_catalog_cache = None
-        if module in {"performance", "retrieval_advanced", "memory_injection", "maintenance", "startup", "atlas"}:
+        if module in {"performance", "retrieval_advanced", "memory_injection", "memory_tools", "maintenance", "startup", "atlas"}:
             refresher = getattr(self.plugin.service, "refresh_performance_tuning", None)
             if callable(refresher):
                 try:

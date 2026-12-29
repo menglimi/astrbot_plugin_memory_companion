@@ -39,6 +39,64 @@ def _resolve_text_part() -> Any:
 TextPart = _resolve_text_part()
 
 
+def resolve_decision_score_question_cls() -> type | None:
+    """Resolve AstrBot's DecisionScoreQuestion at runtime (None when AstrBot is absent)."""
+    try:
+        from astrbot.api.provider import DecisionScoreQuestion
+
+        return DecisionScoreQuestion
+    except Exception:
+        pass
+    try:
+        from astrbot.core.provider.entities import DecisionScoreQuestion
+
+        return DecisionScoreQuestion
+    except Exception:
+        return None
+
+
+def resolve_decision_choice_question_cls() -> type | None:
+    """Resolve AstrBot's DecisionChoiceQuestion at runtime (None when AstrBot is absent)."""
+    try:
+        from astrbot.api.provider import DecisionChoiceQuestion
+
+        return DecisionChoiceQuestion
+    except Exception:
+        pass
+    try:
+        from astrbot.core.provider.entities import DecisionChoiceQuestion
+
+        return DecisionChoiceQuestion
+    except Exception:
+        return None
+
+
+def resolve_decision_boolean_question_cls() -> type | None:
+    """Resolve AstrBot's DecisionBooleanQuestion at runtime (None when AstrBot is absent)."""
+    try:
+        from astrbot.api.provider import DecisionBooleanQuestion
+
+        return DecisionBooleanQuestion
+    except Exception:
+        pass
+    try:
+        from astrbot.core.provider.entities import DecisionBooleanQuestion
+
+        return DecisionBooleanQuestion
+    except Exception:
+        return None
+
+
+def resolve_decision_provider_type() -> Any:
+    """Resolve AstrBot's ``ProviderType.DECISION`` (falling back to ``'decision'``)."""
+    try:
+        from astrbot.core.provider.entities import ProviderType
+
+        return ProviderType.DECISION
+    except Exception:
+        return "decision"
+
+
 def remove_marked_text(text: str, header: str, footer: str) -> str:
     if not text or header not in text or footer not in text:
         return text or ""

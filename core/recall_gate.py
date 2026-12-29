@@ -337,18 +337,9 @@ def resolve_laya_decision_port(context: Any = None, event: Any = None) -> Any | 
 
 
 def _resolve_decision_boolean_question_cls() -> type:
-    try:
-        from astrbot.api.provider import DecisionBooleanQuestion
+    from .astrbot_compat import resolve_decision_boolean_question_cls
 
-        return DecisionBooleanQuestion
-    except Exception:
-        pass
-    try:
-        from astrbot.core.provider.entities import DecisionBooleanQuestion
-
-        return DecisionBooleanQuestion
-    except Exception:
-        return _FallbackDecisionBooleanQuestion
+    return resolve_decision_boolean_question_cls() or _FallbackDecisionBooleanQuestion
 
 
 def is_paid_decision_provider(provider: Any) -> bool:
@@ -883,6 +874,25 @@ def build_laya_gate_status_snapshot(
         )
     except Exception:
         worthiness_enabled = True
+    try:
+        fp_verifier_timeout = round(
+            max(
+                5.0,
+                min(
+                    90.0,
+                    float(
+                        _config_get(
+                            config,
+                            "memory_assertions.first_person_verifier_timeout_seconds",
+                            28.0,
+                        )
+                    ),
+                ),
+            ),
+            2,
+        )
+    except Exception:
+        fp_verifier_timeout = 28.0
 
     port = resolve_laya_decision_port(context=context) if context is not None else None
     port_attached = port is not None
@@ -916,6 +926,7 @@ def build_laya_gate_status_snapshot(
         "write_gate_async_timeout_seconds": write_async_timeout,
         "enable_p5_b1_recall_gate": p5_recall_gate,
         "summary_worthiness_gate_enabled": worthiness_enabled,
+        "first_person_verifier_timeout_seconds": fp_verifier_timeout,
         "laya_port_attached": port_attached,
         "laya_port_ready": port_ready,
         "laya_background_write_port_ready": bg_write_port_ready,
@@ -1673,18 +1684,9 @@ class _FallbackDecisionChoiceQuestion:
 
 
 def _resolve_decision_choice_question_cls() -> type:
-    try:
-        from astrbot.api.provider import DecisionChoiceQuestion
+    from .astrbot_compat import resolve_decision_choice_question_cls
 
-        return DecisionChoiceQuestion
-    except Exception:
-        pass
-    try:
-        from astrbot.core.provider.entities import DecisionChoiceQuestion
-
-        return DecisionChoiceQuestion
-    except Exception:
-        return _FallbackDecisionChoiceQuestion
+    return resolve_decision_choice_question_cls() or _FallbackDecisionChoiceQuestion
 
 
 def _extract_temporal_choice_value(answer: Any) -> str | None:

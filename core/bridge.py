@@ -25,6 +25,7 @@ from .evidence_sanitize import sanitize_evidence_display_text, sanitize_protocol
 from .identity import session_target_id
 from .laya_turn_bundle import evaluate_shared_recall_bundle
 from .local_time import local_tz, timezone_name
+from .map_authorization import MapAuthority
 from .models import (
     EntityRef,
     MemoryRecord,
@@ -49,23 +50,6 @@ _PRIVATE_COMPANION_NAMES = {"PrivateCompanion", "private_companion"}
 _EMOTION_INGRESS_ORIGINS = {"interaction", "system_condition"}
 _EMOTION_DELIVERY_CONSUMER = "private_companion.daily_state"
 _COMPANION_PROJECTION_SECRET = secrets.token_bytes(32)
-_IDENTITY_PLACEHOLDERS = frozenset(
-    {"", "self", "bot", "bot_self", "unknown", "role", "none", "null"}
-)
-
-
-def _clean_identity_token(value: Any, *, max_len: int = 120, platform: str = "") -> str:
-    cleaned = clean_text(value, max_len)
-    if not cleaned:
-        return ""
-    lowered = cleaned.casefold()
-    if lowered in _IDENTITY_PLACEHOLDERS:
-        return ""
-    plat_lower = clean_text(platform, 80).casefold()
-    if plat_lower and lowered == plat_lower and not (plat_lower == "webchat" and lowered == "webchat"):
-        return ""
-    return cleaned
-
 _SURFACE_MAP_COMPANION = "map_companion"
 _IDENTITY_PLACEHOLDERS = frozenset(
     {"", "self", "bot", "bot_self", "unknown", "role", "none", "null"}
@@ -126,6 +110,39 @@ def _clean_identity_token(value: Any, *, max_len: int = 120, platform: str = "")
     if plat_lower and lowered == plat_lower and not (plat_lower == "webchat" and lowered == "webchat"):
         return ""
     return cleaned
+
+
+def _valid_map_scope(
+    identity: Mapping[str, Any],
+    authority: MapAuthority | None = None,
+    *,
+    check_active: bool = True,
+) -> bool:
+    scope = identity.get("scope")
+    session = clean_text(identity.get("session_id"), 200)
+    if scope not in ("private", "group") or session.split(":", 1)[0].casefold() in {
+        "",
+        "map",
+        "map_companion",
+        "private_companion",
+        "private_companion_v2",
+        "external",
+        "cron",
+    }:
+        return False
+    if not all(
+        _clean_identity_token(identity.get(key))
+        for key in ("platform", "owner_bot_id", "persona_id", "role_id", "user_id")
+    ):
+        return False
+    if bool(identity.get("group_id")) != (scope == "group"):
+        return False
+    if authority is not None:
+        if not authority.payload or not authority.window_key:
+            return False
+        return authority.active() if check_active else True
+    target = identity["group_id"] if scope == "group" else identity["user_id"]
+    return session_target_id(session, scope) == target
 
 
 def _normalize_geo_coords(raw: Any) -> list[float] | None:
@@ -671,6 +688,7 @@ class MemoryCompanionBridge:
         self._private_memory_summary_token = object()
         self._emotion_page_admin_token = object()
         self._active = True
+        self._capsule_write_lock = asyncio.Lock()
         self._geo_access_touch_at: dict[str, float] = {}
 
     def bind_cache_invalidation(self, store: Any) -> bool:
@@ -1249,9 +1267,27 @@ class MemoryCompanionBridge:
         source_plugin: str = "external",
         memory_id: str = "",
         occurred_at: str = "",
+        target_authorization: Mapping[str, Any] | None = None,
     ) -> str:
         if not self._active:
             return ""
+        authority = None
+        if source_plugin == "astrbot_plugin_map_companion" and memory_type in {"important_event", "external_event"}:
+            meta = dict(metadata or {})
+            identity = dict(meta, scope=scope, platform=platform, session_id=session_id, group_id=group_id)
+            authority = MapAuthority.bind(self._plugin, target_authorization, identity, source_plugin)
+            if not _valid_map_scope(identity, authority) or any(
+                meta.get(key) and meta[key] != identity[key]
+                for key in ("platform", "session_id", "group_id", "scope")
+            ):
+                return ""
+            if visibility not in {"internal", "private_pair" if scope == "private" else "group_public"}:
+                return ""
+            for key in ("authorization_version", "target_authorization", "map_window_key"):
+                meta.pop(key, None)
+            if authority:
+                meta["map_window_key"] = authority.window_key
+            metadata = meta
         return await self._plugin.record_external_event(
             content=content,
             memory_type=memory_type,
@@ -1274,6 +1310,7 @@ class MemoryCompanionBridge:
             source_plugin=source_plugin,
             memory_id=memory_id,
             occurred_at=occurred_at,
+            **({"_map_authority": authority} if authority else {}),
         )
 
     async def record_external_memory(
@@ -2643,55 +2680,44 @@ class MemoryCompanionBridge:
         source_plugin: str,
         owner_bot_id: str,
         user_id: str,
+        platform: str,
+        session_id: str,
         group_id: str = "",
         persona_id: str = "",
         role_id: str = "",
         geo_world_id: str = "",
         geo_place_id: str = "",
+        authority: MapAuthority | None = None,
     ) -> bool:
         stored_meta = json_loads(row["metadata"], {})
         if not isinstance(stored_meta, dict):
             stored_meta = {}
-        stored_plugin = clean_text(row["source_plugin"], 120)
-        if stored_plugin:
-            if not source_plugin or stored_plugin != source_plugin:
-                return False
-        stored_platform = clean_text(row["platform"], 80)
-        subj_kind = clean_text(row["subject_kind"], 32).lower()
-        stored_owner_bot = _clean_identity_token(
-            row["owner_bot_id"]
-            or stored_meta.get("owner_bot_id")
-            or stored_meta.get("bot_id")
-            or (row["subject_id"] if subj_kind == "bot" else ""),
-            platform=stored_platform,
-        )
-        if stored_owner_bot:
-            if not owner_bot_id or owner_bot_id != stored_owner_bot:
-                return False
-        stored_user = cls._capsule_row_user_id(row, stored_meta)
-        if stored_user:
-            if not user_id or user_id != stored_user:
-                return False
-        elif user_id and clean_text(row["scope"], 24).lower() == "private":
-            # Un-attributed private row cannot be claimed by arbitrary user_id unless session matches.
-            sess_target = _clean_identity_token(
-                session_target_id(clean_text(row["session_id"], 200), "private")
-            )
-            if sess_target and sess_target != user_id:
-                return False
-        stored_group = _clean_identity_token(row["group_id"] or stored_meta.get("group_id"))
-        if stored_group and group_id and stored_group != group_id:
+        if not source_plugin or clean_text(row["source_plugin"], 120) != source_plugin:
             return False
-        stored_persona = _clean_identity_token(stored_meta.get("persona_id"))
-        if stored_persona and persona_id and stored_persona != persona_id:
+        identity = {
+            "platform": clean_text(row["platform"], 80),
+            "scope": clean_text(row["scope"], 40),
+            "owner_bot_id": clean_text(row["owner_bot_id"], 120),
+            "user_id": cls._capsule_row_user_id(row, stored_meta),
+            "group_id": clean_text(row["group_id"], 120),
+            "persona_id": clean_text(stored_meta.get("persona_id"), 120),
+            "role_id": clean_text(stored_meta.get("role_id"), 120),
+            "session_id": clean_text(row["session_id"], 200),
+        }
+        if not _valid_map_scope(identity, authority, check_active=False) or not MapAuthority.matches(stored_meta, authority):
             return False
-        stored_role = clean_text(stored_meta.get("role_id"), 120)
-        if stored_role and role_id and stored_role != role_id:
+        if (owner_bot_id, user_id, persona_id, role_id, group_id, platform, session_id) != (
+            identity["owner_bot_id"],
+            identity["user_id"],
+            identity["persona_id"],
+            identity["role_id"],
+            identity["group_id"],
+            identity["platform"],
+            identity["session_id"],
+        ):
             return False
-        if geo_world_id:
-            stored_world = clean_text(stored_meta.get("geo_world_id"), 120)
-            if stored_world and stored_world != geo_world_id:
-                return False
+        if clean_text(stored_meta.get("geo_world_id"), 120) != geo_world_id:
+            return False
         if geo_place_id:
             stored_place = clean_text(stored_meta.get("geo_place_id"), 120)
             if stored_place and stored_place != geo_place_id:
@@ -2804,6 +2830,12 @@ class MemoryCompanionBridge:
         owner_bot_id: str,
         user_id: str,
         group_id: str,
+        persona_id: str,
+        role_id: str,
+        platform: str,
+        session_id: str,
+        world_id: str,
+        authority: MapAuthority | None = None,
     ) -> str:
         if not external_event_id:
             return ""
@@ -2823,8 +2855,19 @@ class MemoryCompanionBridge:
                     source_plugin=source_plugin,
                 )
         for row in rows:
+            meta = json_loads(row["metadata"], {})
+            if row["session_id"] != session_id or row["platform"] != platform:
+                continue
+            if not isinstance(meta, dict) or clean_text(meta.get("geo_world_id"), 120) != world_id:
+                continue
             if cls._capsule_ownership_matches(
                 row,
+                authority=authority,
+                platform=platform,
+                session_id=session_id,
+                geo_world_id=world_id,
+                persona_id=persona_id,
+                role_id=role_id,
                 source_plugin=source_plugin,
                 owner_bot_id=owner_bot_id,
                 user_id=user_id,
@@ -2891,11 +2934,14 @@ class MemoryCompanionBridge:
         platform: str,
         persona_id: str,
         session_id: str,
+        group_id: str,
+        geo_world_id: str,
         title: str,
         content: str,
         incoming_meta: dict[str, Any] | None,
         source_plugin: str,
         source_surface: str,
+        authority: MapAuthority | None = None,
     ) -> MemoryRecord | None:
         with store._lock:
             with store._transaction_sync():
@@ -2910,14 +2956,20 @@ class MemoryCompanionBridge:
                 for row in candidates:
                     if cls._capsule_ownership_matches(
                         row,
+                        authority=authority,
                         source_plugin=source_plugin,
+                        session_id=session_id,
+                        platform=platform,
+                        group_id=group_id,
+                        geo_world_id=geo_world_id,
                         owner_bot_id=owner_bot_id,
                         user_id=user_id,
                         persona_id=persona_id,
                         role_id=role_id,
                     ):
+                        if target_row is not None:
+                            return None
                         target_row = row
-                        break
                 if target_row is None:
                     return None
                 target_id = clean_text(target_row["id"], 120)
@@ -2928,7 +2980,23 @@ class MemoryCompanionBridge:
                 if isinstance(incoming_meta, dict):
                     cleaned_in = _normalize_geo_metadata(incoming_meta)
                     for key, value in cleaned_in.items():
-                        if key in {"owner_bot_id", "bot_id", "user_id", "external_event_id", "idempotency_key"}:
+                        if key in {
+                            "owner_bot_id",
+                            "bot_id",
+                            "user_id",
+                            "external_event_id",
+                            "idempotency_key",
+                            "persona_id",
+                            "platform",
+                            "session_id",
+                            "role_id",
+                            "group_id",
+                            "scope",
+                            "geo_world_id",
+                            "map_window_key",
+                            "authorization_version",
+                            "target_authorization",
+                        }:
                             continue
                         if value not in ("", None):
                             next_meta[key] = value
@@ -3059,9 +3127,14 @@ class MemoryCompanionBridge:
         role_id: str,
         user_id: str,
         owner_bot_id: str,
+        platform: str,
+        persona_id: str,
+        session_id: str,
+        group_id: str,
         geo_world_id: str,
         geo_place_id: str,
         source_plugin: str,
+        authority: MapAuthority | None = None,
     ) -> str:
         with store._lock:
             with store._transaction_sync():
@@ -3076,15 +3149,21 @@ class MemoryCompanionBridge:
                 for row in candidates:
                     if cls._capsule_ownership_matches(
                         row,
+                        authority=authority,
                         source_plugin=source_plugin,
                         owner_bot_id=owner_bot_id,
                         user_id=user_id,
+                        platform=platform,
+                        persona_id=persona_id,
+                        session_id=session_id,
+                        group_id=group_id,
                         role_id=role_id,
                         geo_world_id=geo_world_id,
                         geo_place_id=geo_place_id,
                     ):
+                        if target_row is not None:
+                            return ""
                         target_row = row
-                        break
                 if target_row is None:
                     return ""
                 target_id = clean_text(target_row["id"], 120)
@@ -3249,14 +3328,21 @@ class MemoryCompanionBridge:
         lng: float | None = None,
         mood: str = "",
         photo_url: str = "",
-    ) -> str:
-        """Persist one structured spatial memory capsule with strict attribution and privacy."""
+        return_receipt: bool = False,
+        target_authorization: Mapping[str, Any] | None = None,
+    ) -> str | dict[str, Any]:
+        """Persist a map event and report success only after a durable write."""
+        def receipt(status: str, memory_id: str = "", reason: str = "") -> str | dict[str, Any]:
+            if not return_receipt:
+                return memory_id
+            return {"ok": bool(memory_id), "memory_id": memory_id, "status": status, "reason": reason}
+
         if not self._active:
-            return ""
+            return receipt("rejected", reason="inactive")
         clean_title = clean_text(title, 120)
         clean_content = clean_text(content, 2000)
         if not clean_content and not clean_title:
-            return ""
+            return receipt("rejected", reason="empty")
         if clean_title and clean_content and not clean_content.startswith(clean_title):
             formatted_content = f"{clean_title}：{clean_content}"
         else:
@@ -3297,22 +3383,34 @@ class MemoryCompanionBridge:
 
         requested_scope = clean_text(scope, 24).lower()
         requested_vis = clean_text(visibility, 32).lower()
-        if requested_scope == "group" or requested_vis in {"group_public", "public"}:
-            # Fail-Closed: group/public capsules MUST carry a real group_id; never degrade to bot_self.
-            if not clean_group_id:
-                return ""
-            normalized_scope = "group"
-            if requested_vis in {"group_public", "shareable", "internal"}:
-                normalized_vis = requested_vis
-            else:
-                normalized_vis = "group_public"
-        else:
-            normalized_scope = "private"
-            if requested_vis in {"private_pair", "internal"}:
-                normalized_vis = requested_vis
-            else:
-                # Private capsules ALWAYS default to private_pair (never bot_self, even when user_id is empty).
-                normalized_vis = "private_pair"
+        resolved_session_id = clean_text(session_id or base_meta.get("session_id"), 200)
+        group = requested_scope == "group"
+        normalized_scope = requested_scope
+        normalized_vis = "group_public" if group else "private_pair"
+        if requested_vis == "internal":
+            normalized_vis = "internal"
+        elif requested_vis and requested_vis != normalized_vis and not (group and requested_vis == "public"):
+            return receipt("rejected", reason="visibility_conflict")
+        identity = {
+            "platform": clean_platform,
+            "owner_bot_id": clean_owner_bot_id,
+            "persona_id": clean_persona_id,
+            "role_id": clean_role_id,
+            "session_id": resolved_session_id,
+            "user_id": clean_user_id,
+            "group_id": clean_group_id,
+            "scope": requested_scope,
+        }
+        if any(base_meta.get(key) and str(base_meta[key]).strip() != value for key, value in identity.items()):
+            return receipt("rejected", reason="identity_conflict")
+        if any(value and str(value).strip() != clean_owner_bot_id for value in (bot_id, base_meta.get("bot_id"))):
+            return receipt("rejected", reason="bot_conflict")
+        authority = MapAuthority.bind(self._plugin, target_authorization, identity, clean_source_plugin)
+        if not _valid_map_scope(identity, authority) or (return_receipt and not (idempotency_key or external_event_id)):
+            return receipt("rejected", reason="missing_attribution")
+        if not self._plugin.config.bool("private_companion_bridge.accept_external_records", True):
+            return receipt("rejected", reason="disabled")
+        base_meta.update(identity)
 
         if clean_title:
             base_meta["title"] = clean_title
@@ -3348,18 +3446,6 @@ class MemoryCompanionBridge:
             resolved_surface = _SURFACE_MAP_COMPANION
         if resolved_surface:
             clean_meta[SOURCE_SURFACE_KEY] = resolved_surface
-
-        resolved_session_id = clean_text(session_id or clean_meta.get("session_id"), 200)
-        if not resolved_session_id:
-            prefix = clean_platform or resolved_surface or _SURFACE_MAP_COMPANION
-            if normalized_scope == "group":
-                resolved_session_id = f"{prefix}:GroupMessage:{clean_group_id}"
-            elif clean_user_id:
-                resolved_session_id = f"{prefix}:FriendMessage:{clean_user_id}"
-            elif clean_role_id:
-                resolved_session_id = f"{prefix}:private_role:{clean_role_id}"
-        if resolved_session_id:
-            clean_meta["session_id"] = resolved_session_id
 
         clean_durability = clean_text(durability or clean_meta.get("durability"), 24).lower()
         eff_geo_kind = clean_text(clean_meta.get("geo_event_kind"), 80).lower()
@@ -3415,29 +3501,27 @@ class MemoryCompanionBridge:
                 json.dumps(fingerprint_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
             ).hexdigest()[:32]
             explicit_key = f"capsule:{digest}"
-        clean_meta["external_event_id"] = explicit_key
+        clean_meta["external_event_id"] = clean_text(external_event_id, 200) or explicit_key
         clean_meta["idempotency_key"] = explicit_key
         clean_meta.setdefault("canonical_key", explicit_key)
 
         store = getattr(self._plugin, "store", None)
-        if store is not None and hasattr(store, "_conn"):
-            existing_id = await self._run_store_sync(
-                store,
-                self._find_existing_capsule_id_sync,
-                store,
-                explicit_key,
-                clean_source_plugin,
-                clean_owner_bot_id,
-                clean_user_id if normalized_scope == "private" else "",
-                clean_group_id if normalized_scope == "group" else "",
-            )
-            if existing_id:
-                return existing_id
-
-        mem_seed = (
-            f"{clean_source_plugin}:{clean_owner_bot_id}:{clean_user_id}:{clean_group_id}:{explicit_key}"
-        )
-        resolved_memory_id = f"cap_{hashlib.sha256(mem_seed.encode('utf-8')).hexdigest()[:20]}"
+        if store is None or not hasattr(store, "get_memory"):
+            return receipt("rejected", reason="unavailable")
+        mem_seed = json_dumps([
+            clean_source_plugin,
+            clean_platform,
+            clean_owner_bot_id,
+            clean_persona_id,
+            clean_role_id,
+            resolved_session_id,
+            clean_user_id,
+            clean_group_id,
+            clean_meta.get("geo_world_id"),
+            explicit_key,
+            *([authority.window_key] if authority else []),
+        ])
+        resolved_memory_id = f"cap_{hashlib.sha256(mem_seed.encode('utf-8')).hexdigest()[:32]}"
 
         subject_ref = EntityRef.bot_self(bot_id=clean_owner_bot_id)
         if normalized_scope == "group":
@@ -3455,52 +3539,87 @@ class MemoryCompanionBridge:
         default_importance = 0.72 if resolved_durability in {"durable", "pinned"} else 0.65
         resolved_importance = _safe_unit_float(importance, default_importance)
         clean_tags = _strip_geo_tags(clean_meta.pop("tags", None))
-        stored_id = await self.record_event(
-            content=formatted_content,
-            memory_type="important_event",
-            scope=normalized_scope,
-            session_id=resolved_session_id,
-            platform=clean_platform,
-            group_id=clean_group_id if normalized_scope == "group" else "",
-            subject={
-                "kind": subject_ref.kind,
-                "id": subject_ref.id,
-                "name": subject_ref.name,
-                "role": subject_ref.role,
-            },
-            object={
-                "kind": target_ref.kind,
-                "id": target_ref.id,
-                "name": target_ref.name,
-                "role": target_ref.role,
-            },
-            visibility=normalized_vis,
-            sayability="direct",
-            reality_level="bot_action",
-            lifecycle="stable_memory",
-            confidence=0.88,
-            importance=resolved_importance,
-            review_status="auto",
-            tags=clean_tags or ["capsule"],
-            metadata=clean_meta,
-            source_plugin=clean_source_plugin,
-            memory_id=resolved_memory_id,
-            occurred_at=clean_occurred_at,
-        )
-        if stored_id and store is not None and hasattr(store, "_conn"):
-            if resolved_durability in {"durable", "pinned"} or resolved_decay_mode:
-                await self._run_store_sync(
-                    store,
-                    self._record_capsule_durability_fixup_sync,
-                    store,
-                    stored_id,
-                    resolved_durability,
-                    resolved_decay_mode,
-                )
-            invalidate = getattr(store, "invalidate_registered_caches", None)
-            if callable(invalidate):
-                invalidate(reason="record_capsule")
-        return stored_id
+        async with self._capsule_write_lock:
+            if not self._active:
+                return receipt("rejected", reason="inactive")
+            existing = await store.get_memory(resolved_memory_id)
+            if authority and not authority.active():
+                return receipt("rejected", reason="target_changed")
+            if existing is not None:
+                if not MapAuthority.matches(existing.metadata, authority):
+                    return receipt("rejected", reason="target_changed")
+                if existing.validity_status != "active" or existing.lifecycle == "archived":
+                    return receipt("rejected", reason="withdrawn")
+                return receipt("deduplicated", existing.id)
+            existing_id = await self._run_store_sync(
+                store,
+                self._find_existing_capsule_id_sync,
+                store,
+                explicit_key,
+                clean_source_plugin,
+                clean_owner_bot_id,
+                clean_user_id,
+                clean_group_id,
+                clean_persona_id,
+                clean_role_id,
+                clean_platform,
+                resolved_session_id,
+                clean_text(clean_meta.get("geo_world_id"), 120),
+                authority,
+            )
+            if existing_id:
+                if authority and not authority.active():
+                    return receipt("rejected", reason="target_changed")
+                return receipt("deduplicated", existing_id)
+            stored_id = await self.record_event(
+                target_authorization=target_authorization,
+                content=formatted_content,
+                memory_type="important_event",
+                scope=normalized_scope,
+                session_id=resolved_session_id,
+                platform=clean_platform,
+                group_id=clean_group_id if normalized_scope == "group" else "",
+                subject={
+                    "kind": subject_ref.kind,
+                    "id": subject_ref.id,
+                    "name": subject_ref.name,
+                    "role": subject_ref.role,
+                },
+                object={
+                    "kind": target_ref.kind,
+                    "id": target_ref.id,
+                    "name": target_ref.name,
+                    "role": target_ref.role,
+                },
+                visibility=normalized_vis,
+                sayability="direct",
+                reality_level="bot_action",
+                lifecycle="stable_memory",
+                confidence=0.88,
+                importance=resolved_importance,
+                review_status="auto",
+                tags=clean_tags or ["capsule"],
+                metadata=clean_meta,
+                source_plugin=clean_source_plugin,
+                memory_id=resolved_memory_id,
+                occurred_at=clean_occurred_at,
+            )
+            if stored_id and store is not None and hasattr(store, "_conn"):
+                if resolved_durability in {"durable", "pinned"} or resolved_decay_mode:
+                    await self._run_store_sync(
+                        store,
+                        self._record_capsule_durability_fixup_sync,
+                        store,
+                        stored_id,
+                        resolved_durability,
+                        resolved_decay_mode,
+                    )
+                invalidate = getattr(store, "invalidate_registered_caches", None)
+                if callable(invalidate):
+                    invalidate(reason="record_capsule")
+            if not stored_id:
+                return receipt("rejected", reason="not_persisted")
+            return receipt("recorded", stored_id)
 
     async def update_capsule(
         self,
@@ -3516,11 +3635,14 @@ class MemoryCompanionBridge:
         platform: str = "",
         persona_id: str = "",
         session_id: str = "",
+        group_id: str = "",
+        geo_world_id: str = "",
         title: str = "",
         content: str = "",
         metadata: dict[str, Any] | None = None,
         source_plugin: str = "astrbot_plugin_map_companion",
         source_surface: str = "",
+        target_authorization: Mapping[str, Any] | None = None,
     ) -> bool:
         """Update an existing capsule in place after verifying strict ownership."""
         if not self._active:
@@ -3550,6 +3672,25 @@ class MemoryCompanionBridge:
         clean_plugin = clean_text(source_plugin, 120) or "astrbot_plugin_map_companion"
         clean_surface = clean_text(source_surface, 40).lower()
 
+        if bot_id and owner_bot_id and bot_id != owner_bot_id:
+            return False
+        authority = MapAuthority.bind(
+            self._plugin,
+            target_authorization,
+            {
+                "platform": platform,
+                "session_id": session_id,
+                "owner_bot_id": clean_owner_bot,
+                "user_id": clean_user,
+                "role_id": clean_role,
+                "persona_id": persona_id,
+                "scope": "group" if group_id else "private",
+                "group_id": group_id,
+            },
+            clean_plugin,
+        )
+        if authority and not authority.active():
+            return False
         updated_record = await self._run_store_sync(
             store,
             self._update_capsule_row_sync,
@@ -3563,11 +3704,14 @@ class MemoryCompanionBridge:
             clean_platform,
             clean_persona,
             clean_session,
+            clean_text(group_id, 120),
+            clean_text(geo_world_id, 120),
             clean_title,
             clean_content,
             meta_in,
             clean_plugin,
             clean_surface,
+            authority,
         )
         if updated_record is None:
             return False
@@ -3594,10 +3738,15 @@ class MemoryCompanionBridge:
         user_id: str = "",
         bot_id: str = "",
         owner_bot_id: str = "",
+        platform: str = "",
+        persona_id: str = "",
+        session_id: str = "",
+        group_id: str = "",
         geo_world_id: str = "",
         geo_place_id: str = "",
         source_plugin: str = "astrbot_plugin_map_companion",
         source_surface: str = "",
+        target_authorization: Mapping[str, Any] | None = None,
     ) -> bool:
         """Soft-delete a capsule owned by the caller, clearing FTS5 and caches."""
         if not self._active:
@@ -3618,6 +3767,25 @@ class MemoryCompanionBridge:
         clean_place = clean_text(geo_place_id, 120)
         clean_plugin = clean_text(source_plugin, 120) or "astrbot_plugin_map_companion"
 
+        if bot_id and owner_bot_id and bot_id != owner_bot_id:
+            return False
+        authority = MapAuthority.bind(
+            self._plugin,
+            target_authorization,
+            {
+                "platform": platform,
+                "session_id": session_id,
+                "owner_bot_id": clean_owner_bot,
+                "user_id": clean_user,
+                "role_id": clean_role,
+                "persona_id": persona_id,
+                "scope": "group" if group_id else "private",
+                "group_id": group_id,
+            },
+            clean_plugin,
+        )
+        if authority and not authority.active():
+            return False
         deleted_id = await self._run_store_sync(
             store,
             self._soft_delete_capsule_row_sync,
@@ -3628,9 +3796,14 @@ class MemoryCompanionBridge:
             clean_role,
             clean_user,
             clean_owner_bot,
+            clean_text(platform, 80),
+            clean_text(persona_id, 120),
+            clean_text(session_id, 200),
+            clean_text(group_id, 120),
             clean_world,
             clean_place,
             clean_plugin,
+            authority,
         )
         if not deleted_id:
             return False
@@ -3651,13 +3824,19 @@ class MemoryCompanionBridge:
         user_id: str = "",
         bot_id: str = "",
         owner_bot_id: str = "",
+        platform: str = "",
+        persona_id: str = "",
+        session_id: str = "",
+        group_id: str = "",
         geo_world_id: str = "",
         geo_place_id: str = "",
         source_plugin: str = "astrbot_plugin_map_companion",
         source_surface: str = "",
+        target_authorization: Mapping[str, Any] | None = None,
     ) -> bool:
         """Alias of ``delete_capsule`` with identical explicit keyword-only signature."""
         return await self.delete_capsule(
+            target_authorization=target_authorization,
             memory_id=memory_id,
             id=id,
             pin_id=pin_id,
@@ -3667,6 +3846,10 @@ class MemoryCompanionBridge:
             user_id=user_id,
             bot_id=bot_id,
             owner_bot_id=owner_bot_id,
+            platform=platform,
+            persona_id=persona_id,
+            session_id=session_id,
+            group_id=group_id,
             geo_world_id=geo_world_id,
             geo_place_id=geo_place_id,
             source_plugin=source_plugin,
@@ -3695,6 +3878,7 @@ class MemoryCompanionBridge:
         geo_place_name: str = "",
         geo_event_kind: str = "",
         source_surface: str = "",
+        target_authorization: Mapping[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Recall geo-tagged capsules under strict VisibilityPolicy & persona isolation."""
         if not self._active:
@@ -3728,6 +3912,27 @@ class MemoryCompanionBridge:
         clean_surface = clean_text(source_surface, 40).lower()
         clean_query = clean_text(query, 240)
 
+        if bot_id and owner_bot_id and bot_id != owner_bot_id:
+            return []
+        authority = MapAuthority.bind(
+            self._plugin,
+            target_authorization,
+            {
+                "platform": clean_platform,
+                "owner_bot_id": clean_bot_id,
+                "persona_id": clean_persona_id,
+                "role_id": clean_role_id,
+                "scope": normalized_scope,
+                "user_id": clean_user_id,
+                "group_id": group_id,
+                "session_id": session_id,
+            },
+        )
+        if authority and not authority.active():
+            return []
+        if not authority and session_id and normalized_scope == "private" and clean_user_id:
+            if session_target_id(session_id, "private") != clean_user_id:
+                return []
         candidates = await self._run_store_sync(
             store,
             self._query_geo_memories_sync,
@@ -3786,6 +3991,18 @@ class MemoryCompanionBridge:
                 if not allowed:
                     continue
             raw_meta = record.metadata if isinstance(record.metadata, dict) else {}
+            if not MapAuthority.matches(raw_meta, authority):
+                continue
+            if authority and (
+                record.source_plugin != "astrbot_plugin_map_companion"
+                or record.session_id != resolved_session_id
+                or record.platform != clean_platform
+                or record.owner_bot_id != clean_bot_id
+                or raw_meta.get("user_id") != clean_user_id
+                or not clean_world_id
+                or raw_meta.get("geo_world_id") != clean_world_id
+            ):
+                continue
             rec_persona = _clean_identity_token(raw_meta.get("persona_id"))
             if rec_persona and rec_persona != clean_persona_id:
                 continue
@@ -3803,6 +4020,28 @@ class MemoryCompanionBridge:
                     safe_meta[key] = val
             item = serialize_memory(record)
             item["geo"] = geo_meta
+            if (
+                record.source_plugin == "astrbot_plugin_map_companion"
+                and clean_role_id
+                and clean_world_id
+                and clean_persona_id
+                and rec_persona == clean_persona_id
+                and clean_bot_id
+                and record.owner_bot_id == clean_bot_id
+                and session_id
+                and record.session_id == session_id
+                and geo_meta.get("geo_world_id") == clean_world_id
+            ):
+                event_key = clean_text(raw_meta.get("external_event_id"), 120)
+                if (
+                    event_key.startswith("cap_")
+                    and len(event_key) == 20
+                    and all(ch in "0123456789abcdef" for ch in event_key[4:])
+                ):
+                    item["external_event_id"] = event_key
+                furniture_id = clean_text(raw_meta.get("furniture_id"), 120)
+                if furniture_id:
+                    item["furniture_id"] = furniture_id
             item["metadata"] = safe_meta
             matched.append(item)
             matched_ids.append(record.id)

@@ -419,15 +419,18 @@ def _build_score_question(
     criteria: Sequence[str] | Mapping[str, str] | None = None,
 ) -> Any:
     criteria_list = _normalize_score_criteria(criteria)
-    try:
-        from astrbot.core.provider.entities import DecisionScoreQuestion
+    from .astrbot_compat import resolve_decision_score_question_cls
 
-        return DecisionScoreQuestion(instructions=instructions, criteria=criteria_list)
-    except Exception:
-        return _CompatDecisionScoreQuestion(
-            instructions=instructions,
-            criteria=tuple(criteria_list),
-        )
+    cls = resolve_decision_score_question_cls()
+    if cls is not None:
+        try:
+            return cls(instructions=instructions, criteria=criteria_list)
+        except Exception:
+            pass
+    return _CompatDecisionScoreQuestion(
+        instructions=instructions,
+        criteria=tuple(criteria_list),
+    )
 
 
 def _build_choice_question(
@@ -448,19 +451,22 @@ def _build_choice_question(
                 criteria_map[key] = str(v).strip() or key
     else:
         criteria_map = {c: c for c in choice_list}
-    try:
-        from astrbot.core.provider.entities import DecisionChoiceQuestion
+    from .astrbot_compat import resolve_decision_choice_question_cls
 
-        return DecisionChoiceQuestion(
-            instructions=instructions,
-            criteria=criteria_map,
-        )
-    except Exception:
-        return _CompatDecisionChoiceQuestion(
-            instructions=instructions,
-            criteria=criteria_map,
-            choices=tuple(choice_list),
-        )
+    cls = resolve_decision_choice_question_cls()
+    if cls is not None:
+        try:
+            return cls(
+                instructions=instructions,
+                criteria=criteria_map,
+            )
+        except Exception:
+            pass
+    return _CompatDecisionChoiceQuestion(
+        instructions=instructions,
+        criteria=criteria_map,
+        choices=tuple(choice_list),
+    )
 
 
 def _provider_identity_tokens(obj: Any) -> str:
@@ -987,13 +993,9 @@ class MemoryWriteGates:
             if isinstance(insts, Sequence):
                 candidates.extend(insts)
             if not candidates:
-                provider_type: Any = "decision"
-                try:
-                    from astrbot.core.provider.entities import ProviderType
+                from .astrbot_compat import resolve_decision_provider_type
 
-                    provider_type = ProviderType.DECISION
-                except Exception:
-                    provider_type = "decision"
+                provider_type: Any = resolve_decision_provider_type()
                 get_async = getattr(provider_manager, "get_using_provider_async", None)
                 get_sync = getattr(provider_manager, "get_using_provider", None)
                 if callable(get_async):
