@@ -639,6 +639,19 @@
           "step": 10
         }
       },
+      "max_output_tokens": {
+        "description": "单次总结输出 Token 上限",
+        "hint": "限制单次阶段性记忆总结、核心记忆整理与睡眠衰减的模型输出 Token 上限（默认 8192；填 0 表示不限制，非 0 最小生效值为 256）。可防止推理型模型陷入冗长思考循环导致单次消耗数万输出 Token 或触发超时。",
+        "type": "int",
+        "default": 8192,
+        "min": 0,
+        "max": 65536,
+        "slider": {
+          "min": 0,
+          "max": 65536,
+          "step": 512
+        }
+      },
       "provider_timeout_seconds": {
         "description": "总结模型超时秒数",
         "hint": "单次调用总结模型的最长等待时间。超时会尝试备用模型并保留未总结时间线。0 表示不限制。",

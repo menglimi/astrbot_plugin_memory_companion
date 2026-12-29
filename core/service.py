@@ -192,12 +192,15 @@ from .prompt_overrides import DEFAULT_DECAY_SYSTEM_PROMPT, PromptOverrideStore
 from .structured_llm import (
     DEFAULT_CAPABILITY_CACHE,
     DEFAULT_STRUCTURED_OUTPUT_MODE,
+    DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS,
     DEFAULT_SUMMARY_THINKING_MODE,
     StructuredParseError,
     StructuredRefusalError,
     StructuredTruncationError,
     call_structured_json,
+    call_structured_json_with_truncation_recovery,
     normalize_structured_output_mode,
+    normalize_summary_max_output_tokens,
     normalize_thinking_mode,
     parse_json_object_text,
 )
@@ -1191,11 +1194,13 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self.summarizer = MemorySummarizer(
             max_input_chars=self.config.int("memory_summary.max_input_chars", 6000),
             max_summary_chars=self.config.int("memory_summary.max_summary_chars", 1200),
+            max_output_tokens=self._summary_max_output_tokens(),
             provider_timeout_seconds=self.config.int("memory_summary.provider_timeout_seconds", 300),
             request_max_retries=self.config.int("memory_summary.request_max_retries", 2),
             prompt_override_provider=self.prompt_overrides.get_effective,
             structured_output_mode_provider=self._structured_output_mode,
             thinking_mode_provider=self._summary_thinking_mode,
+            max_output_tokens_provider=self._summary_max_output_tokens,
         )
         self.importance = ImportanceEvaluator(
             mention_policy_relax=self.config.bool("memory_capture.relax_mention_policy", False)
@@ -1643,6 +1648,19 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             except Exception:
                 return DEFAULT_SUMMARY_THINKING_MODE
         return DEFAULT_SUMMARY_THINKING_MODE
+
+    def _summary_max_output_tokens(self) -> int:
+        cfg = getattr(self, "config", None)
+        getter = getattr(cfg, "get", None)
+        if callable(getter):
+            try:
+                return normalize_summary_max_output_tokens(
+                    getter("memory_summary.max_output_tokens", DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS),
+                    default=DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS,
+                )
+            except Exception:
+                return DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS
+        return DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS
 
     def _write_gate_engine(self) -> str:
         cfg = getattr(self, "config", None)
@@ -23706,8 +23724,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             timeout_seconds = min(600.0, float(raw_decay_timeout))
         timeout_msg = f"睡眠衰减模型在 {timeout_seconds:g} 秒内未返回"
         provider_id = self._provider_runtime_id(provider)
+        decay_max_output_tokens = self._summary_max_output_tokens()
         try:
-            result = await call_structured_json(
+            result = await call_structured_json_with_truncation_recovery(
                 provider,
                 task="memory_decay_summary",
                 schema_name="memory_decay_summary",
@@ -23718,9 +23737,14 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                 mode=self._structured_output_mode(),
                 timeout_seconds=timeout_seconds,
                 request_max_retries=1,
+                max_tokens=(decay_max_output_tokens if decay_max_output_tokens > 0 else None),
+                enforce_max_tokens=(decay_max_output_tokens > 0),
+                thinking_mode=self._summary_thinking_mode(),
                 max_response_chars=max(120, max_chars * 2),
                 usage_recorder=self._record_token_usage,
                 timeout_message=timeout_msg,
+                caller=call_structured_json,
+                task_label="睡眠衰减",
             )
             parsed_payload = self._parse_decay_summary_payload(result.raw_text, max_chars, parsed_payload=result.data)
         except StructuredParseError as exc:

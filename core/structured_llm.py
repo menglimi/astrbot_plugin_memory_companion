@@ -107,7 +107,7 @@ _GEMINI_MODEL_VERSION_RE = re.compile(r"gemini[-_\s]*(\d+)(?:\.(\d+))?", re.IGNO
 _THINKING_OFF_EFFORT_VALUES = frozenset({"none", "off", "0", "false", "disabled"})
 _THINKING_MODEL_FAMILY_RE = re.compile(
     r"(?:^|[/_\-\s:])(?:"
-    r"o1|o3|o4|r1|qwq|thinking|reasoner|deepseek-r1|deepseek-v4|"
+    r"o1|o3|o4|r1|qwq|thinking|reasoner|deepseek-r1|deepseek-v4|deepseek-flash|"
     r"gemini-2\.5|gemini-3|gemini-4|"
     r"gpt-5|gpt-6|"
     r"qwen3|glm-(?:4\.[5-9]|5|z)|mimo-v2"
@@ -124,6 +124,31 @@ _NON_DISABLEABLE_THINKING_MODEL_RE = re.compile(
     re.IGNORECASE,
 )
 DEFAULT_THINKING_OUTPUT_FALLBACK_CAP = 16384
+DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS = 8192
+MIN_SUMMARY_MAX_OUTPUT_TOKENS = 256
+MAX_SUMMARY_MAX_OUTPUT_TOKENS = 65536
+_OPENAI_MAX_COMPLETION_TOKENS_PREFIXES = ("o1", "o3", "o4", "gpt-5", "gpt-6")
+_MAX_TOKENS_PARAM_KEYS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+_MAX_TOKENS_PARAM_ERROR_HINTS = (
+    "not supported",
+    "unsupported",
+    "does not support",
+    "doesn't support",
+    "unknown parameter",
+    "unknown field",
+    "unrecognized",
+    "extra_forbidden",
+    "unexpected keyword",
+    "invalid parameter",
+    "invalid argument",
+    "use 'max_completion_tokens'",
+    'use "max_completion_tokens"',
+    "use 'max_tokens'",
+    'use "max_tokens"',
+    "disallowed",
+    "not allowed",
+    "not permitted",
+)
 
 TIER_L1_JSON_SCHEMA = "L1_json_schema"
 TIER_L2_JSON_OBJECT = "L2_json_object"
@@ -227,11 +252,52 @@ _NON_CAPABILITY_ERROR_HINTS = (
     "invalid api key",
     "invalid_api_key",
     "insufficient_quota",
+    "quota exceeded",
+    "quota_exceeded",
+    "quota_exhausted",
+    "quota exhausted",
+    "insufficient_balance",
+    "insufficient balance",
+    "balance_insufficient",
+    "balance insufficient",
+    "upstream_balance_insufficient",
+    "payment required",
+    "payment_required",
+    "unauthorized",
+    "authentication",
+    "permission",
+    "access forbidden",
+    "request forbidden",
+    "403 forbidden",
+    "access denied",
+    "access_denied",
     "rate limit",
     "rate_limit",
     "billing",
 )
-_TRANSIENT_OR_AUTH_STATUS_CODES = frozenset({401, 403, 408, 429, 500, 502, 503, 504})
+_MAX_TOKENS_VALUE_RANGE_HINTS = (
+    "must be between",
+    "must be at least",
+    "must be at most",
+    "must be less than",
+    "must be greater than",
+    "must be <=",
+    "must be >=",
+    "out of range",
+    "exceeds maximum",
+    "exceeds the maximum",
+    "greater than the maximum",
+    "value is too large",
+    "too large",
+    "less than or equal",
+    "maximum allowed",
+    "max allowed",
+    "valid range",
+    "range [",
+    "must be a positive",
+    "must be an integer",
+)
+_TRANSIENT_OR_AUTH_STATUS_CODES = frozenset({401, 402, 403, 408, 429, 500, 502, 503, 504})
 _THINKING_UNSUPPORTED_HINTS = (
     "reasoning_effort",
     "reasoning",
@@ -256,6 +322,58 @@ def normalize_thinking_mode(value: Any, *, default: str = THINKING_MODE_INHERIT)
     if raw in THINKING_MODES:
         return raw
     return default if default in THINKING_MODES else THINKING_MODE_INHERIT
+
+
+def normalize_summary_max_output_tokens(
+    value: Any,
+    *,
+    default: int = DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS,
+) -> int:
+    """Normalize ``memory_summary.max_output_tokens`` (``0`` = unbounded, else ``256..65536``)."""
+    fallback = 0 if default <= 0 else max(MIN_SUMMARY_MAX_OUTPUT_TOKENS, min(MAX_SUMMARY_MAX_OUTPUT_TOKENS, int(default)))
+    if value is None or isinstance(value, bool):
+        return fallback
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return fallback
+    if parsed <= 0:
+        return 0
+    return max(MIN_SUMMARY_MAX_OUTPUT_TOKENS, min(MAX_SUMMARY_MAX_OUTPUT_TOKENS, parsed))
+
+
+def _openai_max_tokens_field(model_name: str) -> str:
+    """Choose ``max_completion_tokens`` for o-series/GPT-5+ models, else ``max_tokens``."""
+    base_name = str(model_name or "").strip().casefold().rsplit("/", 1)[-1]
+    if base_name.startswith(_OPENAI_MAX_COMPLETION_TOKENS_PREFIXES):
+        return "max_completion_tokens"
+    return "max_tokens"
+
+
+def _alternate_max_tokens_field(field: str) -> str:
+    return "max_tokens" if field == "max_completion_tokens" else "max_completion_tokens"
+
+
+def _is_max_tokens_param_error(exc: BaseException) -> bool:
+    """Return True only when the provider rejected the output-token parameter name itself."""
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
+        return False
+    status_code = _extract_status_code(exc)
+    if status_code is not None and status_code not in (400, 422):
+        return False
+    msg = str(exc or "").lower()
+    if not any(key in msg for key in _MAX_TOKENS_PARAM_KEYS):
+        return False
+    if any(tok in msg for tok in _NON_CAPABILITY_ERROR_HINTS):
+        return False
+    if any(tok in msg for tok in _MAX_TOKENS_VALUE_RANGE_HINTS):
+        return False
+    if isinstance(exc, TypeError):
+        return "unexpected keyword" in msg or (
+            "keyword" in msg
+            and any(tok in msg for tok in ("unexpected", "unknown", "unsupported", "invalid"))
+        )
+    return any(hint in msg for hint in _MAX_TOKENS_PARAM_ERROR_HINTS)
 
 
 def _has_explicit_thinking_value(key: str, value: Any) -> bool:
@@ -1356,6 +1474,8 @@ def _is_thinking_active_or_non_disableable(
                     return False
                 if _positive_int_value(thinking_cfg.get("budget_tokens")) is not None:
                     return True
+        if cfg.get("reasoning") is True:
+            return True
 
     attr_thinking = getattr(provider, "thinking_config", None)
     if isinstance(attr_thinking, Mapping):
@@ -1370,6 +1490,65 @@ def _is_thinking_active_or_non_disableable(
     return bool(clean_model and _THINKING_MODEL_FAMILY_RE.search(clean_model))
 
 
+def is_thinking_model_active(
+    provider: Any,
+    *,
+    model_name: str = "",
+    effective_thinking_mode: str = THINKING_MODE_INHERIT,
+) -> bool:
+    """Public check whether thinking/reasoning is active on ``provider`` under the resolved mode."""
+    resolved_model = str(model_name or _provider_model_name(provider) or "")
+    return _is_thinking_active_or_non_disableable(
+        provider,
+        model_name=resolved_model,
+        effective_thinking_mode=effective_thinking_mode,
+        thinking_override_failed=False,
+    )
+
+
+_ANTHROPIC_THINKING_MODE_BUDGETS: dict[str, int] = {
+    THINKING_MODE_MINIMAL: 1024,
+    THINKING_MODE_LOW: 1024,
+    THINKING_MODE_MEDIUM: 4096,
+    THINKING_MODE_HIGH: 10240,
+}
+
+
+def _anthropic_effective_thinking_budget(
+    provider: Any,
+    *,
+    effective_thinking_mode: str,
+    thinking_override_failed: bool,
+    anthropic_forced_tool: bool = False,
+) -> int:
+    """Return the effective Anthropic ``budget_tokens`` that will be sent on this call."""
+    if anthropic_forced_tool:
+        return 0
+    _, provider_budget = _extract_provider_output_limit_and_budget(provider)
+    if thinking_override_failed or effective_thinking_mode == THINKING_MODE_INHERIT:
+        return provider_budget
+    if effective_thinking_mode == THINKING_MODE_OFF:
+        return 0
+    target_budget = _ANTHROPIC_THINKING_MODE_BUDGETS.get(effective_thinking_mode, 0)
+    if target_budget <= 0:
+        return provider_budget
+    orig = getattr(provider, "thinking_config", None)
+    if isinstance(orig, Mapping) and orig.get("type") == "adaptive":
+        return 0
+    if isinstance(orig, Mapping) and (
+        orig.get("type") == "enabled"
+        or orig.get("budget_tokens")
+        or orig.get("budget")
+    ):
+        existing_budget = _positive_int_value(orig.get("budget_tokens") or orig.get("budget")) or target_budget
+        if effective_thinking_mode in {THINKING_MODE_LOW, THINKING_MODE_MINIMAL}:
+            return max(1024, min(existing_budget, target_budget))
+        return max(1024, target_budget)
+    if effective_thinking_mode in {THINKING_MODE_MEDIUM, THINKING_MODE_HIGH}:
+        return target_budget
+    return provider_budget
+
+
 def _guard_native_max_tokens(
     max_tokens: int | None,
     *,
@@ -1379,11 +1558,33 @@ def _guard_native_max_tokens(
     effective_thinking_mode: str,
     thinking_override_failed: bool,
     anthropic_forced_tool: bool = False,
+    enforce_max_tokens: bool = False,
 ) -> int | None:
-    """Prevent tiny ``max_tokens`` caps from starving thinking-active models mid-thought."""
+    """Prevent tiny ``max_tokens`` caps from starving thinking-active models mid-thought.
+
+    When ``enforce_max_tokens=True`` (explicit summary/consolidation output-token
+    budget), preserves the caller's configured cap instead of dropping it to
+    unbounded ``None`` on thinking-capable models.
+    """
     if max_tokens is None:
         return None
     requested = max(1, int(max_tokens))
+    if enforce_max_tokens:
+        provider_limit, thinking_budget = _extract_provider_output_limit_and_budget(provider)
+        capped = min(requested, provider_limit) if provider_limit is not None else requested
+        if dialect == "anthropic" and not anthropic_forced_tool:
+            effective_budget = _anthropic_effective_thinking_budget(
+                provider,
+                effective_thinking_mode=effective_thinking_mode,
+                thinking_override_failed=thinking_override_failed,
+                anthropic_forced_tool=anthropic_forced_tool,
+            )
+            if effective_budget > 0 and capped <= effective_budget:
+                min_valid = effective_budget + 1024
+                if provider_limit is not None and provider_limit > effective_budget:
+                    return min(min_valid, provider_limit)
+                return min_valid
+        return capped
     if not _is_thinking_active_or_non_disableable(
         provider,
         model_name=model_name,
@@ -1447,6 +1648,7 @@ async def _call_text_chat_filtered(
     request_max_retries: int,
     response_format: dict[str, Any] | None = None,
     max_tokens: int | None = None,
+    max_tokens_param: str = "max_tokens",
     temperature: float | None = None,
     reasoning_effort: str | None = None,
     tools: list[dict[str, Any]] | None = None,
@@ -1461,8 +1663,13 @@ async def _call_text_chat_filtered(
         kwargs["request_max_retries"] = request_max_retries
     if response_format is not None and ("response_format" in names or has_var_kw):
         kwargs["response_format"] = response_format
-    if max_tokens is not None and ("max_tokens" in names or has_var_kw):
-        kwargs["max_tokens"] = int(max_tokens)
+    if max_tokens is not None:
+        if max_tokens_param in names or has_var_kw:
+            kwargs[max_tokens_param] = int(max_tokens)
+        elif "max_tokens" in names:
+            kwargs["max_tokens"] = int(max_tokens)
+        elif "max_completion_tokens" in names:
+            kwargs["max_completion_tokens"] = int(max_tokens)
     if temperature is not None and ("temperature" in names or has_var_kw):
         kwargs["temperature"] = float(temperature)
     if reasoning_effort is not None and "reasoning_effort" in names:
@@ -1490,6 +1697,7 @@ async def _dispatch_native_query(
     thinking_mode: str = "",
     provider_source: str = "",
     strict: bool,
+    enforce_max_tokens: bool = False,
 ) -> tuple[Any, bool, dict[str, Any]]:
     """Dispatch via a shallow copy of AstrBot's native provider on unpatched hosts.
 
@@ -1520,6 +1728,11 @@ async def _dispatch_native_query(
     thinking_override_active = effective_thinking_mode in _ACTIVE_OVERRIDE_THINKING_MODES
     thinking_override_failed = False
     applied_thinking_override = False
+    openai_max_tokens_field: str | None = (
+        _openai_max_tokens_field(model) if dialect == "openai" else None
+    )
+    tried_max_tokens_fields: set[str] = set()
+    applied_max_tokens_field: str | None = None
     orig_anthropic_thinking = getattr(native, "thinking_config", None) if dialect == "anthropic" else None
     gemini_schema = (
         normalize_schema_for_gemini(schema)
@@ -1532,8 +1745,9 @@ async def _dispatch_native_query(
     orig_prepare_cfg = getattr(native, "_prepare_query_config", None) if dialect == "gemini" else None
 
     def _apply_payload_overrides(base_payloads: dict[str, Any]) -> dict[str, Any]:
-        nonlocal applied_thinking_override
+        nonlocal applied_thinking_override, applied_max_tokens_field
         req = dict(base_payloads)
+        applied_max_tokens_field = None
         if dialect == "openai":
             if tier == TIER_L1_JSON_SCHEMA:
                 req["response_format"] = to_openai_response_format(
@@ -1548,11 +1762,16 @@ async def _dispatch_native_query(
                 dialect=dialect,
                 effective_thinking_mode=effective_thinking_mode,
                 thinking_override_failed=thinking_override_failed,
+                enforce_max_tokens=enforce_max_tokens,
             )
-            if safe_max_tokens is not None:
-                req["max_tokens"] = safe_max_tokens
+            if safe_max_tokens is not None and openai_max_tokens_field is not None:
+                req.pop("max_tokens", None)
+                req.pop("max_completion_tokens", None)
+                req[openai_max_tokens_field] = safe_max_tokens
+                applied_max_tokens_field = openai_max_tokens_field
             elif max_tokens is not None:
                 req.pop("max_tokens", None)
+                req.pop("max_completion_tokens", None)
             if temperature is not None:
                 req["temperature"] = float(temperature)
             if thinking_override_active:
@@ -1579,9 +1798,11 @@ async def _dispatch_native_query(
                 dialect=dialect,
                 effective_thinking_mode=effective_thinking_mode,
                 thinking_override_failed=thinking_override_failed,
+                enforce_max_tokens=enforce_max_tokens,
             )
             if safe_max_tokens is not None:
                 req["max_output_tokens"] = safe_max_tokens
+                applied_max_tokens_field = "max_output_tokens"
             elif max_tokens is not None:
                 req.pop("max_output_tokens", None)
             if temperature is not None:
@@ -1602,9 +1823,11 @@ async def _dispatch_native_query(
                 dialect=dialect,
                 effective_thinking_mode=effective_thinking_mode,
                 thinking_override_failed=thinking_override_failed,
+                enforce_max_tokens=enforce_max_tokens,
             )
             if safe_max_tokens is not None:
                 req["max_output_tokens"] = safe_max_tokens
+                applied_max_tokens_field = "max_output_tokens"
             elif max_tokens is not None:
                 req.pop("max_output_tokens", None)
             if temperature is not None:
@@ -1640,6 +1863,7 @@ async def _dispatch_native_query(
                 effective_thinking_mode=effective_thinking_mode,
                 thinking_override_failed=thinking_override_failed,
                 anthropic_forced_tool=anthropic_forced_tool,
+                enforce_max_tokens=enforce_max_tokens,
             )
             resolved_max = _resolve_anthropic_max_tokens(native, guarded_max)
             if resolved_max is not None:
@@ -1715,17 +1939,32 @@ async def _dispatch_native_query(
                             "budget_tokens": target_budget,
                         }
                         applied_thinking_override = True
-                    elif (
-                        isinstance(orig_anthropic_thinking, Mapping)
-                        and orig_anthropic_thinking.get("type") == "adaptive"
-                    ):
-                        native.thinking_config = {
-                            **dict(orig_anthropic_thinking),
-                            "effort": "low",
-                        }
-                        applied_thinking_override = True
             elif thinking_override_failed and hasattr(native, "thinking_config"):
                 native.thinking_config = orig_anthropic_thinking
+            # Ensure Anthropic ``max_tokens`` always strictly exceeds active ``budget_tokens``.
+            if not anthropic_forced_tool and isinstance(req.get("max_tokens"), int):
+                active_thinking_cfg = getattr(native, "thinking_config", None)
+                active_budget = 0
+                if isinstance(active_thinking_cfg, Mapping) and (
+                    active_thinking_cfg.get("type") == "enabled"
+                    or active_thinking_cfg.get("budget_tokens")
+                    or active_thinking_cfg.get("budget")
+                ):
+                    active_budget = (
+                        _positive_int_value(
+                            active_thinking_cfg.get("budget_tokens")
+                            or active_thinking_cfg.get("budget")
+                        )
+                        or 0
+                    )
+                if active_budget > 0 and req["max_tokens"] <= active_budget:
+                    provider_limit, _ = _extract_provider_output_limit_and_budget(native)
+                    min_valid = active_budget + 1024
+                    req["max_tokens"] = (
+                        min(min_valid, provider_limit)
+                        if (provider_limit is not None and provider_limit > active_budget)
+                        else min_valid
+                    )
         return req
 
     try:
@@ -1754,6 +1993,17 @@ async def _dispatch_native_query(
                         thinking_mode=effective_thinking_mode,
                     ):
                         applied_thinking_override = True
+                    safe_gem_max = _guard_native_max_tokens(
+                        max_tokens,
+                        provider=native,
+                        model_name=model,
+                        dialect=dialect,
+                        effective_thinking_mode=effective_thinking_mode,
+                        thinking_override_failed=thinking_override_failed,
+                        enforce_max_tokens=enforce_max_tokens,
+                    )
+                    if safe_gem_max is not None and hasattr(cfg, "max_output_tokens"):
+                        cfg.max_output_tokens = safe_gem_max
                 return cfg
 
             native._prepare_query_config = _wrapped_prepare_query_config
@@ -1761,6 +2011,22 @@ async def _dispatch_native_query(
             return None, False, dispatch_meta
     except Exception:
         return None, False, dispatch_meta
+
+    def _advance_openai_max_tokens_fallback(exc: BaseException) -> bool:
+        nonlocal openai_max_tokens_field
+        if (
+            dialect != "openai"
+            or applied_max_tokens_field is None
+            or not _is_max_tokens_param_error(exc)
+        ):
+            return False
+        tried_max_tokens_fields.add(applied_max_tokens_field)
+        alt = _alternate_max_tokens_field(applied_max_tokens_field)
+        if alt not in tried_max_tokens_fields:
+            openai_max_tokens_field = alt
+        else:
+            openai_max_tokens_field = None
+        return True
 
     # Preserve AstrBot text_chat() multi-API-key rotation / failover whenever
     # multiple keys are configured on the provider.
@@ -1776,19 +2042,21 @@ async def _dispatch_native_query(
         ) -> Any:
             nonlocal wrapped_query_called, thinking_override_active, thinking_override_failed, applied_thinking_override
             wrapped_query_called = True
-            injected = _apply_payload_overrides(req_payloads if isinstance(req_payloads, dict) else {})
-            try:
-                return await orig_query(injected, req_tools, *q_args, **q_kwargs)
-            except Exception as exc:
-                if applied_thinking_override and _is_thinking_param_error(exc):
-                    thinking_override_active = False
-                    thinking_override_failed = True
-                    applied_thinking_override = False
-                    retry_injected = _apply_payload_overrides(
-                        req_payloads if isinstance(req_payloads, dict) else {}
-                    )
-                    return await orig_query(retry_injected, req_tools, *q_args, **q_kwargs)
-                raise
+            base_req = req_payloads if isinstance(req_payloads, dict) else {}
+            for _ in range(4):
+                injected = _apply_payload_overrides(base_req)
+                try:
+                    return await orig_query(injected, req_tools, *q_args, **q_kwargs)
+                except Exception as exc:
+                    if applied_thinking_override and _is_thinking_param_error(exc):
+                        thinking_override_active = False
+                        thinking_override_failed = True
+                        applied_thinking_override = False
+                        continue
+                    if _advance_openai_max_tokens_fallback(exc):
+                        continue
+                    raise
+            raise RuntimeError("native wrapped query exhausted parameter fallbacks")
 
         native._query = _wrapped_query
         resp = await _call_text_chat_filtered(
@@ -1870,25 +2138,29 @@ async def _dispatch_native_query(
             return await q(req_payloads, native_tools, request_max_retries=request_max_retries)
         return await q(req_payloads, native_tools)
 
-    try:
-        resp = await _invoke_query(payloads)
-        return resp, True, dispatch_meta
-    except Exception as exc:
-        if applied_thinking_override and _is_thinking_param_error(exc):
-            thinking_override_active = False
-            thinking_override_failed = True
-            applied_thinking_override = False
-            retry_payloads = dict(payloads)
-            retry_payloads.pop("reasoning_effort", None)
-            retry_payloads.pop("reasoning", None)
-            retry_payloads.pop("thinking_budget", None)
-            retry_payloads.pop("thinking_level", None)
-            if dialect == "anthropic" and hasattr(native, "thinking_config"):
-                native.thinking_config = orig_anthropic_thinking
-            retry_payloads = _apply_payload_overrides(retry_payloads)
-            resp = await _invoke_query(retry_payloads)
+    base_payloads = dict(payloads)
+    for _ in range(4):
+        try:
+            resp = await _invoke_query(payloads)
             return resp, True, dispatch_meta
-        raise
+        except Exception as exc:
+            if applied_thinking_override and _is_thinking_param_error(exc):
+                thinking_override_active = False
+                thinking_override_failed = True
+                applied_thinking_override = False
+                base_payloads.pop("reasoning_effort", None)
+                base_payloads.pop("reasoning", None)
+                base_payloads.pop("thinking_budget", None)
+                base_payloads.pop("thinking_level", None)
+                if dialect == "anthropic" and hasattr(native, "thinking_config"):
+                    native.thinking_config = orig_anthropic_thinking
+                payloads = _apply_payload_overrides(base_payloads)
+                continue
+            if _advance_openai_max_tokens_fallback(exc):
+                payloads = _apply_payload_overrides(base_payloads)
+                continue
+            raise
+    raise RuntimeError("native query exhausted parameter fallbacks")
 
 
 def _extract_tool_call_dict(resp: Any) -> dict[str, Any] | None:
@@ -1928,6 +2200,7 @@ async def call_structured_json(
     timeout_seconds: float = 0.0,
     request_max_retries: int = 1,
     max_tokens: int | None = None,
+    enforce_max_tokens: bool = False,
     temperature: float | None = None,
     disable_thinking: bool = False,
     thinking_mode: str = "",
@@ -1961,6 +2234,27 @@ async def call_structured_json(
     has_native = _has_native_query(provider, dialect)
     tc_names, tc_var_kw = _text_chat_param_info(provider)
     text_chat_accepts_reasoning = "reasoning_effort" in tc_names
+    preferred_max_tokens_param = (
+        _openai_max_tokens_field(model_name)
+        if dialect == "openai"
+        else "max_tokens"
+    )
+    text_chat_declares_any_max_tokens = (
+        "max_tokens" in tc_names or "max_completion_tokens" in tc_names
+    )
+    if dialect == "openai":
+        text_chat_accepts_max_tokens = (
+            preferred_max_tokens_param in tc_names
+            or (text_chat_declares_any_max_tokens and tc_var_kw)
+        )
+    else:
+        text_chat_accepts_max_tokens = text_chat_declares_any_max_tokens
+    needs_native_for_max_tokens = bool(
+        max_tokens is not None
+        and enforce_max_tokens
+        and has_native
+        and not text_chat_accepts_max_tokens
+    )
 
     # On unpatched Anthropic native providers, L1 OpenAI json_schema isn't a native
     # Anthropic field — go straight to L2 Anthropic typed tool so we never waste a 400.
@@ -2045,50 +2339,82 @@ async def call_structured_json(
                     effective_thinking_mode=effective_thinking_mode,
                     thinking_override_failed=False,
                     anthropic_forced_tool=bool(dialect == "anthropic" and tools and tool_choice),
+                    enforce_max_tokens=enforce_max_tokens,
                 )
-                try:
-                    return await _call_text_chat_filtered(
-                        provider,
-                        prompt=eff_prompt,
-                        system_prompt=eff_system_prompt,
-                        request_max_retries=request_max_retries,
-                        response_format=response_format,
-                        max_tokens=safe_max_tok,
-                        temperature=temperature,
-                        reasoning_effort=eff_effort,
-                        tools=tools,
-                        tool_choice=tool_choice,
-                    )
-                except Exception as exc:
-                    if eff_effort is not None and _is_thinking_param_error(exc):
-                        retry_safe_max_tok = _guard_native_max_tokens(
-                            max_tok,
-                            provider=provider,
-                            model_name=model_name,
-                            dialect=dialect,
-                            effective_thinking_mode=effective_thinking_mode,
-                            thinking_override_failed=True,
-                            anthropic_forced_tool=bool(dialect == "anthropic" and tools and tool_choice),
-                        )
+                def _resolve_tc_max_tokens_param(requested: str) -> str | None:
+                    if requested in tc_names or tc_var_kw:
+                        return requested
+                    if "max_tokens" in tc_names:
+                        return "max_tokens"
+                    if "max_completion_tokens" in tc_names:
+                        return "max_completion_tokens"
+                    return None
+
+                preferred_param = (
+                    _openai_max_tokens_field(model_name)
+                    if dialect == "openai"
+                    else "max_tokens"
+                )
+                tried_params: set[str] = set()
+                cur_max_tok = safe_max_tok
+                cur_param = _resolve_tc_max_tokens_param(preferred_param)
+                if cur_param is None:
+                    cur_max_tok = None
+                for _ in range(4):
+                    try:
                         return await _call_text_chat_filtered(
                             provider,
                             prompt=eff_prompt,
                             system_prompt=eff_system_prompt,
                             request_max_retries=request_max_retries,
                             response_format=response_format,
-                            max_tokens=retry_safe_max_tok,
+                            max_tokens=cur_max_tok,
+                            max_tokens_param=cur_param or preferred_param,
                             temperature=temperature,
-                            reasoning_effort=None,
+                            reasoning_effort=eff_effort,
                             tools=tools,
                             tool_choice=tool_choice,
                         )
-                    raise
+                    except Exception as exc:
+                        if eff_effort is not None and _is_thinking_param_error(exc):
+                            eff_effort = None
+                            cur_max_tok = _guard_native_max_tokens(
+                                max_tok,
+                                provider=provider,
+                                model_name=model_name,
+                                dialect=dialect,
+                                effective_thinking_mode=effective_thinking_mode,
+                                thinking_override_failed=True,
+                                anthropic_forced_tool=bool(dialect == "anthropic" and tools and tool_choice),
+                                enforce_max_tokens=enforce_max_tokens,
+                            )
+                            if cur_param is None:
+                                cur_max_tok = None
+                            continue
+                        if cur_max_tok is not None and cur_param is not None and _is_max_tokens_param_error(exc):
+                            tried_params.add(cur_param)
+                            alt_param = _alternate_max_tokens_field(cur_param)
+                            if (
+                                dialect == "openai"
+                                and alt_param not in tried_params
+                                and (alt_param in tc_names or tc_var_kw)
+                            ):
+                                cur_param = alt_param
+                            else:
+                                cur_max_tok = None
+                                cur_param = None
+                            continue
+                        raise
+                raise RuntimeError("text_chat exhausted parameter fallbacks")
 
             if tier == TIER_L3_PROMPT_ONLY:
                 if (
-                    thinking_override_requested
-                    and has_native
-                    and not (patched_text_chat and text_chat_accepts_reasoning)
+                    (
+                        thinking_override_requested
+                        and has_native
+                        and not (patched_text_chat and text_chat_accepts_reasoning)
+                    )
+                    or needs_native_for_max_tokens
                 ):
                     native_resp, used_native, meta = await _dispatch_native_query(
                         provider,
@@ -2104,6 +2430,7 @@ async def call_structured_json(
                         thinking_mode=effective_thinking_mode,
                         provider_source=provider_source,
                         strict=strict,
+                        enforce_max_tokens=enforce_max_tokens,
                     )
                     if used_native:
                         dispatch_meta = meta
@@ -2132,6 +2459,7 @@ async def call_structured_json(
                         thinking_mode=effective_thinking_mode,
                         provider_source=provider_source,
                         strict=strict,
+                        enforce_max_tokens=enforce_max_tokens,
                     )
                     if used_native:
                         dispatch_meta = meta
@@ -2146,8 +2474,10 @@ async def call_structured_json(
 
             # 1) Patched AstrBot host: text_chat declares response_format explicitly
             # (preserves AstrBot multi-API-key rotation & failover natively).
-            if patched_text_chat and not (
-                thinking_override_requested and has_native and not text_chat_accepts_reasoning
+            if (
+                patched_text_chat
+                and not (thinking_override_requested and has_native and not text_chat_accepts_reasoning)
+                and not needs_native_for_max_tokens
             ):
                 if tier == TIER_L1_JSON_SCHEMA:
                     rf = to_openai_response_format(schema_name, schema, strict=strict)
@@ -2158,7 +2488,7 @@ async def call_structured_json(
                     max_tok=max_tokens,
                 )
 
-            # 2) Unpatched AstrBot native provider (or thinking override requested on native provider).
+            # 2) Unpatched AstrBot native provider (or thinking/max_tokens override on native provider).
             if has_native:
                 native_resp, used_native, meta = await _dispatch_native_query(
                     provider,
@@ -2174,6 +2504,7 @@ async def call_structured_json(
                     thinking_mode=effective_thinking_mode,
                     provider_source=provider_source,
                     strict=strict,
+                    enforce_max_tokens=enforce_max_tokens,
                 )
                 if used_native:
                     dispatch_meta = meta
@@ -2370,12 +2701,97 @@ async def call_boolean_gate_json(
     return parse_boolean_json_text(result.raw_text, json_key)
 
 
+async def call_structured_json_with_truncation_recovery(
+    provider: Any,
+    *,
+    task: str,
+    schema_name: str,
+    schema: Mapping[str, Any],
+    system_prompt: str,
+    prompt: str,
+    provider_id: str = "",
+    mode: str = DEFAULT_STRUCTURED_OUTPUT_MODE,
+    timeout_seconds: float = 0.0,
+    request_max_retries: int = 1,
+    max_tokens: int | None = None,
+    enforce_max_tokens: bool = False,
+    thinking_mode: str = THINKING_MODE_INHERIT,
+    provider_source: str | None = None,
+    max_response_chars: int = 0,
+    usage_recorder: Callable[..., Any] | None = None,
+    timeout_message: str = "",
+    caller: Callable[..., Any] | None = None,
+    task_label: str = "结构化任务",
+) -> StructuredJsonResult:
+    """Invoke ``call_structured_json`` with a single-shot ``inherit -> low`` retry on truncation.
+
+    Only triggers when an explicitly enforced output-token budget truncates a
+    thinking-active model under ``thinking_mode="inherit"``; explicit thinking
+    modes and non-thinking models propagate ``StructuredTruncationError``
+    unchanged without looping.
+    """
+    invoke = caller if callable(caller) else call_structured_json
+    effective_thinking_mode = resolve_thinking_mode(
+        thinking_mode,
+        provider=provider,
+        provider_source=(provider_source or ""),
+    )
+    call_kwargs: dict[str, Any] = {
+        "task": task,
+        "schema_name": schema_name,
+        "schema": schema,
+        "system_prompt": system_prompt,
+        "prompt": prompt,
+        "provider_id": provider_id,
+        "mode": mode,
+        "timeout_seconds": timeout_seconds,
+        "request_max_retries": request_max_retries,
+        "max_tokens": max_tokens,
+        "enforce_max_tokens": enforce_max_tokens,
+        "thinking_mode": effective_thinking_mode,
+        "max_response_chars": max_response_chars,
+        "usage_recorder": usage_recorder,
+        "timeout_message": timeout_message,
+    }
+    if provider_source is not None:
+        call_kwargs["provider_source"] = provider_source
+    try:
+        return await invoke(provider, **call_kwargs)
+    except StructuredTruncationError:
+        if (
+            enforce_max_tokens
+            and effective_thinking_mode == THINKING_MODE_INHERIT
+            and max_tokens is not None
+            and is_thinking_model_active(
+                provider, effective_thinking_mode=effective_thinking_mode
+            )
+        ):
+            logger.warning(
+                "[MemoryCompanion] %s模型在 inherit 思考模式下触及输出上限 (%d tokens) 截断，"
+                "本次自动降为 low 思考重试一次: provider=%s",
+                task_label,
+                int(max_tokens),
+                provider_id or "default",
+            )
+            retry_kwargs = {
+                **call_kwargs,
+                "request_max_retries": 1,
+                "enforce_max_tokens": True,
+                "thinking_mode": THINKING_MODE_LOW,
+            }
+            return await invoke(provider, **retry_kwargs)
+        raise
+
+
 __all__ = [
     "DEDICATED_SUMMARY_PROVIDER_SOURCES",
     "DEFAULT_CAPABILITY_CACHE",
     "DEFAULT_CAPABILITY_CACHE_TTL_SECONDS",
     "DEFAULT_STRUCTURED_OUTPUT_MODE",
+    "DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS",
     "DEFAULT_SUMMARY_THINKING_MODE",
+    "MAX_SUMMARY_MAX_OUTPUT_TOKENS",
+    "MIN_SUMMARY_MAX_OUTPUT_TOKENS",
     "STRUCTURED_OUTPUT_MODES",
     "THINKING_MODES",
     "THINKING_MODE_INHERIT",
@@ -2397,11 +2813,14 @@ __all__ = [
     "TIER_LABELS_ZH",
     "call_boolean_gate_json",
     "call_structured_json",
+    "call_structured_json_with_truncation_recovery",
     "compute_provider_capability_key",
     "detect_provider_dialect",
     "inspect_response_stop_and_refusal",
     "is_capability_unsupported_error",
+    "is_thinking_model_active",
     "normalize_structured_output_mode",
+    "normalize_summary_max_output_tokens",
     "normalize_thinking_mode",
     "parse_boolean_json_text",
     "parse_json_object_text",

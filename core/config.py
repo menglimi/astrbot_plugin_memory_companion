@@ -125,6 +125,7 @@ class ConfigView:
         ),
         "memory_summary.structured_output_mode": ("structured_output_mode",),
         "memory_summary.thinking_mode": ("thinking_mode",),
+        "memory_summary.max_output_tokens": ("max_output_tokens",),
         "memory_capture.write_gate_engine": ("write_gate_engine",),
         "memory_capture.write_gate_async_timeout_seconds": (
             "capture.write_gate_async_timeout_seconds",
