@@ -89,8 +89,62 @@ test("Modular microscope-lab.css & people.css enforce 0 hardcoded hex, 0 rgb/rgb
   assert.ok(PEOPLE_JS.includes('"is-theme-switching"'), "people.js must mirror is-theme-switching atomic guard");
   assert.match(PEOPLE_CSS, /html\.is-theme-switching[\s\S]*?transition:\s*none\s*!important;/);
   assert.match(PEOPLE_CSS, /::view-transition-old\(root\)\s*,\s*::view-transition-new\(root\)\s*\{[\s\S]*?animation:\s*none\s*!important;/);
-  // Microscope memory type map includes Chinese label for core_memory
-  assert.ok(APP_JS.includes('core_memory: "核心记忆"'), "TYPE_LABEL must map core_memory to Chinese 核心记忆");
+  // TYPE_LABEL maps core_memory, conversation_summary, self_action, and all canonical memory types to Chinese labels
+  const typeLabelBlock = /const TYPE_LABEL = \{([\s\S]*?)\};/.exec(APP_JS);
+  assert.ok(typeLabelBlock, "app.js must define TYPE_LABEL");
+  const typeLabelEntries = {};
+  for (const m of typeLabelBlock[1].matchAll(/^\s*([a-z0-9_]+)\s*:\s*"([^"]+)"\s*,?\s*$/gm)) {
+    typeLabelEntries[m[1]] = m[2];
+  }
+  assert.equal(typeLabelEntries.core_memory, "核心记忆", "TYPE_LABEL must map core_memory to Chinese 核心记忆");
+  assert.equal(typeLabelEntries.conversation_summary, "对话摘要", "TYPE_LABEL must map conversation_summary to Chinese 对话摘要");
+  assert.equal(typeLabelEntries.self_action, "自主行为", "TYPE_LABEL must map self_action to Chinese 自主行为");
+  const requiredCanonicalTypes = [
+    "conversation_summary",
+    "self_action",
+    "assertion",
+    "observation",
+    "raw_event",
+    "episode",
+    "external_event",
+    "external_memory",
+    "shared_experience",
+    "shared_watch",
+    "shared_call",
+    "promise_memory",
+    "open_loop",
+    "todo_memory",
+    "emotion_state",
+    "emotional_debt",
+    "memory_decay_summary",
+    "image_observation",
+    "search_action",
+    "qzone_action",
+    "proactive_message",
+    "persona_life",
+    "creative_work",
+    "reading_memory",
+    "tool_memory",
+    "bot_schedule_plan",
+    "bot_observed_activity",
+    "bot_schedule_reconciliation",
+    "bot_window_snapshot",
+    "bot_daily_diary",
+    "bot_creative_work",
+    "bot_media_memory",
+    "bot_subjective_memory",
+    "bot_shared_activity",
+    "bot_detail_fragment",
+    "bot_calendar_event",
+    "bot_proactive_message",
+  ];
+  for (const key of requiredCanonicalTypes) {
+    const label = typeLabelEntries[key];
+    assert.ok(
+      typeof label === "string" && /[\u4e00-\u9fff]/.test(label),
+      `TYPE_LABEL must provide a localized Chinese label for canonical memory_type "${key}", got ${JSON.stringify(label)}`
+    );
+  }
 });
 
 // ============================================================================
@@ -217,6 +271,26 @@ function createLegacyMockServer(stateConfig) {
                 lifecycle: "stable_memory",
                 importance: 0.92,
                 updated_at: "2026-12-26T18:00:00Z",
+              },
+              {
+                id: "mem_conv_sum_1",
+                memory_type: "conversation_summary",
+                content: "周末聊到咖啡豆烘焙度与手冲器具选择",
+                scope: "private",
+                visibility: "private_pair",
+                lifecycle: "stable_memory",
+                importance: 0.78,
+                updated_at: "2026-12-26T17:30:00Z",
+              },
+              {
+                id: "mem_self_act_1",
+                memory_type: "self_action",
+                content: "推荐了附近几家主打浅烘耶加雪菲的精品咖啡馆",
+                scope: "private",
+                visibility: "private_pair",
+                lifecycle: "raw_event",
+                importance: 0.65,
+                updated_at: "2026-12-26T17:45:00Z",
               },
             ],
           });
@@ -705,6 +779,14 @@ test("Chromium E2E: Microscope Live Recall-Trace Waterfall & Lineage Drawer acro
       // Also open Lineage Drawer from Memory List (inspect) and close via scrim backdrop
       await page.goto(`${baseUrl}/legacy.html?mode=standard&view=inspect&theme=${theme}`, { waitUntil: "domcontentloaded" });
       await page.waitForSelector('#inspectList [data-lineage-memory="mem_lin_root"]', { timeout: 8000 });
+      const inspectTypeLabels = await page.evaluate(() => {
+        const list = document.getElementById("inspectList");
+        return list ? list.textContent || "" : "";
+      });
+      assert.ok(inspectTypeLabels.includes("对话摘要 · 私聊"), `[${theme}] inspect list must localize conversation_summary as 对话摘要 · 私聊`);
+      assert.ok(inspectTypeLabels.includes("自主行为 · 私聊"), `[${theme}] inspect list must localize self_action as 自主行为 · 私聊`);
+      assert.ok(!inspectTypeLabels.includes("conversation_summary"), `[${theme}] inspect list must not render raw conversation_summary enum`);
+      assert.ok(!inspectTypeLabels.includes("self_action"), `[${theme}] inspect list must not render raw self_action enum`);
       await page.click('#inspectList [data-lineage-memory="mem_lin_root"]');
       await page.waitForSelector('#drawer.is-open.is-lineage-drawer #memoryLineageView', { timeout: 8000 });
       await page.click("#scrim", { position: { x: 40, y: 40 } });
