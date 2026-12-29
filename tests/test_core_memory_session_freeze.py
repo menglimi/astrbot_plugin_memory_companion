@@ -38,7 +38,7 @@ from astrbot_plugin_memory_companion.core.query_session import (
     bind_query_tool_schema,
     offer_query_tool,
 )
-from astrbot_plugin_memory_companion.core.service import MemoryCompanionService
+from astrbot_plugin_memory_companion.core.service import MemoryCompanionService, _TURN_INJECTION_MEMO
 
 
 def _sha256(text: str) -> str:
@@ -604,6 +604,84 @@ class CoreMemorySessionFreezeAndCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, req.system_prompt.count(CORE_MEMORY_PREFIX_HEADER))
         core_mark_hits = [call for call in marked_calls if core_id in call]
         self.assertEqual(1, len(core_mark_hits))
+
+    async def test_telemetry_preserves_turn_memo_until_a_real_core_edit(self) -> None:
+        service = self.make_service({"memory_injection": {"enable_injection_logs": True}})
+        ctx = self.private_ctx()
+        saved = await service.save_core_memory_block(
+            {
+                "label": "称呼",
+                "content": "称呼对方为阿明。",
+                "scope": ctx.scope,
+                "target_id": ctx.user_id,
+                "bot_id": ctx.bot_id,
+                "platform": ctx.platform,
+                "persona_id": ctx.persona_id,
+                "session_id": ctx.session_id,
+            }
+        )
+        self.assertTrue(saved["ok"], saved)
+        store = service.store
+        core_id = saved["id"]
+        counter = service._memory_change_counter()
+        revision = await store.memory_revision()
+        req = self.make_req()
+        token = _TURN_INJECTION_MEMO.set({})
+        try:
+            await service.inject_memories(ctx, req, event=SimpleNamespace())
+            self.assertIn("称呼对方为阿明", req.system_prompt)
+            key, snapshot = next(iter(service._frozen_core_memory_cache.items()))
+            await service.flush_hook_persistence()
+            await store.mark_accessed([core_id])
+            record = await store.get_memory(core_id)
+            self.assertIsNotNone(record)
+            self.assertEqual((1, 1), (record.injection_count, record.access_count))
+            self.assertEqual(1, len(await store.recent_injection_logs(session_id=ctx.session_id)))
+            self.assertIs(snapshot, service._frozen_core_memory_cache.get(key))
+            self.assertEqual(counter, service._memory_change_counter())
+            self.assertEqual(revision, await store.memory_revision())
+            with (
+                patch.object(store, "memory_revision", wraps=store.memory_revision) as read_revision,
+                patch.object(service, "core_memories_for_context", wraps=service.core_memories_for_context) as read_core,
+            ):
+                self.assertEqual(revision, await service._turn_memory_revision(fresh_if_untracked=True))
+                self.assertEqual([core_id], [item.id for item in await service._turn_core_memories(ctx)])
+                read_revision.assert_not_awaited()
+                read_core.assert_not_awaited()
+
+            await store.update_memory_payload(core_id, content="称呼对方为小明。")
+            self.assertNotIn(key, service._frozen_core_memory_cache)
+            self.assertGreater(service._memory_change_counter(), counter)
+            self.assertNotEqual(revision, await service._turn_memory_revision())
+            self.assertEqual("称呼对方为小明。", (await service._turn_core_memories(ctx))[0].content)
+        finally:
+            _TURN_INJECTION_MEMO.reset(token)
+
+    async def test_change_counter_tracks_commits_and_survives_reconnect(self) -> None:
+        service = self.make_service()
+        store = service.store
+        initial = service._memory_change_counter()
+        memory_id = await store.insert_memory(MemoryRecord(content="测试版本变更"))
+        inserted = service._memory_change_counter()
+        self.assertGreater(inserted, initial)
+
+        with store._lock, self.assertRaises(ValueError), store._transaction_sync():
+            store._conn.execute("UPDATE memories SET content=? WHERE id=?", ("回滚的内容", memory_id))
+            self.assertEqual(inserted, service._memory_change_counter())
+            raise ValueError("回滚")
+        self.assertEqual(inserted, service._memory_change_counter())
+
+        with store._lock, store._conn:
+            store._conn.execute("UPDATE memories SET content=? WHERE id=?", ("提交的内容", memory_id))
+        edited = service._memory_change_counter()
+        self.assertGreater(edited, inserted)
+        await asyncio.to_thread(store._recover_connection_sync)
+        reopened = service._memory_change_counter()
+        self.assertGreater(reopened, edited)
+        await store.mark_injected([memory_id])
+        self.assertEqual(reopened, service._memory_change_counter())
+        await store.upsert_acl_policy(window_scope="private", window_id="u1", recall_enabled=False)
+        self.assertGreater(service._memory_change_counter(), reopened)
 
     async def test_hard_invalidation_and_empty_core_never_bypassed_by_idle_stale_fallback(self) -> None:
         service = self.make_service()

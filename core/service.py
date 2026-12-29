@@ -24520,7 +24520,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         return payload
 
     async def _turn_memory_revision(self, *, fresh_if_untracked: bool = False) -> str:
-        """Turn-local memoized memory_revision(), automatically invalidated on any in-process write."""
+        """Reuse the turn's revision until a retrieval change or explicit invalidation."""
         memo = _TURN_INJECTION_MEMO.get()
         counter = self._memory_change_counter()
         if memo is not None and "memory_revision" in memo:
@@ -24541,7 +24541,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         *,
         limit: int | None = None,
     ) -> list[MemoryRecord]:
-        """Turn-local memoized core_memories_for_context(ctx), invalidated on any in-process write."""
+        """Reuse core memories across telemetry writes within this turn."""
         memo = _TURN_INJECTION_MEMO.get()
         counter = self._memory_change_counter()
         cache_key = (

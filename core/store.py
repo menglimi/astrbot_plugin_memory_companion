@@ -683,6 +683,42 @@ def _normalize_embedding_vector_values(values: list[float]) -> list[float]:
 from .summary_batches import SummaryBatchStore
 
 
+def _read_retrieval_revision(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT revision FROM retrieval_revision WHERE singleton=1").fetchone()
+    return int(row[0] or 0) if row else 0
+
+
+class _MemoryConnection(sqlite3.Connection):
+    """Expose committed retrieval changes to the event loop without taking the writer lock."""
+
+    # Enabled once schema creation and any legacy control-table repairs are complete.
+    committed_revision: int | None = None
+    memory_changes: int = 0
+
+    def commit(self) -> None:
+        if self.committed_revision is None or not self.in_transaction:
+            super().commit()
+            return
+        # Read the trigger-maintained singleton in the writer's own transaction.
+        # Only publish it after commit succeeds, including for nested savepoints.
+        revision = _read_retrieval_revision(self)
+        super().commit()
+        if revision != self.committed_revision:
+            self.committed_revision = revision
+            self.memory_changes += 1
+
+    def __exit__(self, exc_type, exc_value, traceback) -> bool:
+        # sqlite3's native context manager bypasses the Python commit override.
+        if exc_type is not None:
+            return super().__exit__(exc_type, exc_value, traceback)
+        try:
+            self.commit()
+        except BaseException:
+            self.rollback()
+            raise
+        return False
+
+
 class MemoryStore(SummaryBatchStore):
     EMBEDDING_CANDIDATE_CACHE_MAX = 64
     MAINTENANCE_REPAIR_BATCH_SIZE = 200
@@ -1026,7 +1062,7 @@ class MemoryStore(SummaryBatchStore):
         ] = {}
         self._acl_projection_lock = threading.Lock()
         self._acl_projection_revision = ""
-        # Lock-free monotonic write counter for turn-local revision memoization.
+        # Explicit invalidations and connection replacements also retire turn-local caches.
         self._mem_rev_base: int = 0
         self._cache_invalidation_lock = threading.Lock()
         self._cache_invalidation_callbacks: dict[str, Callable[[], None]] = {}
@@ -1047,17 +1083,8 @@ class MemoryStore(SummaryBatchStore):
 
     @property
     def _mem_rev_counter(self) -> int:
-        """Lock-free monotonic write counter for turn-local revision memoization."""
-        base = int(getattr(self, "_mem_rev_base", 0) or 0)
-        if getattr(self, "_closed", False):
-            return base
-        conn = getattr(self, "_conn", None)
-        if conn is None:
-            return base
-        try:
-            return base + int(conn.total_changes)
-        except sqlite3.Error:
-            return base
+        """Lock-free cache generation shared by turn memoization and core prefixes."""
+        return self._mem_rev_base + self._conn.memory_changes
 
     def _effective_sqlite_pragmas(self, *, role: str) -> dict[str, Any]:
         plan = getattr(self, "_performance_plan", None)
@@ -1259,7 +1286,7 @@ class MemoryStore(SummaryBatchStore):
             "vector_precision": plan.vector_precision,
         }
 
-    def _open_connection(self) -> sqlite3.Connection:
+    def _open_connection(self) -> _MemoryConnection:
         database = str(self.db_path)
         uri = False
         if self._read_only:
@@ -1270,6 +1297,7 @@ class MemoryStore(SummaryBatchStore):
             timeout=3.0,
             check_same_thread=False,
             uri=uri,
+            factory=_MemoryConnection,
         )
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
@@ -1843,7 +1871,7 @@ class MemoryStore(SummaryBatchStore):
             original=error,
         )
 
-    def _open_verified_connection_sync(self) -> sqlite3.Connection:
+    def _open_verified_connection_sync(self) -> _MemoryConnection:
         """Open a replacement connection and verify it is still our database."""
         replacement = self._open_connection()
         try:
@@ -1855,6 +1883,8 @@ class MemoryStore(SummaryBatchStore):
                     reason="database_schema_missing",
                     diagnostics=self._database_open_diagnostics_sync(),
                 )
+            if self._schema_ready and not self._read_only:
+                replacement.committed_revision = _read_retrieval_revision(replacement)
         except BaseException:
             replacement.close()
             raise
@@ -1903,10 +1933,7 @@ class MemoryStore(SummaryBatchStore):
             else:  # pragma: no cover - the loop always breaks or raises
                 raise self._database_unavailable_error(last_error)
             previous = self._conn
-            try:
-                self._mem_rev_base += int(previous.total_changes) + 1
-            except sqlite3.Error:
-                self._mem_rev_base += 1
+            replacement.memory_changes = previous.memory_changes + 1
             self._conn = replacement
             try:
                 previous.close()
@@ -3501,6 +3528,7 @@ class MemoryStore(SummaryBatchStore):
             self._migrate_summary_batch_retry_state_sync()
             self.rebuild_acl_projection_sync()
             self._acl_projection_revision = self._memory_revision_sync()
+            self._conn.committed_revision = int(self._acl_projection_revision)
             self._reload_context_checkpoint_sessions_locked()
             # From here on a reconnect must find this schema, never a fresh file.
             self._schema_ready = True
@@ -7449,15 +7477,14 @@ class MemoryStore(SummaryBatchStore):
             return
         self._close_all_read_connections_sync()
         with self._lock:
+            previous = self._conn
             try:
-                self._mem_rev_base += int(self._conn.total_changes) + 1
-            except sqlite3.Error:
-                self._mem_rev_base += 1
-            try:
-                self._conn.close()
+                previous.close()
             except sqlite3.Error:
                 pass
-            self._conn = self._open_connection()
+            replacement = self._open_connection()
+            replacement.memory_changes = previous.memory_changes + 1
+            self._conn = replacement
 
     def _cancel_vector_warmup_tasks(self) -> list[asyncio.Task[Any]]:
         """Signal and cancel all active background vector snapshot warmup tasks."""
@@ -7560,10 +7587,7 @@ class MemoryStore(SummaryBatchStore):
                     except Exception:
                         pass
             finally:
-                try:
-                    self._mem_rev_base += int(self._conn.total_changes) + 1
-                except sqlite3.Error:
-                    self._mem_rev_base += 1
+                self._mem_rev_base += 1
                 try:
                     self._conn.close()
                 except Exception:
@@ -31102,12 +31126,7 @@ class MemoryStore(SummaryBatchStore):
 
     def _memory_revision_sync(self) -> str:
         with self._read_conn_sync() as conn:
-            row = conn.execute(
-                "SELECT revision FROM retrieval_revision WHERE singleton=1"
-            ).fetchone()
-        if not row:
-            return "0"
-        return str(int(row["revision"] or 0))
+            return str(_read_retrieval_revision(conn))
 
     async def acl_revision(self) -> str:
         return await self._run_recoverable_database_operation(self._acl_revision_sync)
