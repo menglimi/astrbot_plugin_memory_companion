@@ -9069,6 +9069,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
             recall_depth=recall_depth,
             recent_turns=recent_turns,
         )
+        from .recall_trace_buffer import publish_slot_search_outcome
+
+        publish_slot_search_outcome(outcome)
         return outcome.results, outcome.blocked, outcome.slot_map
 
     def _retrieval_validation_engine(self, *, admin_read_all: bool = False) -> RetrievalEngine:
@@ -20085,21 +20088,22 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
 
         limit = max(1, min(10, int(top_k or 5)))
         time_intent = parse_time_intent(query)
-        from .recall_trace_buffer import suppress_auto_recall_trace
+        from .recall_trace_buffer import (
+            capture_slot_search_outcome,
+            suppress_auto_recall_trace,
+        )
 
-        with suppress_auto_recall_trace():
-            recall_outcome = await self.search_context_slots_with_trace(
+        with suppress_auto_recall_trace(), capture_slot_search_outcome() as captured_outcomes:
+            results, _blocked, slot_map = await self.search_context_slots(
                 query,
                 ctx,
                 limit,
                 time_intent=time_intent if time_intent.active else None,
                 target_filter=target_filter,
             )
-        results = recall_outcome.results
-        _blocked = recall_outcome.blocked
-        slot_map = recall_outcome.slot_map
-        tool_stage_timings = dict(recall_outcome.stage_timings_ms or {})
-        tool_path_info = dict(recall_outcome.path_info or {})
+        recall_outcome = captured_outcomes[-1] if captured_outcomes else None
+        tool_stage_timings = dict(getattr(recall_outcome, "stage_timings_ms", None) or {})
+        tool_path_info = dict(getattr(recall_outcome, "path_info", None) or {})
         if slot_map.get("memory_association"):
             # This prompt-only hint must never be serialized as a recall tool fact.
             results = self._flatten_slot_map(slot_map)

@@ -149,6 +149,10 @@ _SUPPRESS_AUTO_RECALL_TRACE: contextvars.ContextVar[bool] = contextvars.ContextV
     "mc_suppress_auto_recall_trace",
     default=False,
 )
+_SLOT_SEARCH_OUTCOME_SINK: contextvars.ContextVar[list[Any] | None] = contextvars.ContextVar(
+    "mc_slot_search_outcome_sink",
+    default=None,
+)
 
 
 @contextmanager
@@ -163,6 +167,23 @@ def suppress_auto_recall_trace():
 
 def is_auto_recall_trace_suppressed() -> bool:
     return bool(_SUPPRESS_AUTO_RECALL_TRACE.get())
+
+
+@contextmanager
+def capture_slot_search_outcome():
+    """Coroutine-local sink capturing per-call SlotSearchOutcome without shared state."""
+    sink: list[Any] = []
+    token = _SLOT_SEARCH_OUTCOME_SINK.set(sink)
+    try:
+        yield sink
+    finally:
+        _SLOT_SEARCH_OUTCOME_SINK.reset(token)
+
+
+def publish_slot_search_outcome(outcome: Any) -> None:
+    sink = _SLOT_SEARCH_OUTCOME_SINK.get()
+    if sink is not None:
+        sink.append(outcome)
 
 
 def get_service_trace_buffer(service: Any) -> RecallTraceRingBuffer:

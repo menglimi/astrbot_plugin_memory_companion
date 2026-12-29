@@ -589,6 +589,21 @@ class MicroscopeLineageAutoTunerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({"fts_ms": 3.2, "total_ms": 4.8}, traces[0].stage_timings_ms)
         self.assertNotIn("stale_from_other_turn_ms", traces[0].stage_timings_ms)
 
+        # Direct monkey-patch of search_context_slots must still be honored by tool_recall
+        # without falling back to stale instance-level timings.
+        with patch.object(
+            svc,
+            "search_context_slots",
+            new=AsyncMock(return_value=([SearchResult(memory=mem, score=0.88, reason="patched")], [], {})),
+        ) as patched_slots:
+            patched_res = await svc.tool_recall(SimpleNamespace(), "抹茶蛋糕")
+        patched_slots.assert_awaited_once()
+        self.assertTrue(patched_res["ok"])
+        self.assertEqual(1, len(patched_res["memories"]))
+        latest_trace = get_service_trace_buffer(svc).recent(limit=1)[0]
+        self.assertEqual("tool_recall", latest_trace.kind)
+        self.assertEqual({}, latest_trace.stage_timings_ms)
+
 
 if __name__ == "__main__":
     unittest.main()
