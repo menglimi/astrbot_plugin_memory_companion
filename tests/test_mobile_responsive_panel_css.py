@@ -94,7 +94,18 @@ class MobileResponsivePanelCssTests(unittest.TestCase):
 
         content_rule = re.search(r"\.content,\s*html\[data-ui-mode=\"cinema\"\]\s*\.content\s*\{([^}]*)\}", self.app_mobile)
         self.assertIsNotNone(content_rule)
-        self.assertIn("overflow: visible;", content_rule.group(1))
+        self.assertIn("overflow-x: clip;", content_rule.group(1))
+        self.assertIn("overflow-y: visible;", content_rule.group(1))
+        self.assertIn("min-width: 0;", content_rule.group(1))
+        self.assertIn("max-width: 100%;", content_rule.group(1))
+
+        section_note_rule = re.search(r"^\.section-note\s*\{([^}]*)\}", self.app_css, re.M)
+        self.assertIsNotNone(section_note_rule)
+        self.assertIn("overflow-wrap: anywhere;", section_note_rule.group(1))
+
+        log_sources_summary = re.search(r"\.log-sources\s+summary\s*\{([^}]*)\}", self.app_mobile)
+        self.assertIsNotNone(log_sources_summary)
+        self.assertIn("min-height: 44px;", log_sources_summary.group(1))
 
         rail_rule = re.search(r"\.rail\s*\{([^}]*)\}", self.app_mobile)
         self.assertIsNotNone(rail_rule)
