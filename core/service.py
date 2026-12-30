@@ -18135,18 +18135,21 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
     def _frozen_core_memory_key(self, ctx: SessionContext, *, max_chars: int) -> tuple[Any, ...]:
         policy = self.visibility_policy()
         render_opts = self._core_memory_render_options(ctx)
+        scope = clean_text(getattr(ctx, "scope", ""), 40).lower()
+        is_group = scope == "group" or (not scope and bool(clean_text(getattr(ctx, "group_id", ""), 120)))
+        # Exclude per-speaker fields in group scope (matching _frozen_group_regulars_key) for byte-identical KV prefixes.
         return (
             clean_text(getattr(ctx, "session_id", ""), 200),
-            clean_text(getattr(ctx, "scope", ""), 40),
-            clean_text(getattr(ctx, "current_target_id", ""), 120),
+            "group" if is_group else scope,
+            clean_text(getattr(ctx, "group_id", "") if is_group else getattr(ctx, "current_target_id", ""), 120),
             clean_text(getattr(ctx, "bot_id", ""), 120),
             clean_text(getattr(ctx, "platform", ""), 40),
             clean_text(getattr(ctx, "persona_id", ""), 96),
             int(max_chars),
             bool(getattr(ctx, "strict_session_only", False)),
-            clean_text(getattr(ctx, "user_id", ""), 160),
-            clean_text(getattr(ctx, "subject_person_id", ""), 80),
-            clean_text(getattr(ctx, "identity_assurance", ""), 40),
+            "" if is_group else clean_text(getattr(ctx, "user_id", ""), 160),
+            "" if is_group else clean_text(getattr(ctx, "subject_person_id", ""), 80),
+            "" if is_group else clean_text(getattr(ctx, "identity_assurance", ""), 40),
             policy.allow_self_timeline_everywhere,
             policy.allow_group_public_in_private,
             policy.hide_pending_review,

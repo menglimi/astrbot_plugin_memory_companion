@@ -1336,6 +1336,218 @@ class CoreMemorySessionFreezeAndCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(CORE_MEMORY_PREFIX_HEADER, req_empty.system_prompt)
         self.assertNotIn("旧核心内容", req_empty.system_prompt)
 
+    async def test_group_core_memory_freeze_key_excludes_speaker_and_prevents_oscillation(self) -> None:
+        """Group chats share one byte-identical <core_memory> prefix across all speakers; daytime auto-updates flow via tail delta."""
+        service = self.make_service()
+
+        def group_ctx(
+            user_id: str,
+            text: str,
+            *,
+            subject_person_id: str = "",
+            identity_assurance: str = "",
+            group_id: str = "group_main",
+        ) -> SessionContext:
+            return SessionContext(
+                session_id=f"qq:GroupMessage:{group_id}",
+                scope="group",
+                platform="qq",
+                group_id=group_id,
+                user_id=user_id,
+                user_name=f"成员_{user_id}",
+                bot_id="bot_1",
+                persona_id="persona_1",
+                subject_person_id=subject_person_id,
+                identity_assurance=identity_assurance,
+                message_text=text,
+            )
+
+        # 1) Frozen key in group scope excludes user_id / subject_person_id / identity_assurance
+        key_a = service._frozen_core_memory_key(
+            group_ctx("user_a", "大家好", subject_person_id="person_a", identity_assurance="verified"),
+            max_chars=1200,
+        )
+        key_b = service._frozen_core_memory_key(
+            group_ctx("user_b", "晚上好", subject_person_id="person_b", identity_assurance="inferred"),
+            max_chars=1200,
+        )
+        self.assertEqual(key_a, key_b)
+        self.assertEqual("group_main", key_a[2])
+
+        # Unnormalized scope (empty or uppercase) with group_id must also resolve to group_id, never user_id
+        key_empty_scope_a = service._frozen_core_memory_key(
+            SessionContext(
+                session_id="qq:GroupMessage:group_main",
+                scope="",
+                platform="qq",
+                group_id="group_main",
+                user_id="user_a",
+                bot_id="bot_1",
+                persona_id="persona_1",
+                subject_person_id="person_a",
+                identity_assurance="verified",
+            ),
+            max_chars=1200,
+        )
+        key_upper_scope_b = service._frozen_core_memory_key(
+            SessionContext(
+                session_id="qq:GroupMessage:group_main",
+                scope="GROUP",
+                platform="qq",
+                group_id="group_main",
+                user_id="user_b",
+                bot_id="bot_1",
+                persona_id="persona_1",
+                subject_person_id="person_b",
+                identity_assurance="inferred",
+            ),
+            max_chars=1200,
+        )
+        self.assertEqual(key_a, key_empty_scope_a)
+        self.assertEqual(key_a, key_upper_scope_b)
+
+        # Different groups remain strictly isolated
+        key_other_group = service._frozen_core_memory_key(
+            group_ctx("user_a", "大家好", group_id="group_other"),
+            max_chars=1200,
+        )
+        self.assertNotEqual(key_a, key_other_group)
+
+        # Private scope still isolates distinct users / subject bindings
+        priv_a = SessionContext(
+            session_id="qq:FriendMessage:user_a",
+            scope="private",
+            platform="qq",
+            user_id="user_a",
+            bot_id="bot_1",
+            persona_id="persona_1",
+            subject_person_id="person_a",
+            identity_assurance="verified",
+        )
+        priv_b = SessionContext(
+            session_id="qq:FriendMessage:user_a",
+            scope="private",
+            platform="qq",
+            user_id="user_b",
+            bot_id="bot_1",
+            persona_id="persona_1",
+            subject_person_id="person_b",
+            identity_assurance="inferred",
+        )
+        self.assertNotEqual(
+            service._frozen_core_memory_key(priv_a, max_chars=1200),
+            service._frozen_core_memory_key(priv_b, max_chars=1200),
+        )
+
+        # 2) Seed initial group salient memories and auto-distill initial group core memory (v1)
+        for idx, text in enumerate(("周三晚八点群里一起联机打副本。", "群内讨论技术问题默认先贴复现步骤。")):
+            rec = MemoryRecord(
+                id=f"grp-src-{idx}",
+                memory_type="fact",
+                subject=EntityRef(kind="group", id="group_main", name="主群"),
+                object=EntityRef.bot_self("bot_1"),
+                scope="group",
+                group_id="group_main",
+                session_id="qq:GroupMessage:group_main",
+                platform="qq",
+                visibility="group_public",
+                sayability="direct",
+                reality_level="real_user_fact",
+                lifecycle="stable_memory",
+                content=text,
+                confidence=0.95,
+                importance=0.9,
+                salience=0.9,
+                owner_bot_id="bot_1",
+                metadata={"owner_bot_id": "bot_1", "persona_id": "persona_1"},
+            )
+            await service.store.insert_memory(rec)
+        service.mark_core_distill_dirty("qq:GroupMessage:group_main", reason="summary")
+        distill_v1 = await service.auto_distill_core_memory(only_if_dirty=True)
+        self.assertEqual("distilled", distill_v1["code"])
+        self.assertGreaterEqual(distill_v1["created"], 1)
+
+        # Turn 1 (user_a) freezes v1 into the shared group snapshot
+        req_t1 = self.make_req(prompt="今晚还联机吗")
+        await service.inject_memories(
+            group_ctx("user_a", "今晚还联机吗", subject_person_id="person_a", identity_assurance="verified"),
+            req_t1,
+            event=SimpleNamespace(),
+        )
+        baseline_hash = _sha256(req_t1.system_prompt)
+        self.assertIn("<core_memory>", req_t1.system_prompt)
+        self.assertIn("周三晚八点群里一起联机打副本", req_t1.system_prompt)
+
+        # Mid-day daytime auto-distill update appends a new salient group memory (v2)
+        rec_new = MemoryRecord(
+            id="grp-src-daytime-v2",
+            memory_type="fact",
+            subject=EntityRef(kind="group", id="group_main", name="主群"),
+            object=EntityRef.bot_self("bot_1"),
+            scope="group",
+            group_id="group_main",
+            session_id="qq:GroupMessage:group_main",
+            platform="qq",
+            visibility="group_public",
+            sayability="direct",
+            reality_level="real_user_fact",
+            lifecycle="stable_memory",
+            content="周六下午两点群里组织线上观影会。",
+            confidence=0.96,
+            importance=0.92,
+            salience=0.95,
+            owner_bot_id="bot_1",
+            metadata={"owner_bot_id": "bot_1", "persona_id": "persona_1"},
+        )
+        await service.store.insert_memory(rec_new)
+        service.mark_core_distill_dirty("qq:GroupMessage:group_main", reason="summary")
+        distill_v2 = await service.auto_distill_core_memory(only_if_dirty=True)
+        self.assertEqual("distilled", distill_v2["code"])
+        self.assertGreaterEqual(distill_v2["updated"], 1)
+
+        # Alternating speakers (user_b, user_a, user_b, user_a, user_c) MUST produce 0 prefix oscillations
+        # while delivering the updated group core memory fact via Zone C <core_memory_delta>.
+        speaker_sequence = (
+            ("user_b", "person_b", "verified", "这周六有什么群活动？"),
+            ("user_a", "person_a", "verified", "我周六下午有空"),
+            ("user_b", "person_b", "inferred", "那我也一起参加观影"),
+            ("user_a", "person_a", "verified", "记得提前发房间链接"),
+            ("user_c", "", "", "新人报道，周末也有活动吗？"),
+        )
+        for speaker_id, spid, assurance, msg in speaker_sequence:
+            req = self.make_req(prompt=msg)
+            await service.inject_memories(
+                group_ctx(speaker_id, msg, subject_person_id=spid, identity_assurance=assurance),
+                req,
+                event=SimpleNamespace(),
+            )
+            self.assertEqual(
+                baseline_hash,
+                _sha256(req.system_prompt),
+                f"Group Layer 2 system_prompt oscillated for speaker={speaker_id}",
+            )
+            self.assertNotIn("周六下午两点群里组织线上观影会", req.system_prompt)
+            tail = "\n".join(getattr(p, "text", str(p)) for p in req.extra_user_content_parts)
+            self.assertIn("<core_memory_delta>", tail)
+            self.assertIn("周六下午两点群里组织线上观影会", tail)
+
+        # After window reset, updated v2 cleanly merges into static prefix and stays identical across speakers
+        service.mark_window_reset("qq:GroupMessage:group_main")
+        req_reset_a = self.make_req(prompt="新窗口确认周末安排")
+        await service.inject_memories(
+            group_ctx("user_a", "新窗口确认周末安排", subject_person_id="person_a"),
+            req_reset_a,
+            event=SimpleNamespace(),
+        )
+        req_reset_b = self.make_req(prompt="我也确认一下周末安排")
+        await service.inject_memories(
+            group_ctx("user_b", "我也确认一下周末安排", subject_person_id="person_b"),
+            req_reset_b,
+            event=SimpleNamespace(),
+        )
+        self.assertIn("周六下午两点群里组织线上观影会", req_reset_a.system_prompt)
+        self.assertEqual(_sha256(req_reset_a.system_prompt), _sha256(req_reset_b.system_prompt))
+
 
 if __name__ == "__main__":
     unittest.main()
