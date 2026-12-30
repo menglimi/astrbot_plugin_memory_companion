@@ -1764,10 +1764,10 @@ test("schema hygiene: zero stale vector_storage_precision keys, 100% real schema
     assert.ok(realSchema[modId] && realSchema[modId].items && realSchema[modId].items[fieldKey], `配置元数据引用了不存在的 schema 键: ${fullKey}`);
   }
 
-  // 核对前端 19 个性能调优参数键与 core/performance_tuning.py 严格一致
+  // 核对前端 21 个性能调优参数键与 core/performance_tuning.py 严格一致
   const pyPerfKeys = Array.from(perfPySource.matchAll(/PerformanceParamSpec\(\s*key="([^"]+)"/g), (m) => m[1]).sort();
-  assert.equal(pyPerfKeys.length, 19, "performance_tuning.py 应定义 19 个调优参数");
-  assert.deepEqual(Object.keys(PERFORMANCE_TUNING_PARAM_ALIASES).sort(), pyPerfKeys, "app.js 性能参数清单应与后端 19 项严格一致");
+  assert.equal(pyPerfKeys.length, 21, "performance_tuning.py 应定义 21 个调优参数");
+  assert.deepEqual(Object.keys(PERFORMANCE_TUNING_PARAM_ALIASES).sort(), pyPerfKeys, "app.js 性能参数清单应与后端 21 项严格一致");
 
   // 核对 people.html 以一致版本号在 people.js 之前加载 search-engine.js
   const pSearch = /src="\.\/search-engine\.js\?v=([^"]+)"/.exec(peopleHtmlSource);
@@ -2054,12 +2054,12 @@ test("config search IME safety, 90ms debounce, Escape isolation, mousemove guard
   assert.equal(escImmStopped, true);
 });
 
-test("19 performance tuning params jump directly to performance view and auto-expand #perfAdvancedDetails", async () => {
+test("21 performance tuning params jump directly to performance view and auto-expand #perfAdvancedDetails", async () => {
   const rt = loadAppConfigRuntime();
   const data = { schema: realSchema, values: {}, protected_keys: [], protected_modules: [] };
   const { catalog } = rt.exports.buildConfigSearchCatalog(data);
   const perfKeys = Object.keys(rt.exports.PERFORMANCE_TUNING_PARAM_ALIASES);
-  assert.equal(perfKeys.length, 19);
+  assert.equal(perfKeys.length, 21);
 
   for (const key of perfKeys) {
     const entry = catalog.find((it) => it.kind === "field" && it.key === key);

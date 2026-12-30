@@ -20,6 +20,12 @@ from .latency import (
     TIER_RECALL_LATENCY_BUDGET_MS,
 )
 from .models import clean_text
+from .sq8_quantizer import (
+    MAX_SQ8_COARSE_TOP_K,
+    MIN_SQ8_COARSE_TOP_K,
+    TIER_SQ8_COARSE_TOP_K,
+    normalize_sq8_mode,
+)
 
 
 VALID_PERFORMANCE_PROFILES = ("auto", "eco", "balanced", "turbo", "compat")
@@ -90,6 +96,7 @@ CROSS_MODULE_ZERO_SENTINELS: dict[str, Any] = {
     "memory_injection.hook_request_budget_seconds": 0.0,
     "retrieval_advanced.recall_latency_budget_ms": 0,
     "retrieval_advanced.embedding_background_concurrency": 0,
+    "retrieval_advanced.sq8_coarse_top_k": 0,
     "maintenance.wal_checkpoint_min_bytes": 0,
 }
 
@@ -690,6 +697,53 @@ PERFORMANCE_PARAMS: tuple[PerformanceParamSpec, ...] = (
         down_effect="关闭：彻底免除后台星图投影 CPU 占用，适合 1–2G 低配机或极少看星图的场景。",
         search_aliases=("星图后台预热", "星图后台自动预热", "background_prewarm_enabled", "prewarm"),
     ),
+    PerformanceParamSpec(
+        key="retrieval_advanced.sq8_quantization_mode",
+        module="retrieval_advanced",
+        field="sq8_quantization_mode",
+        group="retrieval",
+        group_label="向量与检索",
+        label="2 阶段 SQ8 量化加速",
+        value_type="enum",
+        unit="",
+        display_scale=1,
+        min_value=None,
+        max_value=None,
+        step=None,
+        options=(
+            ("off", "关闭（全量 float32 扫描）"),
+            ("auto", "自动（>=2000 向量启用 SQ8 粗筛 → float32 精确重排 · 推荐）"),
+            ("sq8_rerank", "强制启用（SQ8 粗筛 → float32 无损重排 · 省 ~4x 内存）"),
+        ),
+        hot_reload=True,
+        schema_default="auto",
+        summary="纯 NumPy 8-bit 标量量化作用于第一阶段高速粗筛，第二阶段立即执行精确 float32 余弦重排（零精度损失，省约 4 倍内存）。",
+        up_effect="选 auto / sq8_rerank：万条大库向量内存直降约 4 倍且最终排序零损。",
+        down_effect="选 off：始终全量精确浮点扫描。",
+        search_aliases=("SQ8", "标量量化", "sq8_rerank", "sq8_quantization_mode"),
+    ),
+    PerformanceParamSpec(
+        key="retrieval_advanced.sq8_coarse_top_k",
+        module="retrieval_advanced",
+        field="sq8_coarse_top_k",
+        group="retrieval",
+        group_label="向量与检索",
+        label="SQ8 粗筛候选宽度",
+        value_type="int",
+        unit="条",
+        display_scale=1,
+        min_value=MIN_SQ8_COARSE_TOP_K,
+        max_value=MAX_SQ8_COARSE_TOP_K,
+        step=16,
+        options=(),
+        hot_reload=True,
+        schema_default=0,
+        summary="第一阶段 SQ8 粗筛保留候选数（0 自动跟随档位：省资源 64 / 均衡 128 / 高性能 256）。",
+        up_effect="调大：第二阶段精确重排覆盖更宽长尾候选。",
+        down_effect="调小：更紧凑轻快。",
+        search_aliases=("SQ8粗筛", "sq8_coarse_top_k"),
+        zero_means_auto=True,
+    ),
 )
 
 PERFORMANCE_PARAM_BY_KEY: dict[str, PerformanceParamSpec] = {
@@ -993,6 +1047,8 @@ def resolve_tier_defaults(
             "performance.sqlite_synchronous": "NORMAL",
             "retrieval_advanced.vector_precision": "float16",
             "retrieval_advanced.vector_snapshot_cache_mb": 64,
+            "retrieval_advanced.sq8_quantization_mode": "sq8_rerank",
+            "retrieval_advanced.sq8_coarse_top_k": TIER_SQ8_COARSE_TOP_K["eco"],
             "retrieval_advanced.startup_vector_warmup_enabled": False,
             "retrieval_advanced.embedding_background_concurrency": 1,
             "memory_injection.hook_request_budget_seconds": TIER_MEMORY_HOOK_BUDGET_SECONDS["eco"],
@@ -1009,6 +1065,8 @@ def resolve_tier_defaults(
             "performance.sqlite_synchronous": "NORMAL",
             "retrieval_advanced.vector_precision": "float32",
             "retrieval_advanced.vector_snapshot_cache_mb": 512,
+            "retrieval_advanced.sq8_quantization_mode": "auto",
+            "retrieval_advanced.sq8_coarse_top_k": TIER_SQ8_COARSE_TOP_K["turbo"],
             "retrieval_advanced.startup_vector_warmup_enabled": True,
             "retrieval_advanced.embedding_background_concurrency": 4,
             "memory_injection.hook_request_budget_seconds": TIER_MEMORY_HOOK_BUDGET_SECONDS["turbo"],
@@ -1024,6 +1082,8 @@ def resolve_tier_defaults(
             "performance.sqlite_synchronous": "FULL",
             "retrieval_advanced.vector_precision": "float32",
             "retrieval_advanced.vector_snapshot_cache_mb": 128,
+            "retrieval_advanced.sq8_quantization_mode": "auto",
+            "retrieval_advanced.sq8_coarse_top_k": TIER_SQ8_COARSE_TOP_K["compat"],
             "retrieval_advanced.startup_vector_warmup_enabled": False,
             "retrieval_advanced.embedding_background_concurrency": 1,
             "memory_injection.hook_request_budget_seconds": TIER_MEMORY_HOOK_BUDGET_SECONDS["compat"],
@@ -1040,6 +1100,8 @@ def resolve_tier_defaults(
             "performance.sqlite_synchronous": "NORMAL",
             "retrieval_advanced.vector_precision": "float32",
             "retrieval_advanced.vector_snapshot_cache_mb": 256,
+            "retrieval_advanced.sq8_quantization_mode": "auto",
+            "retrieval_advanced.sq8_coarse_top_k": TIER_SQ8_COARSE_TOP_K["balanced"],
             "retrieval_advanced.startup_vector_warmup_enabled": True,
             "retrieval_advanced.embedding_background_concurrency": 2,
             "memory_injection.hook_request_budget_seconds": TIER_MEMORY_HOOK_BUDGET_SECONDS["balanced"],
@@ -1249,6 +1311,17 @@ class MemoryPerformancePlan:
         return val if val in {"float32", "float16"} else "float32"
 
     @property
+    def sq8_quantization_mode(self) -> str:
+        return normalize_sq8_mode(self.effective_values.get("retrieval_advanced.sq8_quantization_mode"), default="auto")
+
+    @property
+    def sq8_coarse_top_k(self) -> int:
+        val = int(self.effective_values.get("retrieval_advanced.sq8_coarse_top_k") or 0)
+        if val >= MIN_SQ8_COARSE_TOP_K:
+            return min(MAX_SQ8_COARSE_TOP_K, val)
+        return int(TIER_SQ8_COARSE_TOP_K.get(self.effective_tier, 128))
+
+    @property
     def vector_snapshot_cache_mb(self) -> int:
         return int(self.effective_values["retrieval_advanced.vector_snapshot_cache_mb"])
 
@@ -1361,6 +1434,10 @@ class MemoryPerformancePlan:
             "tiers": [spec.to_dict() for spec in PERFORMANCE_TIER_SPECS],
             "groups": list(PERFORMANCE_GROUPS),
             "params": params_payload,
+            "sq8_tuning": {
+                "mode": self.sq8_quantization_mode,
+                "coarse_top_k": self.sq8_coarse_top_k,
+            },
             "orthogonal_notice": "功能预设（轻量 / 标准 / 陪伴）管「记多少、用哪些能力」，性能档位管「跑多快、占多少内存硬盘」，两者互不冲突。",
         }
         if db_summary is not None:
