@@ -452,6 +452,970 @@ class PureNumpySq8TwoStageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("retrieval", param_keys["retrieval_advanced.sq8_coarse_top_k"])
         self.assertEqual(len(PERFORMANCE_PARAMS), len(payload["params"]))
 
+    async def test_global_multiblock_sq8_caps_coarse_pool_and_supports_prewarm_and_python_fallback(self) -> None:
+        """Multi-block corpus runs ONE global coarse pool (not coarse_k * blocks), supports fast matrix reload, mode switch, and pure-Python fallback."""
+        from astrbot_plugin_memory_companion.core import vector_search as vs_mod
+        from astrbot_plugin_memory_companion.core.models import EntityRef, memory_embedding_text_hash
+        from astrbot_plugin_memory_companion.core.sq8_quantizer import search_blocks_top_k_sq8
+
+        rng = np.random.default_rng(20261230)
+        n_total, dim = 2400, 128
+        mat = rng.normal(size=(n_total, dim)).astype(np.float32)
+        mat /= np.linalg.norm(mat, axis=1, keepdims=True)
+        target_idx = 2111
+        query = mat[target_idx].tolist()
+
+        # 1) Direct global 2-stage across 10 x 240-row blocks with coarse_k=64:
+        #    MUST rerank ONLY 64 global candidates (NOT 10 * 64 = 640!).
+        blocks: list[VectorBlock] = []
+        for b in range(10):
+            s, e = b * 240, (b + 1) * 240
+            part_refs = tuple(
+                VectorRef(memory_id=f"gb_{i}", text_hash="h", updated_at="2026-12-30T00:00:00+00:00")
+                for i in range(s, e)
+            )
+            blocks.append(VectorBlock.from_array(part_refs, mat[s:e], dtype="<f4"))
+
+        begin_sq8_search_context("sq8_rerank", 64)
+        try:
+            hits = search_blocks_top_k_sq8(blocks, query, top_k=5, threshold=-1.0)
+        finally:
+            st = end_sq8_search_context()
+        self.assertIsNotNone(hits)
+        self.assertEqual(f"gb_{target_idx}", hits[0][1].memory_id)
+        self.assertAlmostEqual(1.0, hits[0][0], places=5)
+        self.assertEqual(n_total, st["total_vectors"])
+        self.assertEqual(64, st["coarse_candidates"])
+        self.assertEqual(64, st["exact_reranked"])
+
+        # 2) Pure-Python fallback (numpy unavailable) matches exact cosine on owned & view blocks.
+        view_indices = list(range(10, 230, 3))
+        view_blk = VectorBlock.from_view(tuple(blocks[0].refs[i] for i in view_indices), blocks[0], view_indices)
+        np_scores_owned = vs_mod.block_scores(blocks[0], query)
+        np_scores_view = vs_mod.block_scores(view_blk, query)
+        with patch.object(vs_mod, "_numpy", return_value=None):
+            py_scores_owned = vs_mod.block_scores(blocks[0], query)
+            py_scores_view = vs_mod.block_scores(view_blk, query)
+        self.assertEqual(len(np_scores_owned), len(py_scores_owned))
+        self.assertLess(max(abs(a - b) for a, b in zip(np_scores_owned, py_scores_owned)), 1e-5)
+        self.assertLess(max(abs(a - b) for a, b in zip(np_scores_view, py_scores_view)), 1e-5)
+
+        # 3) Store prewarm in sq8_rerank mode compacts corpus RAM, reloads exact matrix via fast loader,
+        #    and switching to sq8_mode='off' rebuilds exact dense vectors cleanly without stale SQ8 approximation.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MemoryStore(Path(tmp) / "global_sq8_store.db")
+            store.initialize()
+            try:
+                sub_n = 300
+                sub_dim = 64
+                sub_mat = rng.normal(size=(sub_n, sub_dim)).astype(np.float32)
+                sub_mat /= np.linalg.norm(sub_mat, axis=1, keepdims=True)
+                sub_query = sub_mat[250].tolist()
+                with store._lock, store._conn:
+                    for i in range(sub_n):
+                        rec = MemoryRecord(
+                            id=f"gs_{i:04d}",
+                            scope="private",
+                            session_id="qq:FriendMessage:u1",
+                            platform="qq",
+                            owner_bot_id="b1",
+                            subject=EntityRef(kind="user", id="u1"),
+                            object=EntityRef.bot_self("b1"),
+                            visibility="private_pair",
+                            lifecycle="stable_memory",
+                            memory_type="conversation_summary",
+                            content=f"Global SQ8 integration record {i}",
+                            metadata={"persona_id": "p1"},
+                        )
+                        store._insert_memory_sync(rec, _commit=False)
+                        store._conn.execute(
+                            "INSERT INTO memory_embeddings(memory_id,provider_id,text_hash,dimension,vector,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                            (rec.id, "emb_g", memory_embedding_text_hash(rec), sub_dim, sub_mat[i].tobytes(), rec.created_at, rec.created_at),
+                        )
+
+                hw_local = HostHardwareInfo(
+                    host_memory_mb=8192,
+                    cgroup_memory_mb=None,
+                    effective_memory_mb=8192,
+                    memory_source="test",
+                    cpu_count=4,
+                    is_32bit=False,
+                    recommended_tier="balanced",
+                    recommendation_reason="test",
+                )
+                store._performance_plan = resolve_performance_plan(
+                    {"performance": {"profile": "eco"}, "retrieval_advanced": {"sq8_quantization_mode": "sq8_rerank", "sq8_coarse_top_k": 48}},
+                    hardware=hw_local,
+                )
+                pw = await store.prewarm_vector_corpus(provider_id="emb_g", dimension=sub_dim, batch_size=60)
+                self.assertTrue(pw["warmed"])
+                corpus = next(iter(store._vector_corpus_cache.values()))
+                self.assertTrue(all(b._sq8_index is not None and b._matrix is None for b in corpus.vector_blocks))
+
+                rev = await store.memory_revision()
+                auth_key = ("private", "qq:FriendMessage:u1", "b1")
+                mems, scores, diag = await store.search_memory_embeddings(
+                    provider_id="emb_g",
+                    query=sub_query,
+                    expected_revision=rev,
+                    authorization_key=auth_key,
+                    eligible=lambda _m: True,
+                    include_pending=False,
+                    top_k=5,
+                    threshold=-1.0,
+                    batch_size=60,
+                    max_text_chars=1200,
+                    selection_time=time.time(),
+                    sq8_mode="sq8_rerank",
+                    sq8_coarse_top_k=48,
+                )
+                self.assertEqual("gs_0250", mems[0].id)
+                self.assertAlmostEqual(1.0, scores["gs_0250"], places=5)
+                self.assertTrue(diag["sq8"]["active"])
+                self.assertEqual(48, diag["sq8"]["coarse_candidates"])
+                self.assertEqual(48, diag["sq8"]["exact_reranked"])
+
+                # Switching sq8_mode='off' after sq8_rerank compaction MUST NOT use dequantized SQ8 approximations
+                mems_off, scores_off, diag_off = await store.search_memory_embeddings(
+                    provider_id="emb_g",
+                    query=sub_query,
+                    expected_revision=rev,
+                    authorization_key=auth_key,
+                    eligible=lambda _m: True,
+                    include_pending=False,
+                    top_k=5,
+                    threshold=-1.0,
+                    batch_size=60,
+                    max_text_chars=1200,
+                    selection_time=time.time(),
+                    sq8_mode="off",
+                )
+                self.assertEqual("gs_0250", mems_off[0].id)
+                self.assertAlmostEqual(1.0, scores_off["gs_0250"], places=5)
+                self.assertFalse(diag_off["sq8"]["active"])
+            finally:
+                store.close()
+
+    async def test_compacted_sq8_incremental_delete_preserves_codes_and_isolates_dense_mode(self) -> None:
+        """Deleting a row from a compacted SQ8 corpus slices codes directly without dequantization and never pollutes dense mode."""
+        from astrbot_plugin_memory_companion.core.models import EntityRef, memory_embedding_text_hash
+
+        rng = np.random.default_rng(20261231)
+        n_total, dim = 90, 64
+        mat = rng.normal(size=(n_total, dim)).astype(np.float32)
+        mat /= np.linalg.norm(mat, axis=1, keepdims=True)
+        # Construct query with a non-1.0 exact dot product against target row 10 so SQ8 approx != exact float32.
+        q_raw = 0.72 * mat[10] + 0.69 * mat[11]
+        q_unit = q_raw / np.linalg.norm(q_raw)
+        exact_target_score = float(np.dot(mat[10], q_unit))
+        query = q_unit.tolist()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MemoryStore(Path(tmp) / "sq8_inc_delete.db")
+            store.initialize()
+            try:
+                with store._lock, store._conn:
+                    for i in range(n_total):
+                        rec = MemoryRecord(
+                            id=f"inc_{i:03d}",
+                            scope="private",
+                            session_id="qq:FriendMessage:u1",
+                            platform="qq",
+                            owner_bot_id="b1",
+                            subject=EntityRef(kind="user", id="u1"),
+                            object=EntityRef.bot_self("b1"),
+                            visibility="private_pair",
+                            lifecycle="stable_memory",
+                            memory_type="conversation_summary",
+                            content=f"Incremental SQ8 slice record {i}",
+                            metadata={"persona_id": "p1"},
+                        )
+                        store._insert_memory_sync(rec, _commit=False)
+                        store._conn.execute(
+                            "INSERT INTO memory_embeddings(memory_id,provider_id,text_hash,dimension,vector,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                            (rec.id, "emb_inc", memory_embedding_text_hash(rec), dim, mat[i].tobytes(), rec.created_at, rec.created_at),
+                        )
+
+                hw_local = HostHardwareInfo(8192, None, 8192, "test", 4, False, "balanced", "test")
+                store._performance_plan = resolve_performance_plan(
+                    {"performance": {"profile": "eco"}, "retrieval_advanced": {"sq8_quantization_mode": "sq8_rerank", "sq8_coarse_top_k": 32}},
+                    hardware=hw_local,
+                )
+                pw = await store.prewarm_vector_corpus(provider_id="emb_inc", dimension=dim, batch_size=30)
+                self.assertTrue(pw["warmed"])
+                sq8_corpus_before = next(iter(store._vector_corpus_cache.values()))
+                self.assertEqual("sq8", sq8_corpus_before.corpus_key[-1])
+                self.assertEqual(
+                    sum(b.owned_bytes for b in sq8_corpus_before.vector_blocks),
+                    sq8_corpus_before.vector_bytes,
+                )
+                orig_blk0 = sq8_corpus_before.vector_blocks[0]
+                self.assertIsNotNone(orig_blk0._sq8_index)
+                self.assertIsNone(orig_blk0._matrix)
+                orig_row10_codes = orig_blk0._sq8_index._codes[10].copy()
+
+                # Delete inc_000 in block 0 to trigger _remove_ids_from_corpus via warm delta sync.
+                await store.delete_memory("inc_000")
+                rev = await store.memory_revision()
+                auth_key = ("private", "qq:FriendMessage:u1", "b1")
+                mems, scores, diag = await store.search_memory_embeddings(
+                    provider_id="emb_inc",
+                    query=query,
+                    expected_revision=rev,
+                    authorization_key=auth_key,
+                    eligible=lambda _m: True,
+                    include_pending=False,
+                    top_k=5,
+                    threshold=-1.0,
+                    batch_size=30,
+                    max_text_chars=1200,
+                    selection_time=time.time(),
+                    sq8_mode="sq8_rerank",
+                    sq8_coarse_top_k=32,
+                )
+                self.assertTrue(diag["embedding_corpus_hit"])
+                self.assertGreaterEqual(diag["embedding_corpus_delta_rows"], 1)
+                self.assertNotIn("inc_000", {m.id for m in mems})
+                self.assertAlmostEqual(exact_target_score, scores["inc_010"], places=5)
+
+                sq8_corpus_after = store._vector_corpus_cache[sq8_corpus_before.corpus_key]
+                sliced_blk0 = sq8_corpus_after.vector_blocks[0]
+                self.assertIsNotNone(sliced_blk0._sq8_index)
+                self.assertIsNone(sliced_blk0._matrix)
+                self.assertEqual(b"", sliced_blk0._values)
+                # Row 10 shifted to index 9 after deleting index 0; codes MUST be byte-identical (no refit!).
+                self.assertTrue(np.array_equal(orig_row10_codes, sliced_blk0._sq8_index._codes[9]))
+                self.assertEqual(
+                    sum(b.owned_bytes for b in sq8_corpus_after.vector_blocks),
+                    sq8_corpus_after.vector_bytes,
+                )
+
+                # Switching to sq8_mode="off" must use isolated dense storage and return exact float32 scores + cache hit.
+                mems_off1, scores_off1, diag_off1 = await store.search_memory_embeddings(
+                    provider_id="emb_inc",
+                    query=query,
+                    expected_revision=rev,
+                    authorization_key=auth_key,
+                    eligible=lambda _m: True,
+                    include_pending=False,
+                    top_k=5,
+                    threshold=-1.0,
+                    batch_size=30,
+                    max_text_chars=1200,
+                    selection_time=time.time(),
+                    sq8_mode="off",
+                )
+                self.assertAlmostEqual(exact_target_score, scores_off1["inc_010"], places=5)
+                self.assertFalse(diag_off1["sq8"]["active"])
+                mems_off2, scores_off2, diag_off2 = await store.search_memory_embeddings(
+                    provider_id="emb_inc",
+                    query=query,
+                    expected_revision=rev,
+                    authorization_key=auth_key,
+                    eligible=lambda _m: True,
+                    include_pending=False,
+                    top_k=5,
+                    threshold=-1.0,
+                    batch_size=30,
+                    max_text_chars=1200,
+                    selection_time=time.time(),
+                    sq8_mode="off",
+                )
+                self.assertTrue(diag_off2["embedding_cache_hit"])
+                self.assertAlmostEqual(exact_target_score, scores_off2["inc_010"], places=5)
+            finally:
+                store.close()
+
+    async def test_compacted_sq8_single_row_subset_and_mode_switch_preserve_exact_scores_and_cache_hit(self) -> None:
+        """A 1-row authorized subset over compacted SQ8 blocks and an auto-mode switch both score exactly and hit cache."""
+        from astrbot_plugin_memory_companion.core.models import EntityRef, memory_embedding_text_hash
+
+        rng = np.random.default_rng(20270101)
+        n_total, dim = 60, 64
+        mat = rng.normal(size=(n_total, dim)).astype(np.float32)
+        mat /= np.linalg.norm(mat, axis=1, keepdims=True)
+        # Skew vector 0 with a large outlier in dim 0 to amplify SQ8 dequantization error if dequantized.
+        mat[0] = rng.normal(size=(dim,)).astype(np.float32) * 0.1
+        mat[0, 0] = 3.0
+        mat[0] /= np.linalg.norm(mat[0])
+        q_raw = 0.65 * mat[0] + 0.76 * mat[1]
+        q_unit = q_raw / np.linalg.norm(q_raw)
+        exact_single_score = float(np.dot(mat[0], q_unit))
+        exact_bulk_score = float(np.dot(mat[1], q_unit))
+        query = q_unit.tolist()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MemoryStore(Path(tmp) / "sq8_single_subset.db")
+            store.initialize()
+            try:
+                with store._lock, store._conn:
+                    for i in range(n_total):
+                        owner = "u_single" if i == 0 else "u_bulk"
+                        rec = MemoryRecord(
+                            id=f"sub_{i:03d}",
+                            scope="private",
+                            session_id=f"qq:FriendMessage:{owner}",
+                            platform="qq",
+                            owner_bot_id="b1",
+                            subject=EntityRef(kind="user", id=owner),
+                            object=EntityRef.bot_self("b1"),
+                            visibility="private_pair",
+                            lifecycle="stable_memory",
+                            memory_type="conversation_summary",
+                            content=f"Subset record {i}",
+                            metadata={"persona_id": "p1", "user_id": owner},
+                        )
+                        store._insert_memory_sync(rec, _commit=False)
+                        store._conn.execute(
+                            "INSERT INTO memory_embeddings(memory_id,provider_id,text_hash,dimension,vector,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                            (rec.id, "emb_sub", memory_embedding_text_hash(rec), dim, mat[i].tobytes(), rec.created_at, rec.created_at),
+                        )
+
+                hw_local = HostHardwareInfo(8192, None, 8192, "test", 4, False, "balanced", "test")
+                store._performance_plan = resolve_performance_plan(
+                    {"performance": {"profile": "eco"}, "retrieval_advanced": {"sq8_quantization_mode": "sq8_rerank", "sq8_coarse_top_k": 32}},
+                    hardware=hw_local,
+                )
+                await store.prewarm_vector_corpus(provider_id="emb_sub", dimension=dim, batch_size=30)
+                rev = await store.memory_revision()
+
+                # 1) Single authorized row under sq8_rerank: exact float32 score (not SQ8 dequant), sq8.active=False, 2nd call cache hits!
+                single_auth = ("private", "qq:FriendMessage:u_single", "b1")
+                m1, s1, d1 = await store.search_memory_embeddings(
+                    provider_id="emb_sub",
+                    query=query,
+                    expected_revision=rev,
+                    authorization_key=single_auth,
+                    eligible=lambda m: m.id == "sub_000",
+                    include_pending=False,
+                    top_k=5,
+                    threshold=-1.0,
+                    batch_size=30,
+                    max_text_chars=1200,
+                    selection_time=time.time(),
+                    sq8_mode="sq8_rerank",
+                )
+                self.assertEqual(["sub_000"], [m.id for m in m1])
+                self.assertAlmostEqual(exact_single_score, s1["sub_000"], places=5)
+                self.assertFalse(d1["sq8"]["active"])
+
+                m2, s2, d2 = await store.search_memory_embeddings(
+                    provider_id="emb_sub",
+                    query=query,
+                    expected_revision=rev,
+                    authorization_key=single_auth,
+                    eligible=lambda m: m.id == "sub_000",
+                    include_pending=False,
+                    top_k=5,
+                    threshold=-1.0,
+                    batch_size=30,
+                    max_text_chars=1200,
+                    selection_time=time.time(),
+                    sq8_mode="sq8_rerank",
+                )
+                self.assertTrue(d2["embedding_cache_hit"])
+                self.assertAlmostEqual(exact_single_score, s2["sub_000"], places=5)
+                self.assertFalse(d2["sq8"]["active"])
+
+                # 2) Switching to sq8_mode="auto" (< 2000 rows) after sq8_rerank prewarm gets exact float32 + cache hit!
+                bulk_auth = ("private", "qq:FriendMessage:u_bulk", "b1")
+                ma1, sa1, da1 = await store.search_memory_embeddings(
+                    provider_id="emb_sub",
+                    query=query,
+                    expected_revision=rev,
+                    authorization_key=bulk_auth,
+                    eligible=lambda m: m.id != "sub_000",
+                    include_pending=False,
+                    top_k=5,
+                    threshold=-1.0,
+                    batch_size=30,
+                    max_text_chars=1200,
+                    selection_time=time.time(),
+                    sq8_mode="auto",
+                )
+                self.assertAlmostEqual(exact_bulk_score, sa1["sub_001"], places=5)
+                self.assertFalse(da1["sq8"]["active"])
+
+                ma2, sa2, da2 = await store.search_memory_embeddings(
+                    provider_id="emb_sub",
+                    query=query,
+                    expected_revision=rev,
+                    authorization_key=bulk_auth,
+                    eligible=lambda m: m.id != "sub_000",
+                    include_pending=False,
+                    top_k=5,
+                    threshold=-1.0,
+                    batch_size=30,
+                    max_text_chars=1200,
+                    selection_time=time.time(),
+                    sq8_mode="auto",
+                )
+                self.assertTrue(da2["embedding_cache_hit"])
+                self.assertAlmostEqual(exact_bulk_score, sa2["sub_001"], places=5)
+            finally:
+                store.close()
+
+    async def test_concurrent_dense_and_sq8_rerank_searches_stay_isolated_and_exact(self) -> None:
+        """Concurrent threads mixing dense ('off') and compacted ('sq8_rerank') queries never race or corrupt blocks."""
+        from astrbot_plugin_memory_companion.core.models import EntityRef, memory_embedding_text_hash
+
+        rng = np.random.default_rng(20270102)
+        n_total, dim = 120, 64
+        mat = rng.normal(size=(n_total, dim)).astype(np.float32)
+        mat /= np.linalg.norm(mat, axis=1, keepdims=True)
+        q_raw = 0.70 * mat[42] + 0.71 * mat[43]
+        q_unit = q_raw / np.linalg.norm(q_raw)
+        exact_score = float(np.dot(mat[42], q_unit))
+        query = q_unit.tolist()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MemoryStore(Path(tmp) / "sq8_concurrent.db")
+            store.initialize()
+            try:
+                with store._lock, store._conn:
+                    for i in range(n_total):
+                        rec = MemoryRecord(
+                            id=f"conc_{i:03d}",
+                            scope="private",
+                            session_id="qq:FriendMessage:u1",
+                            platform="qq",
+                            owner_bot_id="b1",
+                            subject=EntityRef(kind="user", id="u1"),
+                            object=EntityRef.bot_self("b1"),
+                            visibility="private_pair",
+                            lifecycle="stable_memory",
+                            memory_type="conversation_summary",
+                            content=f"Concurrent record {i}",
+                            metadata={"persona_id": "p1"},
+                        )
+                        store._insert_memory_sync(rec, _commit=False)
+                        store._conn.execute(
+                            "INSERT INTO memory_embeddings(memory_id,provider_id,text_hash,dimension,vector,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                            (rec.id, "emb_conc", memory_embedding_text_hash(rec), dim, mat[i].tobytes(), rec.created_at, rec.created_at),
+                        )
+
+                rev = await store.memory_revision()
+                auth_key = ("private", "qq:FriendMessage:u1", "b1")
+                barrier = threading.Barrier(6)
+                errors: list[Exception] = []
+
+                def _worker(mode: str) -> None:
+                    try:
+                        barrier.wait(timeout=5.0)
+                        for _ in range(10):
+                            cancel = threading.Event()
+                            begin_sq8_search_context(
+                                mode,
+                                32,
+                                exact_loader=lambda ids, d: store.load_memory_embedding_matrix_sync("emb_conc", ids, d),
+                                compact_dense=(mode == "sq8_rerank"),
+                            )
+                            try:
+                                mems, scores, _diag = search_embeddings_sync(
+                                    store,
+                                    provider_id="emb_conc",
+                                    query=query,
+                                    expected_revision=rev,
+                                    authorization_key=auth_key,
+                                    eligible=lambda _m: True,
+                                    include_pending=False,
+                                    top_k=5,
+                                    threshold=-1.0,
+                                    batch_size=30,
+                                    max_text_chars=1200,
+                                    selection_time=time.time(),
+                                    cancelled=cancel,
+                                )
+                            finally:
+                                end_sq8_search_context()
+                            if "conc_042" not in scores or abs(scores["conc_042"] - exact_score) > 1e-4:
+                                raise AssertionError(f"mode={mode} score mismatch: {scores.get('conc_042')} vs {exact_score}")
+                    except Exception as exc:
+                        errors.append(exc)
+
+                threads = [
+                    threading.Thread(target=_worker, args=("off" if i % 2 == 0 else "sq8_rerank",))
+                    for i in range(6)
+                ]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=30.0)
+                self.assertEqual([], errors)
+
+                for c_key, corpus in store._vector_corpus_cache.items():
+                    self.assertEqual(sum(b.owned_bytes for b in corpus.vector_blocks), corpus.vector_bytes)
+                    if len(c_key) >= 6 and c_key[-1] == "sq8":
+                        self.assertTrue(all(b._sq8_index is not None and b._matrix is None and b._values == b"" for b in corpus.vector_blocks))
+                    else:
+                        self.assertTrue(all(b._matrix is not None or bool(b._values) for b in corpus.vector_blocks))
+            finally:
+                store.close()
+
+    async def test_fast_matrix_loader_handles_extreme_float64_blobs_without_warnings(self) -> None:
+        """Full-range extreme magnitudes (1e-50..1e50, float64 & float32) score exact 1.0 with zero RuntimeWarnings."""
+        import warnings
+        from astrbot_plugin_memory_companion.core.models import EntityRef, memory_embedding_text_hash
+
+        dim = 32
+        rng = np.random.default_rng(20270104)
+        # Orthonormal basis rows so each extreme-magnitude vector has a unique direction (dot=0 with all others).
+        q_mat, _ = np.linalg.qr(rng.normal(size=(dim, 8)))
+        directions = [q_mat[:, idx].astype(np.float64) for idx in range(8)]
+        specs = (
+            ("f64_1e-50", directions[0] * 1e-50, "<f8", directions[0]),
+            ("f64_1e-25", directions[1] * 1e-25, "<f8", directions[1]),
+            ("f64_1e-15", directions[2] * 1e-15, "<f8", directions[2]),
+            ("f64_1e25", directions[3] * 1e25, "<f8", directions[3]),
+            ("f64_1e50", directions[4] * 1e50, "<f8", directions[4]),
+            ("f4_1e-25", directions[5] * 1e-25, "<f4", directions[5]),
+            ("f4_1e-15", directions[6] * 1e-15, "<f4", directions[6]),
+            ("f4_1e25", directions[7] * 1e25, "<f4", directions[7]),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MemoryStore(Path(tmp) / "sq8_extreme_range.db")
+            store.initialize()
+            try:
+                with store._lock, store._conn:
+                    for mid, vec_arr, blob_dtype, _unit_dir in specs:
+                        rec = MemoryRecord(
+                            id=mid,
+                            scope="private",
+                            session_id="qq:FriendMessage:u1",
+                            platform="qq",
+                            owner_bot_id="b1",
+                            subject=EntityRef(kind="user", id="u1"),
+                            object=EntityRef.bot_self("b1"),
+                            visibility="private_pair",
+                            lifecycle="stable_memory",
+                            memory_type="conversation_summary",
+                            content=f"Extreme magnitude record {mid}",
+                            metadata={"persona_id": "p1"},
+                        )
+                        store._insert_memory_sync(rec, _commit=False)
+                        store._conn.execute(
+                            "INSERT INTO memory_embeddings(memory_id,provider_id,text_hash,dimension,vector,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                            (rec.id, "emb_ext", memory_embedding_text_hash(rec), dim, vec_arr.astype(blob_dtype).tobytes(), rec.created_at, rec.created_at),
+                        )
+
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    all_ids = [s[0] for s in specs]
+                    loaded = store.load_memory_embedding_matrix_sync("emb_ext", all_ids, dim)
+                    self.assertIsNotNone(loaded)
+                    self.assertEqual((len(specs), dim), loaded.shape)
+                    self.assertTrue(np.isfinite(loaded).all())
+                    self.assertTrue(np.all(np.max(np.abs(loaded), axis=1) > 0.0))
+
+                    rev = await store.memory_revision()
+                    auth_key = ("private", "qq:FriendMessage:u1", "b1")
+                    for mid, _vec_arr, _blob_dtype, unit_dir in specs:
+                        q_vec = unit_dir.astype(np.float32).tolist()
+                        mems, scores, _diag = await store.search_memory_embeddings(
+                            provider_id="emb_ext",
+                            query=q_vec,
+                            expected_revision=rev,
+                            authorization_key=auth_key,
+                            eligible=lambda _m: True,
+                            include_pending=False,
+                            top_k=3,
+                            threshold=-1.0,
+                            batch_size=16,
+                            max_text_chars=1200,
+                            selection_time=time.time(),
+                            sq8_mode="sq8_rerank",
+                        )
+                        self.assertEqual(mid, mems[0].id, f"Top-1 mismatch for {mid}: got {[m.id for m in mems]}")
+                        self.assertAlmostEqual(1.0, scores[mid], places=5, msg=f"Score collapse for {mid}: {scores}")
+                runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+                self.assertEqual([], runtime_warnings)
+            finally:
+                store.close()
+
+    async def test_sq8_rerank_evt_probe_pool_uses_five_tuple_scope_key(self) -> None:
+        """Under sq8_rerank, ensure_evt_probe_pool stores under the 5-tuple base_key expected by RetrievalEngine."""
+        from astrbot_plugin_memory_companion.core.evt_probe_pool import get_cached_evt_probe_pool
+        from astrbot_plugin_memory_companion.core.models import EntityRef, memory_embedding_text_hash
+
+        rng = np.random.default_rng(20270105)
+        n_total, dim = 48, 32
+        mat = rng.normal(size=(n_total, dim)).astype(np.float32)
+        mat /= np.linalg.norm(mat, axis=1, keepdims=True)
+        query = mat[7].tolist()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MemoryStore(Path(tmp) / "sq8_evt_key.db")
+            store.initialize()
+            try:
+                with store._lock, store._conn:
+                    for i in range(n_total):
+                        rec = MemoryRecord(
+                            id=f"evt_{i:03d}",
+                            scope="private",
+                            session_id="qq:FriendMessage:u1",
+                            platform="qq",
+                            owner_bot_id="b1",
+                            subject=EntityRef(kind="user", id="u1"),
+                            object=EntityRef.bot_self("b1"),
+                            visibility="private_pair",
+                            lifecycle="stable_memory",
+                            memory_type="conversation_summary",
+                            content=f"EVT probe pool record {i}",
+                            metadata={"persona_id": "p1"},
+                        )
+                        store._insert_memory_sync(rec, _commit=False)
+                        store._conn.execute(
+                            "INSERT INTO memory_embeddings(memory_id,provider_id,text_hash,dimension,vector,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                            (rec.id, "emb_evt", memory_embedding_text_hash(rec), dim, mat[i].tobytes(), rec.created_at, rec.created_at),
+                        )
+
+                rev = await store.memory_revision()
+                auth_key = ("private", "qq:FriendMessage:u1", "b1")
+                base_key = ("emb_evt", dim, False, 1200, auth_key)
+
+                # Cold build path
+                _m1, _s1, d1 = await store.search_memory_embeddings(
+                    provider_id="emb_evt",
+                    query=query,
+                    expected_revision=rev,
+                    authorization_key=auth_key,
+                    eligible=lambda _m: True,
+                    include_pending=False,
+                    top_k=5,
+                    threshold=-1.0,
+                    batch_size=32,
+                    max_text_chars=1200,
+                    selection_time=time.time(),
+                    sq8_mode="sq8_rerank",
+                )
+                self.assertGreater(d1["evt_probe_count"], 0)
+                pool_cold = get_cached_evt_probe_pool(store, scope_key=base_key, vector_revision=rev)
+                self.assertIsNotNone(pool_cold)
+                self.assertEqual(d1["evt_probe_count"], len(pool_cold.memory_ids))
+
+                # Hot snapshot cache hit path
+                _m2, _s2, d2 = await store.search_memory_embeddings(
+                    provider_id="emb_evt",
+                    query=query,
+                    expected_revision=rev,
+                    authorization_key=auth_key,
+                    eligible=lambda _m: True,
+                    include_pending=False,
+                    top_k=5,
+                    threshold=-1.0,
+                    batch_size=32,
+                    max_text_chars=1200,
+                    selection_time=time.time(),
+                    sq8_mode="sq8_rerank",
+                )
+                self.assertTrue(d2["embedding_cache_hit"])
+                pool_hot = get_cached_evt_probe_pool(store, scope_key=base_key, vector_revision=rev)
+                self.assertIsNotNone(pool_hot)
+                self.assertEqual(d2["evt_probe_count"], len(pool_hot.memory_ids))
+
+                # End-to-end RetrievalEngine._embedding_candidate_memories lookup must populate probe_pool
+                class _StaticProvider:
+                    async def get_embedding(self, _text: str) -> list[float]:
+                        return list(query)
+
+                engine = RetrievalEngine(
+                    store,
+                    VisibilityPolicy(),
+                    retrieval_mode="basic",
+                    embedding_enabled=True,
+                    embedding_provider=_StaticProvider(),
+                    embedding_provider_id="emb_evt",
+                    sq8_quantization_mode="sq8_rerank",
+                    sq8_coarse_top_k=32,
+                )
+                ctx = SessionContext(
+                    scope="private",
+                    platform="qq",
+                    session_id="qq:FriendMessage:u1",
+                    user_id="u1",
+                    bot_id="b1",
+                    persona_id="p1",
+                )
+                evt_ctx: dict[str, object] = {}
+                await engine._embedding_candidate_memories("EVT probe", ctx, include_pending=False, evt_context_out=evt_ctx)
+                self.assertIsNotNone(evt_ctx.get("probe_pool"))
+                self.assertGreater(len(evt_ctx["probe_pool"].memory_ids), 0)
+            finally:
+                store.close()
+
+    async def test_stale_and_dense_five_tuple_snapshots_do_not_hijack_sq8_key_or_compact_dense(self) -> None:
+        """Stale 5-tuple entries never hijack SQ8 publish key, and corpus-less dense 5-tuple snapshots are never compacted."""
+        from astrbot_plugin_memory_companion.core.models import EntityRef, memory_embedding_text_hash
+
+        rng = np.random.default_rng(20270106)
+        n_total, dim = 40, 32
+        mat = rng.normal(size=(n_total, dim)).astype(np.float32)
+        mat /= np.linalg.norm(mat, axis=1, keepdims=True)
+        query = mat[3].tolist()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MemoryStore(Path(tmp) / "sq8_five_tuple_guard.db")
+            store.initialize()
+            try:
+                with store._lock, store._conn:
+                    for i in range(n_total):
+                        rec = MemoryRecord(
+                            id=f"ft_{i:03d}",
+                            scope="private",
+                            session_id="qq:FriendMessage:u1",
+                            platform="qq",
+                            owner_bot_id="b1",
+                            subject=EntityRef(kind="user", id="u1"),
+                            object=EntityRef.bot_self("b1"),
+                            visibility="private_pair",
+                            lifecycle="stable_memory",
+                            memory_type="conversation_summary",
+                            content=f"Five tuple isolation record {i}",
+                            metadata={"persona_id": "p1"},
+                        )
+                        store._insert_memory_sync(rec, _commit=False)
+                        store._conn.execute(
+                            "INSERT INTO memory_embeddings(memory_id,provider_id,text_hash,dimension,vector,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                            (rec.id, "emb_ft", memory_embedding_text_hash(rec), dim, mat[i].tobytes(), rec.created_at, rec.created_at),
+                        )
+
+                hw_local = HostHardwareInfo(8192, None, 8192, "test", 4, False, "balanced", "test")
+                store._performance_plan = resolve_performance_plan(
+                    {"performance": {"profile": "eco"}, "retrieval_advanced": {"sq8_quantization_mode": "sq8_rerank", "sq8_coarse_top_k": 32}},
+                    hardware=hw_local,
+                )
+                rev = await store.memory_revision()
+                auth_key = ("private", "qq:FriendMessage:u1", "b1")
+                key5 = ("emb_ft", dim, False, 1200, auth_key)
+                key6 = (*key5, "sq8")
+
+                # Case A: stale 5-tuple legacy snapshot in search_cache with empty corpus_cache
+                stale_snap = VectorSnapshot(
+                    revision="stale_rev_0",
+                    valid_until=time.time() + 3600.0,
+                    blocks=(),
+                    counts=(),
+                    byte_size=0,
+                    complete=True,
+                    precision="float32",
+                )
+                store._vector_search_cache = {key5: stale_snap}
+                store._vector_corpus_cache = {}
+
+                m1, s1, d1 = await store.search_memory_embeddings(
+                    provider_id="emb_ft",
+                    query=query,
+                    expected_revision=rev,
+                    authorization_key=auth_key,
+                    eligible=lambda _m: True,
+                    include_pending=False,
+                    top_k=3,
+                    threshold=-1.0,
+                    batch_size=20,
+                    max_text_chars=1200,
+                    selection_time=time.time(),
+                    sq8_mode="sq8_rerank",
+                )
+                self.assertEqual("ft_003", m1[0].id)
+                self.assertAlmostEqual(1.0, s1["ft_003"], places=5)
+                self.assertIn(key6, store._vector_search_cache)
+                self.assertNotIn(key5, store._vector_search_cache)
+                self.assertEqual("sq8", store._vector_search_cache[key6].storage_mode)
+                # Warmup check sees key6 already cached and skips redundant work.
+                self.assertFalse(
+                    store.schedule_vector_snapshot_warmup(
+                        warmup_key=("ft_skip", auth_key),
+                        provider_id="emb_ft",
+                        query=query,
+                        expected_revision=rev,
+                        authorization_key=auth_key,
+                        eligible=lambda _m: True,
+                        include_pending=False,
+                        top_k=3,
+                        threshold=-1.0,
+                        batch_size=20,
+                        max_text_chars=1200,
+                        selection_time=time.time(),
+                    )
+                )
+
+                # Case B: live dense 5-tuple snapshot whose dense corpus was evicted must NOT be compacted by sq8_rerank
+                store._vector_search_cache.clear()
+                store._vector_corpus_cache.clear()
+                await store.search_memory_embeddings(
+                    provider_id="emb_ft",
+                    query=query,
+                    expected_revision=rev,
+                    authorization_key=auth_key,
+                    eligible=lambda _m: True,
+                    include_pending=False,
+                    top_k=3,
+                    threshold=-1.0,
+                    batch_size=20,
+                    max_text_chars=1200,
+                    selection_time=time.time(),
+                    sq8_mode="off",
+                )
+                self.assertIn(key5, store._vector_search_cache)
+                dense_snap = store._vector_search_cache[key5]
+                self.assertEqual("dense", dense_snap.storage_mode)
+                dense_roots = [b.parent_block if b.is_view else b for b in dense_snap.blocks]
+                self.assertTrue(dense_roots)
+                # Simulate dense corpus eviction while dense 5-tuple snapshot remains cached.
+                store._vector_corpus_cache.clear()
+
+                m2, s2, d2 = await store.search_memory_embeddings(
+                    provider_id="emb_ft",
+                    query=query,
+                    expected_revision=rev,
+                    authorization_key=auth_key,
+                    eligible=lambda _m: True,
+                    include_pending=False,
+                    top_k=3,
+                    threshold=-1.0,
+                    batch_size=20,
+                    max_text_chars=1200,
+                    selection_time=time.time(),
+                    sq8_mode="sq8_rerank",
+                )
+                self.assertEqual("ft_003", m2[0].id)
+                self.assertAlmostEqual(1.0, s2["ft_003"], places=5)
+                self.assertIn(key6, store._vector_search_cache)
+                self.assertIs(dense_snap, store._vector_search_cache[key5])
+                # Dense snapshot roots must stay completely uncompacted (zero cross-mode mutation).
+                self.assertTrue(all(r._matrix is not None or bool(r._values) for r in dense_roots))
+                # Subsequent sq8_rerank hits key6 cache cleanly.
+                _m3, _s3, d3 = await store.search_memory_embeddings(
+                    provider_id="emb_ft",
+                    query=query,
+                    expected_revision=rev,
+                    authorization_key=auth_key,
+                    eligible=lambda _m: True,
+                    include_pending=False,
+                    top_k=3,
+                    threshold=-1.0,
+                    batch_size=20,
+                    max_text_chars=1200,
+                    selection_time=time.time(),
+                    sq8_mode="sq8_rerank",
+                )
+                self.assertTrue(d3["embedding_cache_hit"])
+            finally:
+                store.close()
+
+    async def test_snapshot_warmup_and_cold_sq8_search_preserve_compacted_corpus_and_vector_bytes(self) -> None:
+        """Cold sq8_rerank search updates corpus.vector_bytes and schedule_vector_snapshot_warmup preserves SQ8 compaction."""
+        from astrbot_plugin_memory_companion.core.models import EntityRef, memory_embedding_text_hash
+
+        rng = np.random.default_rng(20270103)
+        n_total, dim = 80, 64
+        mat = rng.normal(size=(n_total, dim)).astype(np.float32)
+        mat /= np.linalg.norm(mat, axis=1, keepdims=True)
+        query = mat[5].tolist()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MemoryStore(Path(tmp) / "sq8_warmup.db")
+            store.initialize()
+            try:
+                with store._lock, store._conn:
+                    for i in range(n_total):
+                        rec = MemoryRecord(
+                            id=f"wm_{i:03d}",
+                            scope="private",
+                            session_id="qq:FriendMessage:u1",
+                            platform="qq",
+                            owner_bot_id="b1",
+                            subject=EntityRef(kind="user", id="u1"),
+                            object=EntityRef.bot_self("b1"),
+                            visibility="private_pair",
+                            lifecycle="stable_memory",
+                            memory_type="conversation_summary",
+                            content=f"Warmup record {i}",
+                            metadata={"persona_id": "p1"},
+                        )
+                        store._insert_memory_sync(rec, _commit=False)
+                        store._conn.execute(
+                            "INSERT INTO memory_embeddings(memory_id,provider_id,text_hash,dimension,vector,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                            (rec.id, "emb_wm", memory_embedding_text_hash(rec), dim, mat[i].tobytes(), rec.created_at, rec.created_at),
+                        )
+
+                hw_local = HostHardwareInfo(8192, None, 8192, "test", 4, False, "balanced", "test")
+                store._performance_plan = resolve_performance_plan(
+                    {"performance": {"profile": "eco"}, "retrieval_advanced": {"sq8_quantization_mode": "sq8_rerank", "sq8_coarse_top_k": 32}},
+                    hardware=hw_local,
+                )
+                rev = await store.memory_revision()
+                auth_a = ("private", "qq:FriendMessage:u1", "b1")
+
+                # 1) Cold sq8_rerank search (no prewarm) compacts corpus and reports exact compacted vector_bytes.
+                mems, scores, diag = await store.search_memory_embeddings(
+                    provider_id="emb_wm",
+                    query=query,
+                    expected_revision=rev,
+                    authorization_key=auth_a,
+                    eligible=lambda _m: True,
+                    include_pending=False,
+                    top_k=3,
+                    threshold=-1.0,
+                    batch_size=40,
+                    max_text_chars=1200,
+                    selection_time=time.time(),
+                    sq8_mode="sq8_rerank",
+                )
+                self.assertEqual("wm_005", mems[0].id)
+                self.assertAlmostEqual(1.0, scores["wm_005"], places=5)
+                self.assertEqual(1, len(store._vector_corpus_cache))
+                cold_corpus = next(iter(store._vector_corpus_cache.values()))
+                self.assertEqual("sq8", cold_corpus.corpus_key[-1])
+                self.assertTrue(all(b._sq8_index is not None and b._matrix is None and b._values == b"" for b in cold_corpus.vector_blocks))
+                self.assertEqual(sum(b.owned_bytes for b in cold_corpus.vector_blocks), cold_corpus.vector_bytes)
+                self.assertLess(cold_corpus.vector_bytes, sum(b.byte_size for b in cold_corpus.vector_blocks))
+
+                # 2) schedule_vector_snapshot_warmup for a new authorization scope reuses the compacted SQ8 corpus.
+                auth_b = ("private", "qq:FriendMessage:u1_warm", "b1")
+                scheduled = store.schedule_vector_snapshot_warmup(
+                    warmup_key=("wm", auth_b),
+                    provider_id="emb_wm",
+                    query=query,
+                    expected_revision=rev,
+                    authorization_key=auth_b,
+                    eligible=lambda _m: True,
+                    include_pending=False,
+                    top_k=3,
+                    threshold=-1.0,
+                    batch_size=40,
+                    max_text_chars=1200,
+                    selection_time=time.time(),
+                )
+                self.assertTrue(scheduled)
+                pending = [pair[0] for pair in list(store._vector_warmup_tasks.values())]
+                if pending:
+                    await asyncio.gather(*pending)
+
+                # Must NOT have created a duplicate dense corpus; snapshot cached under ("sq8",) key.
+                self.assertEqual(1, len(store._vector_corpus_cache))
+                self.assertIn(("emb_wm", dim, False, 1200, auth_b, "sq8"), store._vector_search_cache)
+                mems_w, scores_w, diag_w = await store.search_memory_embeddings(
+                    provider_id="emb_wm",
+                    query=query,
+                    expected_revision=rev,
+                    authorization_key=auth_b,
+                    eligible=lambda _m: True,
+                    include_pending=False,
+                    top_k=3,
+                    threshold=-1.0,
+                    batch_size=40,
+                    max_text_chars=1200,
+                    selection_time=time.time(),
+                    sq8_mode="sq8_rerank",
+                )
+                self.assertTrue(diag_w["embedding_cache_hit"])
+                self.assertEqual("wm_005", mems_w[0].id)
+                self.assertAlmostEqual(1.0, scores_w["wm_005"], places=5)
+            finally:
+                store.close()
+
 
 class SphericalTopicPprAndEpisodeTests(unittest.IsolatedAsyncioTestCase):
     def test_spherical_kmeans_incremental_projection_and_topic_gated_ppr_isolation(self) -> None:

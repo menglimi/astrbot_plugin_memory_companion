@@ -30397,39 +30397,112 @@ class MemoryStore(SummaryBatchStore):
                         out[str(row["memory_id"])] = vec
         return out
 
+    def load_memory_embedding_matrix_sync(
+        self,
+        provider_id: str,
+        memory_ids: Sequence[str],
+        dimension: int,
+    ) -> Any:
+        """Read exact float32 embedding matrix directly from BLOBs without per-float Python boxing."""
+        try:
+            import numpy as np
+        except Exception:
+            return self.load_memory_embedding_vectors_sync(provider_id, memory_ids, dimension) or None
+        mids = [clean_text(m, 120) for m in (memory_ids or ()) if clean_text(m, 120)]
+        dim = int(dimension or 0)
+        if not mids or dim <= 0:
+            return None
+        pid = clean_text(provider_id, 160)
+        f32_bytes, f16_bytes, f64_bytes = dim * 4, dim * 2, dim * 8
+        arrays_by_id: dict[str, Any] = {}
+        with self._read_conn_sync() as conn:
+            for start in range(0, len(mids), 500):
+                chunk = mids[start : start + 500]
+                marks = ",".join("?" for _ in chunk)
+                if pid:
+                    rows = conn.execute(
+                        f"SELECT memory_id, vector FROM memory_embeddings WHERE provider_id=? AND memory_id IN ({marks})",
+                        [pid, *chunk],
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"SELECT memory_id, vector FROM memory_embeddings WHERE memory_id IN ({marks})",
+                        chunk,
+                    ).fetchall()
+                for row in rows:
+                    raw = row["vector"]
+                    mid = str(row["memory_id"])
+                    if isinstance(raw, (bytes, bytearray, memoryview)):
+                        nbytes = len(raw)
+                        if nbytes == f32_bytes:
+                            arrays_by_id[mid] = np.frombuffer(raw, dtype="<f4")
+                            continue
+                        if nbytes == f16_bytes:
+                            arrays_by_id[mid] = np.frombuffer(raw, dtype="<f2").astype(np.float32)
+                            continue
+                        if nbytes == f64_bytes:
+                            arr64 = np.frombuffer(raw, dtype="<f8")
+                            with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+                                arr32 = arr64.astype(np.float32)
+                            if (
+                                not np.isfinite(arr32).all()
+                                or float(np.max(np.abs(arr32))) < 1e-35
+                            ):
+                                if np.isfinite(arr64).all():
+                                    scale = float(np.max(np.abs(arr64)))
+                                    if scale > 0.0:
+                                        arr32 = (arr64 / scale).astype(np.float32)
+                            arrays_by_id[mid] = arr32
+                            continue
+                    vec = _unpack_embedding_vector(raw, dimension=dim)
+                    if len(vec) == dim:
+                        norm_vec = _normalize_embedding_vector_values(vec)
+                        arrays_by_id[mid] = np.asarray(norm_vec or vec, dtype=np.float32)
+        if not arrays_by_id:
+            return None
+        if len(arrays_by_id) == len(mids) and all(mid in arrays_by_id for mid in mids):
+            out = np.empty((len(mids), dim), dtype=np.float32)
+            for idx, mid in enumerate(mids):
+                out[idx] = arrays_by_id[mid]
+            return out
+        return arrays_by_id
+
+    def _resolve_sq8_plan_settings(
+        self,
+        *,
+        sq8_mode: Any = None,
+        sq8_coarse_top_k: int = 0,
+    ) -> tuple[str, int]:
+        from .sq8_quantizer import normalize_sq8_mode
+
+        plan = getattr(self, "_performance_plan", None)
+        mode = normalize_sq8_mode(
+            sq8_mode or (getattr(plan, "sq8_quantization_mode", "auto") if plan is not None else "auto"),
+            default="auto",
+        )
+        coarse_k = int(
+            sq8_coarse_top_k
+            or (getattr(plan, "sq8_coarse_top_k", 128) if plan is not None else 128)
+        )
+        return mode, coarse_k
+
     async def search_memory_embeddings(self, **kwargs: Any) -> Any:
         from .sq8_quantizer import (
             begin_sq8_search_context,
             build_sq8_diagnostics_for_search,
             end_sq8_search_context,
-            normalize_sq8_mode,
         )
         from .vector_search import search_embeddings_sync
 
-        plan = getattr(self, "_performance_plan", None)
-        sq8_mode = normalize_sq8_mode(
-            kwargs.pop("sq8_mode", None)
-            or (getattr(plan, "sq8_quantization_mode", "auto") if plan is not None else "auto"),
-            default="auto",
-        )
-        sq8_coarse_k = int(
-            kwargs.pop("sq8_coarse_top_k", 0)
-            or (getattr(plan, "sq8_coarse_top_k", 128) if plan is not None else 128)
+        sq8_mode, sq8_coarse_k = self._resolve_sq8_plan_settings(
+            sq8_mode=kwargs.pop("sq8_mode", None),
+            sq8_coarse_top_k=int(kwargs.pop("sq8_coarse_top_k", 0) or 0),
         )
         provider_id_arg = clean_text(kwargs.get("provider_id", ""), 160)
         cancelled = threading.Event()
 
         def _sqlite_exact_loader(chosen_ids: Sequence[str], dim: int) -> Any:
-            try:
-                import numpy as np
-            except Exception:
-                return None
-            vec_map = self.load_memory_embedding_vectors_sync(provider_id_arg, chosen_ids, dim)
-            if not vec_map:
-                return None
-            if len(vec_map) == len(chosen_ids):
-                return np.asarray([vec_map[mid] for mid in chosen_ids], dtype=np.float32)
-            return vec_map
+            return self.load_memory_embedding_matrix_sync(provider_id_arg, chosen_ids, dim)
 
         def _run_with_sq8() -> Any:
             begin_sq8_search_context(
@@ -30519,13 +30592,15 @@ class MemoryStore(SummaryBatchStore):
         if self._closing or self._closed or not query:
             return False
 
-        cache_key = (
+        sq8_mode, sq8_coarse_k = self._resolve_sq8_plan_settings()
+        base_cache_key = (
             provider_id,
             len(query),
             bool(include_pending),
             max_text_chars,
             authorization_key,
         )
+        cache_key = (*base_cache_key, "sq8") if (sq8_mode == "sq8_rerank" and provider_id) else base_cache_key
         if self._vector_search_lock.acquire(blocking=False):
             try:
                 cached = self._vector_search_cache.get(cache_key)
@@ -30542,27 +30617,46 @@ class MemoryStore(SummaryBatchStore):
 
         query_copy = list(query)
         safe_top_k = max(1, int(top_k or 1))
+        clean_pid = clean_text(provider_id, 160)
 
-        async def _run_warmup(cancel_event: threading.Event) -> None:
+        def _run_search_with_sq8(cancel_event: threading.Event) -> Any:
+            from .sq8_quantizer import begin_sq8_search_context, end_sq8_search_context
             from .vector_search import search_embeddings_sync
 
+            exact_loader = (
+                (lambda chosen_ids, dim: self.load_memory_embedding_matrix_sync(clean_pid, chosen_ids, dim))
+                if clean_pid
+                else None
+            )
+            begin_sq8_search_context(
+                sq8_mode,
+                sq8_coarse_k,
+                exact_loader=exact_loader,
+                compact_dense=(sq8_mode == "sq8_rerank" and bool(clean_pid)),
+            )
+            try:
+                return search_embeddings_sync(
+                    self,
+                    provider_id=provider_id,
+                    query=query_copy,
+                    expected_revision=expected_revision,
+                    authorization_key=authorization_key,
+                    eligible=eligible,
+                    include_pending=include_pending,
+                    top_k=safe_top_k,
+                    threshold=threshold,
+                    batch_size=batch_size,
+                    max_text_chars=max_text_chars,
+                    selection_time=selection_time,
+                    cancelled=cancel_event,
+                )
+            finally:
+                end_sq8_search_context()
+
+        async def _run_warmup(cancel_event: threading.Event) -> None:
             try:
                 await self._run_recoverable_database_operation(
-                    lambda: search_embeddings_sync(
-                        self,
-                        provider_id=provider_id,
-                        query=query_copy,
-                        expected_revision=expected_revision,
-                        authorization_key=authorization_key,
-                        eligible=eligible,
-                        include_pending=include_pending,
-                        top_k=safe_top_k,
-                        threshold=threshold,
-                        batch_size=batch_size,
-                        max_text_chars=max_text_chars,
-                        selection_time=selection_time,
-                        cancelled=cancel_event,
-                    )
+                    lambda: _run_search_with_sq8(cancel_event)
                 )
             except asyncio.CancelledError:
                 cancel_event.set()

@@ -23,6 +23,7 @@ from functools import lru_cache
 import heapq
 import inspect
 import math
+import operator
 import sqlite3
 import struct
 import threading
@@ -57,6 +58,7 @@ MAX_CACHE_BYTES = 8 * 1024 * 1024 * 1024
 MB = 1024 * 1024
 BLOCK_BYTES = 4 * 1024 * 1024
 CACHE_ENTRIES = 4
+_SNAPSHOT_CACHE_ENTRIES = 16
 _MAX_DELTA_SYNC_ROWS = 2000
 _SELECTION_CACHE_MAX_ENTRIES = 32
 _SCORE_STRIP_ROWS = 512
@@ -690,22 +692,9 @@ class VectorBlock:
 
     def compact_to_sq8(self, index: Any | None = None) -> Any:
         """Replace resident float32/float16 dense matrix on a root block with its SQ8 index (~4x RAM cut)."""
-        if self.parent_block is not None:
-            return self.parent_block.compact_to_sq8(index)
-        sq8_idx = index if index is not None else self._sq8_index
-        if sq8_idx is None:
-            from .sq8_quantizer import PureNumpySQ8Index
+        from .vector_search_sq8 import compact_block_to_sq8
 
-            mat = self.matrix
-            if mat is None or getattr(mat, "ndim", 0) != 2 or int(mat.shape[0]) != len(self.refs):
-                return None
-            sq8_idx = PureNumpySQ8Index.fit([r.memory_id for r in self.refs], mat)
-        # Publish SQ8 index BEFORE releasing dense backing so concurrent readers never see both empty.
-        self._sq8_index = sq8_idx
-        self._matrix = None
-        self._values = b""
-        self._owned_bytes = int(sq8_idx.memory_bytes) + _refs_overhead_bytes(self.refs)
-        return sq8_idx
+        return compact_block_to_sq8(self, index, refs_overhead_fn=_refs_overhead_bytes)
 
     @property
     def matrix(self) -> Any:
@@ -728,7 +717,8 @@ class VectorBlock:
         raw_vals = self._values
         if raw_vals:
             mat = np.frombuffer(raw_vals, dtype=self.dtype).reshape(len(self.refs), self.dimension)
-            self._matrix = mat
+            if self._sq8_index is None:
+                self._matrix = mat
             return mat
         sq8_idx = self._sq8_index
         if sq8_idx is not None:
@@ -804,6 +794,7 @@ class VectorSnapshot:
     complete: bool = True
     candidate_ids: frozenset[str] | None = None
     precision: str = "float32"
+    storage_mode: str = ""
 
     @property
     def retained_ids(self) -> frozenset[str]:
@@ -841,7 +832,7 @@ class SelectionCacheEntry:
 class VectorCorpus:
     """Process-local shared vector corpus invariant across authorization keys."""
 
-    corpus_key: tuple[str, int, bool, int, str]
+    corpus_key: tuple[Any, ...]
     corpus_revision: int | None
     retrieval_revision: str
     last_change_seq: int
@@ -972,8 +963,14 @@ def block_scores(block: VectorBlock, query: list[float]) -> list[float]:
         return arr.tolist()
 
     code = _DTYPE_STRUCT_CODE.get(block.dtype, "f")
-    rows = struct.iter_unpack(f"<{block.dimension}{code}", block.values)
-    return [math.fsum(a * b for a, b in zip(row, query)) for row in rows]
+    fmt = f"<{block.dimension}{code}"
+    mul = operator.mul
+    fsum = math.fsum
+    if block.is_view:
+        unpack = struct.Struct(fmt).unpack
+        return [fsum(map(mul, unpack(block.row_slice_bytes(i)), query)) for i in range(len(block.refs))]
+    rows = struct.iter_unpack(fmt, block.values)
+    return [fsum(map(mul, row, query)) for row in rows]
 
 
 _DEFAULT_BLOCK_SCORES = block_scores
@@ -1500,6 +1497,9 @@ def _collect_reusable_rows(
         for block in snapshot.blocks:
             if block.dimension != dimension or block.dtype != target_dtype:
                 continue
+            root_check = block.parent_block if block.parent_block is not None else block
+            if root_check._matrix is None and not root_check._values:
+                continue
             for index, ref in enumerate(block.refs):
                 root_block, root_idx = _resolve_root_row(block, index)
                 reusable[ref.memory_id] = (
@@ -1524,6 +1524,9 @@ def _collect_corpus_reusable_rows(
     reusable: dict[str, ReusableRow] = {}
     for block in corpus.vector_blocks:
         if block.dimension != dimension or block.dtype != target_dtype:
+            continue
+        root_check = block.parent_block if block.parent_block is not None else block
+        if root_check._matrix is None and not root_check._values:
             continue
         for index, ref in enumerate(block.refs):
             root_block, root_idx = _resolve_root_row(block, index)
@@ -1879,7 +1882,7 @@ def _rebuild_vector_index(corpus: VectorCorpus) -> None:
     index: dict[str, tuple[int, int]] = {}
     total_bytes = 0
     for blk_idx, block in enumerate(corpus.vector_blocks):
-        total_bytes += block.byte_size
+        total_bytes += block.owned_bytes
         for row_idx, ref in enumerate(block.refs):
             index[ref.memory_id] = (blk_idx, row_idx)
     corpus.vector_index = index
@@ -1906,10 +1909,7 @@ def _append_corpus_blocks(
         if on_block is not None:
             on_block(block)
         corpus.vector_blocks, corpus.vector_bytes, evicted = _retain_blocks(
-            corpus.vector_blocks,
-            budget,
-            block=block,
-            retained=corpus.vector_bytes,
+            corpus.vector_blocks, budget, block=block, retained=corpus.vector_bytes, use_owned_bytes=True
         )
         if evicted:
             corpus.partial_evicted = True
@@ -1920,9 +1920,7 @@ def _trim_corpus_to_budget(corpus: VectorCorpus, budget: int) -> bool:
     if not corpus.vector_blocks or corpus.vector_bytes <= budget:
         return False
     corpus.vector_blocks, corpus.vector_bytes, evicted = _retain_blocks(
-        corpus.vector_blocks,
-        budget,
-        retained=corpus.vector_bytes,
+        corpus.vector_blocks, budget, retained=corpus.vector_bytes, use_owned_bytes=True
     )
     if evicted:
         corpus.partial_evicted = True
@@ -1948,6 +1946,18 @@ def _remove_ids_from_corpus(corpus: VectorCorpus, remove_ids: set[str], dimensio
             updated_blocks.append(block)
             continue
         kept_refs = tuple(block.refs[idx] for idx in keep_indices)
+        if block._sq8_index is not None and block._matrix is None and not block._values:
+            from .vector_search_sq8 import slice_compacted_sq8_block
+            updated_blocks.append(
+                slice_compacted_sq8_block(
+                    block,
+                    keep_indices,
+                    kept_refs,
+                    block_cls=VectorBlock,
+                    refs_overhead_fn=_refs_overhead_bytes,
+                )
+            )
+            continue
         if np is not None:
             mat = block.matrix
             kept_arr = np.ascontiguousarray(mat[keep_indices])
@@ -2244,6 +2254,7 @@ def _build_snapshot_blocks_from_corpus(
     accept: Callable[[VectorBlock], None],
     *,
     step_size: int | None = None,
+    score_blocks_fn: Callable[[list[VectorBlock]], bool] | None = None,
 ) -> tuple[list[VectorBlock], bool, frozenset[str], int]:
     """Build zero-copy snapshot ``VectorBlock`` views over ``corpus`` without copying vectors."""
     selected_set = set(selected_ids)
@@ -2261,11 +2272,18 @@ def _build_snapshot_blocks_from_corpus(
         blk_idx, row_idx = pos
         by_block.setdefault(blk_idx, []).append(row_idx)
 
+    total_rows = sum(len(rows) for rows in by_block.values())
+    from .vector_search_sq8 import make_sq8_view_collector
+
+    on_before_retain, finish_views = make_sq8_view_collector(
+        accept, budget, total_rows, score_blocks_fn=score_blocks_fn
+    )
+
     def emit_block(block: VectorBlock) -> None:
         nonlocal blocks, retained, truncated
         for ref in block.refs:
             admitted.add(ref.memory_id)
-        accept(block)
+        on_before_retain(block, retained, blocks)
         blocks, retained, evicted = _retain_blocks(
             blocks,
             budget,
@@ -2275,10 +2293,6 @@ def _build_snapshot_blocks_from_corpus(
         )
         if evicted:
             truncated = True
-
-    from .sq8_quantizer import set_sq8_search_total_vectors
-
-    set_sq8_search_total_vectors(sum(len(rows) for rows in by_block.values()))
 
     for blk_idx, cblock in enumerate(corpus.vector_blocks):
         local_rows = by_block.get(blk_idx)
@@ -2295,6 +2309,7 @@ def _build_snapshot_blocks_from_corpus(
             part = local_rows[start : start + step]
             part_refs = tuple(cblock.refs[idx] for idx in part)
             emit_block(VectorBlock.from_view(part_refs, cblock, part))
+    finish_views(blocks)
     logical_bytes = sum(block.byte_size for block in blocks)
     return blocks, truncated, frozenset(admitted), logical_bytes
 
@@ -2397,13 +2412,17 @@ def prewarm_vector_corpus_sync(
             if not resolved_provider or resolved_dim <= 0:
                 return {"warmed": False, "reason": "invalid_embedding_shape"}
 
+            from .vector_search_sq8 import make_corpus_key, prewarm_corpus_sq8_blocks, sq8_storage_mode_for_context
+
             safe_batch = min(max(1, batch_size), max(1, BLOCK_BYTES // (itemsize * resolved_dim)))
-            corpus_key = (
+            prewarm_mode = sq8_storage_mode_for_context(store, for_prewarm=True)
+            corpus_key = make_corpus_key(
                 resolved_provider,
                 resolved_dim,
                 bool(include_pending),
                 max_text_chars,
                 target_precision,
+                storage_mode=prewarm_mode,
             )
             rev, corpus_rev, _acl_rev, min_seq, max_seq, chg_count = _read_corpus_revisions(conn)
             existing = corpus_copy.get(corpus_key)
@@ -2467,6 +2486,7 @@ def prewarm_vector_corpus_sync(
                     check_cancelled,
                     materialize_all=True,
                 )
+                prewarm_corpus_sq8_blocks(store, corpus, check_cancelled=check_cancelled)
         finally:
             try:
                 conn.rollback()
@@ -2534,6 +2554,7 @@ def _search_via_warm_corpus(
     accept: Callable[[VectorBlock], None],
     get_reusable: Callable[[], dict[str, ReusableRow] | None],
     counts: dict[str, int],
+    score_blocks_fn: Callable[[list[VectorBlock]], bool] | None = None,
 ) -> tuple[VectorCorpus, VectorSnapshot, int, int, float] | None:
     """Incrementally sync ``corpus`` and build an authorized snapshot, or return ``None``."""
     if corpus.partial_evicted:
@@ -2667,6 +2688,9 @@ def _search_via_warm_corpus(
 
     if working.partial_evicted:
         return None
+    from .vector_search_sq8 import compact_corpus_sq8_blocks
+
+    compact_corpus_sq8_blocks(working, check_cancelled=check_cancelled)
 
     blocks, truncated, admitted, retained = _build_snapshot_blocks_from_corpus(
         working,
@@ -2675,6 +2699,7 @@ def _search_via_warm_corpus(
         budget,
         accept,
         step_size=batch_size,
+        score_blocks_fn=score_blocks_fn,
     )
     publish = VectorSnapshot(
         revision,
@@ -2685,6 +2710,7 @@ def _search_via_warm_corpus(
         complete=not truncated,
         candidate_ids=None if not truncated else admitted,
         precision=working.precision,
+        storage_mode="sq8" if working.corpus_key[-1:] == ("sq8",) else "dense",
     )
     return working, publish, delta_rows, reused_rows, valid_until
 
@@ -2694,7 +2720,7 @@ def _build_corpus_cold_snapshot(
     conn: Any,
     corpus: VectorCorpus | None,
     *,
-    corpus_key: tuple[str, int, bool, int, str],
+    corpus_key: tuple[Any, ...],
     target_precision: str,
     provider_id: str,
     dimension: int,
@@ -2714,36 +2740,16 @@ def _build_corpus_cold_snapshot(
     accept: Callable[[VectorBlock], None],
     reusable_rows: dict[str, ReusableRow] | None,
     counts: dict[str, int],
+    score_blocks_fn: Callable[[list[VectorBlock]], bool] | None = None,
 ) -> tuple[VectorCorpus | None, VectorSnapshot, int, float]:
     """Perform a full corpus scan and build both ``VectorSnapshot`` and ``VectorCorpus``."""
     where = _candidate_where(store, include_pending)
     target_dtype = _precision_to_dtype(target_precision)
-    from .sq8_quantizer import _SQ8_SEARCH_CTX, set_sq8_search_total_vectors
+    from .vector_search_sq8 import compact_corpus_sq8_blocks, make_sq8_cold_accept
 
-    sq8_ctx = getattr(_SQ8_SEARCH_CTX, "active", None)
-    defer_auto_accept = isinstance(sq8_ctx, dict) and sq8_ctx.get("mode") == "auto"
-    deferred_blocks: list[VectorBlock] = []
-    deferred_bytes = 0
-    deferred_flushed = False
-    deferred_seen_rows = 0
-
-    def _cold_accept(block: VectorBlock) -> None:
-        nonlocal deferred_bytes, deferred_flushed, deferred_seen_rows
-        if not defer_auto_accept:
-            accept(block)
-            return
-        deferred_seen_rows += len(block.refs)
-        if not deferred_flushed and deferred_bytes + block.byte_size <= budget:
-            deferred_blocks.append(block)
-            deferred_bytes += block.byte_size
-            return
-        set_sq8_search_total_vectors(deferred_seen_rows)
-        if deferred_blocks:
-            for pending_block in deferred_blocks:
-                accept(pending_block)
-            deferred_blocks.clear()
-        deferred_flushed = True
-        accept(block)
+    _cold_accept, _flush_deferred = make_sq8_cold_accept(
+        accept, budget, score_blocks_fn=score_blocks_fn
+    )
 
     if corpus is None or not corpus.partial_evicted:
         working = VectorCorpus(
@@ -2773,11 +2779,8 @@ def _build_corpus_cold_snapshot(
             selection_time=selection_time,
             on_block=_cold_accept,
         )
-        if deferred_blocks:
-            set_sq8_search_total_vectors(deferred_seen_rows)
-            for pending_block in deferred_blocks:
-                accept(pending_block)
-            deferred_blocks.clear()
+        _flush_deferred()
+        compact_corpus_sq8_blocks(working, check_cancelled=check_cancelled)
         counts.update(
             {
                 "embedding_candidates": pop_counts["embedding_candidates"],
@@ -2803,6 +2806,7 @@ def _build_corpus_cold_snapshot(
             complete=not truncated,
             candidate_ids=None if not truncated else admitted,
             precision=target_precision,
+            storage_mode="sq8" if corpus_key[-1:] == ("sq8",) else "dense",
         )
         if not working.partial_evicted:
             working.selection_cache[
@@ -2838,11 +2842,7 @@ def _build_corpus_cold_snapshot(
         expected_revision=expected_revision,
         target_dtype=target_dtype,
     )
-    if deferred_blocks:
-        set_sq8_search_total_vectors(deferred_seen_rows)
-        for pending_block in deferred_blocks:
-            accept(pending_block)
-        deferred_blocks.clear()
+    _flush_deferred()
     reused_rows = counts.pop("embedding_reused_rows", 0)
     publish = VectorSnapshot(
         revision,
@@ -2853,6 +2853,7 @@ def _build_corpus_cold_snapshot(
         complete=not truncated,
         candidate_ids=None if not truncated else admitted,
         precision=target_precision,
+        storage_mode="sq8" if corpus_key[-1:] == ("sq8",) else "dense",
     )
     return None, publish, reused_rows, valid_until
 
@@ -2905,8 +2906,27 @@ def search_embeddings_sync(
     target_dtype = _precision_to_dtype(target_precision)
     itemsize = _dtype_itemsize(target_dtype)
     batch_size = min(max(1, batch_size), max(1, BLOCK_BYTES // (itemsize * dimension)))
-    key = (provider_id, dimension, bool(include_pending), max_text_chars, authorization_key)
-    corpus_key = (provider_id, dimension, bool(include_pending), max_text_chars, target_precision)
+    from .vector_search_sq8 import (
+        is_sq8_active_for_blocks,
+        lookup_snapshot_for_mode,
+        make_corpus_key,
+        make_snapshot_key,
+        score_blocks_into_selected_sq8,
+        snapshot_cache_usable,
+        sq8_storage_mode_for_context,
+    )
+
+    storage_mode = sq8_storage_mode_for_context()
+    base_key = (provider_id, dimension, bool(include_pending), max_text_chars, authorization_key)
+    target_key = make_snapshot_key(base_key, storage_mode=storage_mode)
+    corpus_key = make_corpus_key(
+        provider_id,
+        dimension,
+        bool(include_pending),
+        max_text_chars,
+        target_precision,
+        storage_mode=storage_mode,
+    )
     budget = cache_budget_bytes(store)
     excluded_types = frozenset(excluded_memory_types) if excluded_memory_types else frozenset()
     csls_enabled = bool(csls_hubness_enabled)
@@ -2915,6 +2935,20 @@ def search_embeddings_sync(
     def check_cancelled() -> None:
         if cancelled.is_set() or store._closing or store._closed:
             raise RuntimeError("embedding_search_cancelled")
+
+    def score_blocks_global_sq8(blocks_seq: Any) -> bool:
+        if block_scores is not _DEFAULT_BLOCK_SCORES:
+            return False
+        return score_blocks_into_selected_sq8(
+            blocks_seq,
+            query,
+            selected,
+            top_k=top_k,
+            threshold=threshold,
+            excluded_types=excluded_types,
+            ref_filter=ref_filter,
+            check_cancelled=check_cancelled,
+        )
 
     def accept(block: VectorBlock) -> None:
         check_cancelled()
@@ -2980,7 +3014,9 @@ def search_embeddings_sync(
             scores_out[memory.id] = score
         return results_out, scores_out, len(memories)
 
-    def _run_hot_snapshot_fast_path(hot_snapshot: VectorSnapshot, hot_epoch: int) -> tuple[list[MemoryRecord], dict[str, float], dict[str, Any]]:
+    def _run_hot_snapshot_fast_path(
+        hot_snapshot: VectorSnapshot, hot_epoch: int, hot_key: tuple[Any, ...]
+    ) -> tuple[list[MemoryRecord], dict[str, float], dict[str, Any]]:
         selected.clear()
         hot_counts = dict(counts)
         hot_counts.update(dict(hot_snapshot.counts))
@@ -2988,18 +3024,11 @@ def search_embeddings_sync(
         hot_csls_corpus_size = 0
         hot_csls_median = 0.0
         hot_csls_raw_cos: dict[str, float] = {}
-        from .sq8_quantizer import _SQ8_SEARCH_CTX, set_sq8_search_total_vectors, should_activate_sq8
-
-        hot_total_vectors = sum(len(b.refs) for b in hot_snapshot.blocks)
-        set_sq8_search_total_vectors(hot_total_vectors)
-        sq8_ctx = getattr(_SQ8_SEARCH_CTX, "active", None)
-        sq8_active_here = isinstance(sq8_ctx, dict) and should_activate_sq8(
-            sq8_ctx.get("mode"), hot_total_vectors
-        )
-        if csls_enabled and block_scores is _DEFAULT_BLOCK_SCORES and not sq8_active_here:
+        hot_sq8_active = is_sq8_active_for_blocks(hot_snapshot.blocks, set_total=True)
+        if csls_enabled and block_scores is _DEFAULT_BLOCK_SCORES and not hot_sq8_active:
             hot_csls_index = ensure_csls_index(
                 store,
-                scope_key=key,
+                scope_key=hot_key,
                 vector_revision=str(expected_revision),
                 cache_epoch=hot_epoch,
                 blocks=hot_snapshot.blocks,
@@ -3017,8 +3046,9 @@ def search_embeddings_sync(
                 hot_csls_corpus_size = hot_csls_index.corpus_size
                 hot_csls_median = hot_csls_index.median_density
         if not hot_csls_applied:
-            for block in hot_snapshot.blocks:
-                accept(block)
+            if not (hot_sq8_active and score_blocks_global_sq8(hot_snapshot.blocks)):
+                for block in hot_snapshot.blocks:
+                    accept(block)
         # Materialize the tiny top_k result set without blocking on slow cold builds or prewarm.
         vconn, vlock = store._vector_read_connection()
         acquired_vlock = vlock.acquire(blocking=False)
@@ -3051,9 +3081,9 @@ def search_embeddings_sync(
         with store._vector_search_lock:
             if int(getattr(store, "_vector_cache_epoch", 0)) == hot_epoch:
                 sc, _cc = _ensure_store_vector_caches(store)
-                if key in sc and sc[key] is hot_snapshot:
-                    sc.pop(key, None)
-                    sc[key] = hot_snapshot
+                if hot_key in sc and sc[hot_key] is hot_snapshot:
+                    sc.pop(hot_key, None)
+                    sc[hot_key] = hot_snapshot
                     _record_cache_sync_signature(store)
         hot_authorized_rows = (
             len(hot_snapshot.candidate_ids)
@@ -3062,7 +3092,7 @@ def search_embeddings_sync(
         )
         evt_pool = ensure_evt_probe_pool(
             store,
-            scope_key=key,
+            scope_key=base_key,
             vector_revision=str(expected_revision),
             cache_epoch=hot_epoch,
             blocks=hot_snapshot.blocks,
@@ -3105,40 +3135,58 @@ def search_embeddings_sync(
     with store._vector_search_lock:
         check_cancelled()
         fast_epoch = int(getattr(store, "_vector_cache_epoch", 0))
-        fast_search_cache, _fast_corpus_cache = _ensure_store_vector_caches(store)
-        fast_cached = fast_search_cache.get(key)
-        fast_hit = (
-            fast_cached is not None
-            and fast_cached.revision == expected_revision
-            and fast_cached.valid_until > selection_time
-            and getattr(fast_cached, "precision", target_precision) == target_precision
-            and fast_cached.complete
-            and fast_cached.owned_bytes <= budget
+        fast_search_cache, fast_corpus_cache = _ensure_store_vector_caches(store)
+        fast_key, fast_cached = lookup_snapshot_for_mode(
+            fast_search_cache,
+            fast_corpus_cache,
+            base_key,
+            storage_mode=storage_mode,
+            expected_revision=expected_revision,
+            selection_time=selection_time,
+            target_precision=target_precision,
+        )
+        fast_hit = snapshot_cache_usable(
+            fast_cached,
+            expected_revision=expected_revision,
+            selection_time=selection_time,
+            target_precision=target_precision,
+            storage_mode=storage_mode,
+            budget=budget,
+            require_complete=True,
         )
     if fast_hit and fast_cached is not None:
-        return _run_hot_snapshot_fast_path(fast_cached, fast_epoch)
+        return _run_hot_snapshot_fast_path(fast_cached, fast_epoch, fast_key)
 
     # Cold/partial/delta builds serialize per-key without holding the global _vector_search_lock.
-    build_lock = _get_vector_build_lock(store, key)
+    build_lock = _get_vector_build_lock(store, target_key)
     with build_lock:
         with store._vector_search_lock:
             check_cancelled()
             cache_epoch = int(getattr(store, "_vector_cache_epoch", 0))
             search_cache, corpus_cache = _ensure_store_vector_caches(store)
-            cached = search_cache.get(key)
-            hot_after_wait = (
-                cached is not None
-                and cached.revision == expected_revision
-                and cached.valid_until > selection_time
-                and getattr(cached, "precision", target_precision) == target_precision
-                and cached.complete
-                and cached.owned_bytes <= budget
+            hit_key, cached = lookup_snapshot_for_mode(
+                search_cache,
+                corpus_cache,
+                base_key,
+                storage_mode=storage_mode,
+                expected_revision=expected_revision,
+                selection_time=selection_time,
+                target_precision=target_precision,
+            )
+            hot_after_wait = snapshot_cache_usable(
+                cached,
+                expected_revision=expected_revision,
+                selection_time=selection_time,
+                target_precision=target_precision,
+                storage_mode=storage_mode,
+                budget=budget,
+                require_complete=True,
             )
             if not hot_after_wait:
                 search_cache_snapshot = dict(search_cache)
                 corpus = corpus_cache.get(corpus_key)
         if hot_after_wait and cached is not None:
-            return _run_hot_snapshot_fast_path(cached, cache_epoch)
+            return _run_hot_snapshot_fast_path(cached, cache_epoch, hit_key)
 
         conn, lock = store._vector_read_connection()
         with lock:
@@ -3154,12 +3202,14 @@ def search_embeddings_sync(
                 revision, corpus_rev, acl_rev, min_seq, max_seq, chg_count = _read_corpus_revisions(conn)
                 if revision != expected_revision:
                     raise VectorSnapshotChanged("embedding_revision_changed")
-                cache_hit = (
-                    cached is not None
-                    and cached.revision == revision
-                    and cached.valid_until > selection_time
-                    and getattr(cached, "precision", target_precision) == target_precision
+                cache_hit = snapshot_cache_usable(
+                    cached,
+                    expected_revision=revision,
+                    selection_time=selection_time,
+                    target_precision=target_precision,
+                    storage_mode=storage_mode,
                 )
+                publish_key = hit_key if cache_hit else target_key
                 if corpus is not None and corpus.vector_bytes > budget:
                     corpus = corpus.clone_for_update()
                     _trim_corpus_to_budget(corpus, budget)
@@ -3180,7 +3230,7 @@ def search_embeddings_sync(
                         provider_id=provider_id,
                         dimension=dimension,
                         max_text_chars=max_text_chars,
-                        exclude_key=key if cache_hit else None,
+                        exclude_key=publish_key if cache_hit else None,
                         target_dtype=target_dtype,
                     )
                     if corpus is not None and corpus.vector_blocks:
@@ -3234,6 +3284,7 @@ def search_embeddings_sync(
                                 complete=trimmed_complete,
                                 candidate_ids=None if trimmed_complete else all_candidates,
                                 precision=getattr(cached, "precision", target_precision),
+                                storage_mode=getattr(cached, "storage_mode", "") or storage_mode,
                             )
                             publish = snapshot
                     counts.update(dict(snapshot.counts))
@@ -3246,8 +3297,9 @@ def search_embeddings_sync(
                         else sum(len(b.refs) for b in snapshot.blocks)
                     )
                     set_sq8_search_total_vectors(cached_total_vectors)
-                    for block in snapshot.blocks:
-                        accept(block)
+                    if not score_blocks_global_sq8(snapshot.blocks):
+                        for block in snapshot.blocks:
+                            accept(block)
                     if not snapshot.complete:
                         missing = tuple(sorted(
                             (snapshot.candidate_ids or frozenset()) - snapshot.retained_ids
@@ -3289,6 +3341,7 @@ def search_embeddings_sync(
                             accept=accept,
                             get_reusable=get_reusable,
                             counts=counts,
+                            score_blocks_fn=score_blocks_global_sq8,
                         )
                         if corpus is not None
                         else None
@@ -3324,25 +3377,19 @@ def search_embeddings_sync(
                             accept=accept,
                             reusable_rows=get_reusable(),
                             counts=counts,
+                            score_blocks_fn=score_blocks_global_sq8,
                         )
 
                 csls_applied = False
                 csls_corpus_size = 0
                 csls_median = 0.0
                 csls_raw_cos: dict[str, float] = {}
-                from .sq8_quantizer import _SQ8_SEARCH_CTX, should_activate_sq8
-
                 csls_target = publish if publish is not None else (snapshot if cache_hit else None)
                 csls_blocks = csls_target.blocks if (csls_target is not None and getattr(csls_target, "complete", False)) else ()
-                csls_total_vectors = sum(len(b.refs) for b in csls_blocks)
-                sq8_ctx = getattr(_SQ8_SEARCH_CTX, "active", None)
-                sq8_active_here = isinstance(sq8_ctx, dict) and should_activate_sq8(
-                    sq8_ctx.get("mode"), csls_total_vectors
-                )
-                if csls_enabled and block_scores is _DEFAULT_BLOCK_SCORES and not sq8_active_here:
+                if csls_enabled and block_scores is _DEFAULT_BLOCK_SCORES and not is_sq8_active_for_blocks(csls_blocks):
                     csls_index = ensure_csls_index(
                         store,
-                        scope_key=key,
+                        scope_key=publish_key,
                         vector_revision=str(revision),
                         cache_epoch=cache_epoch,
                         blocks=csls_blocks,
@@ -3385,16 +3432,16 @@ def search_embeddings_sync(
                 if corpus_to_publish is not None:
                     _publish_corpus(corpus_cache, corpus_to_publish, budget)
                 if target is not None:
-                    # Pop ``key`` before summing so shrinking or LRU promotion does not
+                    # Pop ``publish_key`` before summing so shrinking or LRU promotion does not
                     # double-count the previous snapshot and evict unrelated entries.
                     # Bill eviction by owned_bytes so zero-copy corpus views coexist cleanly.
-                    search_cache.pop(key, None)
+                    search_cache.pop(publish_key, None)
                     while search_cache and (
-                        len(search_cache) >= CACHE_ENTRIES
+                        len(search_cache) >= _SNAPSHOT_CACHE_ENTRIES
                         or sum(s.owned_bytes for s in search_cache.values()) + target.owned_bytes > budget
                     ):
                         search_cache.pop(next(iter(search_cache)))
-                    search_cache[key] = target
+                    search_cache[publish_key] = target
                 _record_cache_sync_signature(store)
         scanned_out = 0 if (cache_hit or (corpus_hit and corpus_delta_rows == 0)) else counts["embedding_scanned_rows"]
         snapshot_rows_out = len(corpus_to_publish.entries) if corpus_to_publish is not None and corpus_hit else counts["embedding_scanned_rows"]
@@ -3409,7 +3456,7 @@ def search_embeddings_sync(
             authorized_vector_rows = int(counts.get("embedding_candidates") or 0)
         evt_pool = ensure_evt_probe_pool(
             store,
-            scope_key=key,
+            scope_key=base_key,
             vector_revision=str(revision),
             cache_epoch=cache_epoch,
             blocks=probe_blocks,
