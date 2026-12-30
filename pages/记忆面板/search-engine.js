@@ -2078,6 +2078,14 @@
 
   // 字段级规范别名表（legacy.html 与 people.html 共享，确保 UI 卡片文案、俗称与底层配置键双向命中）
   const PANEL_FIELD_ALIASES = Object.freeze({
+    "private_companion_bridge.linkage_search_timeout_seconds": [
+      "联动外部检索超时",
+      "联动检索超时",
+      "外部检索超时",
+      "主动消息记忆超时",
+      "桥接检索超时",
+      "linkage_search_timeout_seconds",
+    ],
     "persona_memory.group_regulars_enabled": ["群聊熟人锚点", "群熟人", "常见熟人", "群聊熟人", "group_regulars"],
     "persona_memory.group_regulars_limit": ["群聊熟人展示人数", "群熟人人数", "熟人上限", "group_regulars_limit"],
     "persona_memory.group_regulars_max_chars": ["群聊熟人锚点字数上限", "群熟人字数", "group_regulars_max_chars"],

@@ -96,15 +96,45 @@ class LinkageSearchTimeoutConfigTests(unittest.IsolatedAsyncioTestCase):
         schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
         entry = schema["private_companion_bridge"]["items"]["linkage_search_timeout_seconds"]
         self.assertEqual("float", entry["type"])
-        self.assertEqual(3.0, entry["default"])
+        self.assertEqual(0.0, entry["default"])
+        self.assertEqual(0.0, entry["min"])
+        self.assertEqual(8.0, entry["max"])
+        self.assertEqual({"min": 0.0, "max": 8.0, "step": 0.1}, entry["slider"])
         self.assertTrue(str(entry.get("description") or "").strip())
         self.assertTrue(str(entry.get("hint") or "").strip())
+        self.assertTrue(entry.get("search_aliases"))
 
     def test_timeout_resolution_bounds_invalid_inputs_and_monkeypatch_compat(self) -> None:
-        # 1) Default & unset -> 3.0s, provider registration timeout stays 5.0s.
-        self.assertEqual(3.0, _resolve_query_search_timeout_seconds(None))
-        self.assertEqual(3.0, _resolve_query_search_timeout_seconds(ConfigView({})))
-        self.assertEqual(5.0, _resolve_provider_timeout_seconds(ConfigView({})))
+        # 1) Default & unset -> 4.5s (balanced), provider registration timeout -> 6.0s.
+        self.assertEqual(4.5, _resolve_query_search_timeout_seconds(None))
+        self.assertEqual(4.5, _resolve_query_search_timeout_seconds(ConfigView({})))
+        self.assertEqual(6.0, _resolve_provider_timeout_seconds(ConfigView({})))
+
+        # 1b) Aligns with performance.profile tiers (including legacy materialized 3.0 default).
+        for profile_name, expected_search, expected_provider in (
+            ("eco", 3.5, 5.0),
+            ("balanced", 4.5, 6.0),
+            ("turbo", 6.0, 7.5),
+            ("compat", 6.0, 7.5),
+        ):
+            for raw_timeout in (None, 0.0, 3.0):
+                with self.subTest(profile=profile_name, raw_timeout=raw_timeout):
+                    bridge_cfg = {} if raw_timeout is None else {"linkage_search_timeout_seconds": raw_timeout}
+                    cfg = ConfigView({"performance": {"profile": profile_name}, "private_companion_bridge": bridge_cfg})
+                    self.assertEqual(expected_search, _resolve_query_search_timeout_seconds(cfg))
+                    self.assertEqual(expected_provider, _resolve_provider_timeout_seconds(cfg))
+                    self.assertLessEqual(_resolve_query_search_timeout_seconds(cfg), 8.0)
+                    self.assertLessEqual(_resolve_provider_timeout_seconds(cfg), 10.0)
+
+        # Explicit non-legacy value still overrides turbo profile default.
+        cfg_turbo_override = ConfigView(
+            {
+                "performance": {"profile": "turbo"},
+                "private_companion_bridge": {"linkage_search_timeout_seconds": 5.2},
+            }
+        )
+        self.assertEqual(5.2, _resolve_query_search_timeout_seconds(cfg_turbo_override))
+        self.assertEqual(6.7, _resolve_provider_timeout_seconds(cfg_turbo_override))
 
         # 2) Explicit 4.5s works out of the box when hook_request_budget_seconds is auto (0.0) or unset,
         #    and provider registration timeout expands with 1.5s fallback headroom (6.0s).
@@ -135,7 +165,7 @@ class LinkageSearchTimeoutConfigTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(4.0, _resolve_query_search_timeout_seconds(cfg_capped))
         self.assertEqual(5.5, _resolve_provider_timeout_seconds(cfg_capped))
 
-        # Tight explicit hook budget also caps default 3.0s.
+        # Tight explicit hook budget also caps default 4.5s.
         cfg_tight = ConfigView({"memory_injection": {"hook_request_budget_seconds": 2.0}})
         self.assertEqual(2.0, _resolve_query_search_timeout_seconds(cfg_tight))
         self.assertEqual(5.0, _resolve_provider_timeout_seconds(cfg_tight))
@@ -162,13 +192,13 @@ class LinkageSearchTimeoutConfigTests(unittest.IsolatedAsyncioTestCase):
         cfg_tiny = ConfigView({"private_companion_bridge": {"linkage_search_timeout_seconds": 0.02}})
         self.assertEqual(0.1, _resolve_query_search_timeout_seconds(cfg_tiny))
 
-        # 5) Invalid/non-positive/bool values safely fall back to 3.0s.
+        # 5) Invalid/non-positive/bool values safely fall back to balanced default 4.5s.
         for bad in (0, 0.0, -2.5, "not-a-number", float("nan"), float("inf"), True, False, None):
             with self.subTest(bad=bad):
                 cfg_bad = ConfigView({"private_companion_bridge": {"linkage_search_timeout_seconds": bad}})
-                self.assertEqual(3.0, _resolve_query_search_timeout_seconds(cfg_bad))
+                self.assertEqual(4.5, _resolve_query_search_timeout_seconds(cfg_bad))
 
-        # 6) Runtime monkeypatching of _QUERY_SEARCH_TIMEOUT_SECONDS stays honored when config is unset or default.
+        # 6) Runtime monkeypatching of _QUERY_SEARCH_TIMEOUT_SECONDS stays honored when config is unset or legacy default.
         with patch.object(linkage_mod, "_QUERY_SEARCH_TIMEOUT_SECONDS", 0.15):
             self.assertEqual(0.15, _resolve_query_search_timeout_seconds(ConfigView({})))
             self.assertEqual(
@@ -263,6 +293,118 @@ class LinkageSearchTimeoutConfigTests(unittest.IsolatedAsyncioTestCase):
                     {"query": "oolong tea", "limit": 1, "max_chars": 2400}
                 )
                 self.assertEqual(["ep_match"], [it["id"] for it in res_wide["items"]])
+            finally:
+                store.close()
+
+    async def test_linkage_rerank_sub_timeout_preserves_fused_fts_and_vector_results(self) -> None:
+        """Slow/hanging external rerank hits its independent sub-timeout and returns fused FTS+vector hits instead of 0."""
+        from astrbot_plugin_memory_companion.core import latency as latency_mod
+        from astrbot_plugin_memory_companion.core.models import memory_embedding_text_hash
+        from astrbot_plugin_memory_companion.core.retrieval import RetrievalEngine
+        from astrbot_plugin_memory_companion.core.visibility import VisibilityPolicy
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            store = MemoryStore(Path(tmp) / "memory_rerank_fallback.db")
+            store.initialize()
+            try:
+                now = datetime.now(timezone.utc)
+                target = _make_episodic(
+                    "ep_oolong_semantic",
+                    "Favorite afternoon drink is roasted oolong tea with fresh lemon slices.",
+                    occurred_at=(now - timedelta(days=6)).isoformat(timespec="seconds"),
+                )
+                recent = _make_episodic(
+                    "ep_recent_noise",
+                    "Brief comment about clouds outside the window.",
+                    occurred_at=(now - timedelta(minutes=5)).isoformat(timespec="seconds"),
+                )
+                await store.insert_memory(target)
+                await store.insert_memory(recent)
+
+                vec_match = [1.0, 0.0, 0.0, 0.0]
+                vec_noise = [0.0, 1.0, 0.0, 0.0]
+                await store.upsert_memory_embedding(
+                    memory_id=target.id,
+                    provider_id="stub_emb",
+                    text_hash=memory_embedding_text_hash(target),
+                    vector=vec_match,
+                )
+                await store.upsert_memory_embedding(
+                    memory_id=recent.id,
+                    provider_id="stub_emb",
+                    text_hash=memory_embedding_text_hash(recent),
+                    vector=vec_noise,
+                )
+
+                class _FastEmbedProvider:
+                    async def get_embedding(self, _text: str) -> list[float]:
+                        return list(vec_match)
+
+                class _HangingRerankProvider:
+                    def __init__(self) -> None:
+                        self.calls = 0
+
+                    async def rerank(self, query: str, documents: list[str], top_n: int = 8) -> dict:
+                        self.calls += 1
+                        await asyncio.sleep(5.0)
+                        return {"results": []}
+
+                rerank_prov = _HangingRerankProvider()
+                engine = RetrievalEngine(
+                    store,
+                    VisibilityPolicy(),
+                    retrieval_mode="auto",
+                    embedding_enabled=True,
+                    embedding_provider=_FastEmbedProvider(),
+                    embedding_provider_id="stub_emb",
+                    embedding_score_threshold=0.2,
+                    rerank_provider=rerank_prov,
+                    rerank_provider_id="stub_rerank",
+                    rerank_timeout_ms=5000,
+                    latency_budget_ms=8000,
+                    knowledge_graph_enabled=False,
+                )
+
+                async def real_slot_search(query, ctx, top_k=8):
+                    return await engine.search_by_slots(
+                        query,
+                        ctx,
+                        slot_limits={"stable_memory": top_k},
+                        total_limit=top_k,
+                    )
+
+                scope = _build_scope()
+                registry = _FakeRegistry(scope)
+                context = SimpleNamespace(**{REGISTRY_ATTRIBUTE: registry})
+                cfg = ConfigView(
+                    {
+                        "performance": {"profile": "turbo"},
+                        "private_companion_bridge": {"enabled": True, "linkage_search_timeout_seconds": 1.2},
+                    }
+                )
+                service = SimpleNamespace(
+                    store=store,
+                    config=cfg,
+                    search_context_slots=real_slot_search,
+                )
+                linkage = CompanionMemoryLinkage(SimpleNamespace(context=context, service=service))
+                self.assertTrue(linkage.register())
+
+                # Cap linkage rerank sub-timeout to 0.15s so the 5.0s hanging rerank degrades cleanly
+                # well before the 1.2s outer linkage timeout fires.
+                with patch.object(latency_mod, "LINKAGE_RERANK_SUB_TIMEOUT_SECONDS", 0.15):
+                    started = asyncio.get_running_loop().time()
+                    res = await linkage._read(
+                        {"query": "oolong tea lemon", "limit": 2, "max_chars": 2400}
+                    )
+                    elapsed = asyncio.get_running_loop().time() - started
+
+                self.assertLess(elapsed, 0.9, "Rerank sub-timeout must finish well before outer linkage wait_for")
+                self.assertEqual(1, rerank_prov.calls)
+                self.assertEqual("fallback_basic", engine.last_path_info.get("path"))
+                self.assertEqual("latency_budget_spent", engine.last_path_info.get("reason"))
+                returned_ids = [it["id"] for it in res["items"]]
+                self.assertIn("ep_oolong_semantic", returned_ids)
             finally:
                 store.close()
 
