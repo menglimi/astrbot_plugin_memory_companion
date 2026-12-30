@@ -4,7 +4,10 @@ import asyncio
 import contextvars
 import inspect
 import math
+from collections.abc import Mapping
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
+import time
 from typing import Any
 
 
@@ -16,7 +19,7 @@ MAX_MEMORY_HOOK_BUDGET_SECONDS = 8.0
 TIER_MEMORY_HOOK_BUDGET_SECONDS: dict[str, float] = {
     "eco": 2.0,
     "balanced": 3.0,
-    "turbo": 3.0,
+    "turbo": 5.0,
     "compat": 5.0,
 }
 DEFAULT_MEMORY_HOOK_BUDGET_SECONDS = TIER_MEMORY_HOOK_BUDGET_SECONDS["balanced"]
@@ -350,3 +353,248 @@ def bounded_model_call_timeout_ms(
     if configured <= 0:
         return default_timeout
     return min(configured, cap)
+
+
+LINKAGE_LEGACY_DEFAULT_QUERY_SEARCH_TIMEOUT_SECONDS = 3.0
+TIER_LINKAGE_QUERY_SEARCH_TIMEOUT_SECONDS: dict[str, float] = {
+    "eco": 3.5,
+    "balanced": 4.5,
+    "turbo": 6.0,
+    "compat": 6.0,
+}
+LINKAGE_DEFAULT_QUERY_SEARCH_TIMEOUT_SECONDS = TIER_LINKAGE_QUERY_SEARCH_TIMEOUT_SECONDS["balanced"]
+LINKAGE_PROVIDER_MIN_TIMEOUT_SECONDS = 5.0
+LINKAGE_PROVIDER_TIMEOUT_HEADROOM_SECONDS = 1.5
+LINKAGE_PROVIDER_MAX_TIMEOUT_SECONDS = 10.0
+LINKAGE_RERANK_SUB_TIMEOUT_SECONDS = 1.5
+LINKAGE_POST_RERANK_RESERVE_SECONDS = 0.25
+
+
+@dataclass(frozen=True, slots=True)
+class _RerankSubBudget:
+    max_timeout_seconds: float | None = None
+    outer_deadline_mono: float | None = None
+    reserve_seconds: float = LINKAGE_POST_RERANK_RESERVE_SECONDS
+
+
+_ACTIVE_RERANK_SUB_BUDGET: contextvars.ContextVar[_RerankSubBudget | None] = (
+    contextvars.ContextVar("memory_rerank_sub_budget", default=None)
+)
+
+
+@contextmanager
+def scoped_rerank_sub_budget(
+    *,
+    max_timeout_seconds: float | None = None,
+    outer_deadline_mono: float | None = None,
+    reserve_seconds: float = LINKAGE_POST_RERANK_RESERVE_SECONDS,
+) -> Any:
+    """Bound downstream rerank wait so fused FTS+vector results survive slow rerank calls."""
+    parsed_max = parse_positive_finite_float(max_timeout_seconds)
+    parsed_deadline: float | None = None
+    if outer_deadline_mono is not None and not isinstance(outer_deadline_mono, bool):
+        try:
+            cand = float(outer_deadline_mono)
+            if math.isfinite(cand):
+                parsed_deadline = cand
+        except (TypeError, ValueError, OverflowError):
+            parsed_deadline = None
+    parsed_reserve = 0.0
+    if reserve_seconds is not None and not isinstance(reserve_seconds, bool):
+        try:
+            cand_res = float(reserve_seconds)
+            if math.isfinite(cand_res) and cand_res >= 0.0:
+                parsed_reserve = cand_res
+        except (TypeError, ValueError, OverflowError):
+            parsed_reserve = 0.0
+    prev = _ACTIVE_RERANK_SUB_BUDGET.get()
+    if prev is not None:
+        if prev.max_timeout_seconds is not None:
+            parsed_max = (
+                min(parsed_max, prev.max_timeout_seconds)
+                if parsed_max is not None
+                else prev.max_timeout_seconds
+            )
+        if prev.outer_deadline_mono is not None:
+            parsed_deadline = (
+                min(parsed_deadline, prev.outer_deadline_mono)
+                if parsed_deadline is not None
+                else prev.outer_deadline_mono
+            )
+        parsed_reserve = max(parsed_reserve, prev.reserve_seconds)
+    token = _ACTIVE_RERANK_SUB_BUDGET.set(
+        _RerankSubBudget(
+            max_timeout_seconds=parsed_max,
+            outer_deadline_mono=parsed_deadline,
+            reserve_seconds=parsed_reserve,
+        )
+    )
+    try:
+        yield
+    finally:
+        _ACTIVE_RERANK_SUB_BUDGET.reset(token)
+
+
+def linkage_rerank_sub_budget(outer_deadline_mono: float, total_timeout_seconds: float) -> Any:
+    """Build a rerank sub-budget context aligned to a linkage outer deadline."""
+    safe_total = parse_positive_finite_float(total_timeout_seconds) or LINKAGE_DEFAULT_QUERY_SEARCH_TIMEOUT_SECONDS
+    reserve = min(LINKAGE_POST_RERANK_RESERVE_SECONDS, max(0.05, safe_total * 0.12))
+    return scoped_rerank_sub_budget(
+        max_timeout_seconds=min(LINKAGE_RERANK_SUB_TIMEOUT_SECONDS, max(0.1, safe_total - reserve)),
+        outer_deadline_mono=outer_deadline_mono,
+        reserve_seconds=reserve,
+    )
+
+
+def effective_rerank_sub_timeout_seconds(configured_remaining_seconds: float) -> tuple[float, bool]:
+    """Clamp rerank wait against active sub-budget and outer deadline reserve."""
+    parsed = float(configured_remaining_seconds)
+    base = 0.0 if math.isnan(parsed) else max(0.0, parsed)
+    sub = _ACTIVE_RERANK_SUB_BUDGET.get()
+    if sub is None:
+        return base, False
+    cap = math.inf
+    if sub.max_timeout_seconds is not None:
+        cap = min(cap, sub.max_timeout_seconds)
+    if sub.outer_deadline_mono is not None:
+        wall_remaining = max(0.0, sub.outer_deadline_mono - time.monotonic() - sub.reserve_seconds)
+        cap = min(cap, wall_remaining)
+    if cap < base:
+        return max(0.0, cap), True
+    return base, False
+
+
+def config_raw_dotted(config: Any, key: str, default: Any = "") -> Any:
+    """Read a dotted config key from ConfigView or nested Mapping safely."""
+    if config is None:
+        return default
+    sentinel = object()
+    getter = getattr(config, "get", None)
+    if callable(getter):
+        try:
+            value = getter(key, sentinel)
+        except Exception:
+            value = sentinel
+        if value is not sentinel:
+            return default if value is None else value
+    if isinstance(config, Mapping) and "." in key:
+        cur: Any = config
+        for part in key.split("."):
+            if not isinstance(cur, Mapping) or part not in cur:
+                return default
+            cur = cur[part]
+        return default if cur is None else cur
+    return default
+
+
+def parse_positive_finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return None
+    return parsed
+
+
+def _resolve_linkage_profile_tier(config: Any) -> str | None:
+    """Resolve concrete performance tier when ``performance.profile`` is configured."""
+    if config is None:
+        return None
+    raw_profile = config_raw_dotted(config, "performance.profile", None)
+    if not isinstance(raw_profile, str):
+        return None
+    profile = raw_profile.strip().lower()
+    if profile in TIER_LINKAGE_QUERY_SEARCH_TIMEOUT_SECONDS:
+        return profile
+    if profile == "auto":
+        try:
+            from .performance_tuning import detect_host_hardware
+
+            recommended = str(detect_host_hardware().recommended_tier or "").strip().lower()
+            if recommended in TIER_LINKAGE_QUERY_SEARCH_TIMEOUT_SECONDS:
+                return recommended
+        except Exception:
+            pass
+        return "balanced"
+    return None
+
+
+def resolve_linkage_hook_budget_ceiling(config: Any) -> float:
+    """Return the upper bound for linkage semantic/keyword search timeout.
+
+    Honors an explicitly configured positive ``memory_injection.hook_request_budget_seconds``
+    (or legacy top-level ``hook_request_budget_seconds``) clamped to ``[0.1, 8.0]``;
+    when unset or ``<= 0`` (auto), falls back to ``MAX_MEMORY_HOOK_BUDGET_SECONDS``.
+    """
+    if config is None:
+        return MAX_MEMORY_HOOK_BUDGET_SECONDS
+    for key in (
+        "memory_injection.hook_request_budget_seconds",
+        "hook_request_budget_seconds",
+    ):
+        parsed = parse_positive_finite_float(config_raw_dotted(config, key, None))
+        if parsed is not None:
+            return bounded_memory_hook_budget_seconds(parsed)
+    return MAX_MEMORY_HOOK_BUDGET_SECONDS
+
+
+def resolve_linkage_query_search_timeout_seconds(
+    config: Any,
+    *,
+    module_timeout: Any = LINKAGE_DEFAULT_QUERY_SEARCH_TIMEOUT_SECONDS,
+) -> float:
+    """Resolve bounded timeout for external linkage semantic/keyword recall."""
+    parsed_module = parse_positive_finite_float(module_timeout)
+    module_overridden = (
+        parsed_module is not None
+        and abs(parsed_module - LINKAGE_DEFAULT_QUERY_SEARCH_TIMEOUT_SECONDS) >= 1e-9
+        and abs(parsed_module - LINKAGE_LEGACY_DEFAULT_QUERY_SEARCH_TIMEOUT_SECONDS) >= 1e-9
+    )
+    profile_tier = _resolve_linkage_profile_tier(config)
+    tier_default = (
+        TIER_LINKAGE_QUERY_SEARCH_TIMEOUT_SECONDS.get(
+            profile_tier, LINKAGE_DEFAULT_QUERY_SEARCH_TIMEOUT_SECONDS
+        )
+        if profile_tier is not None
+        else LINKAGE_DEFAULT_QUERY_SEARCH_TIMEOUT_SECONDS
+    )
+    fallback = parsed_module if (module_overridden and parsed_module is not None) else tier_default
+    configured = (
+        parse_positive_finite_float(
+            config_raw_dotted(config, "private_companion_bridge.linkage_search_timeout_seconds", None)
+        )
+        if config is not None
+        else None
+    )
+    is_legacy_materialized = (
+        configured is not None
+        and abs(configured - LINKAGE_LEGACY_DEFAULT_QUERY_SEARCH_TIMEOUT_SECONDS) < 1e-9
+        and (profile_tier is not None or module_overridden)
+    )
+    if configured is None or is_legacy_materialized:
+        target = fallback
+    else:
+        target = configured
+    ceiling = resolve_linkage_hook_budget_ceiling(config)
+    return max(MIN_MEMORY_HOOK_BUDGET_SECONDS, min(target, ceiling))
+
+
+def resolve_linkage_provider_timeout_seconds(
+    config: Any,
+    *,
+    module_timeout: Any = LINKAGE_DEFAULT_QUERY_SEARCH_TIMEOUT_SECONDS,
+) -> float:
+    """Keep outer provider registration timeout above linkage search timeout with fallback headroom."""
+    search_timeout = resolve_linkage_query_search_timeout_seconds(
+        config, module_timeout=module_timeout
+    )
+    return min(
+        LINKAGE_PROVIDER_MAX_TIMEOUT_SECONDS,
+        max(
+            LINKAGE_PROVIDER_MIN_TIMEOUT_SECONDS,
+            round(search_timeout + LINKAGE_PROVIDER_TIMEOUT_HEADROOM_SECONDS, 2),
+        ),
+    )

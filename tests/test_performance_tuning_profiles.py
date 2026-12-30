@@ -274,7 +274,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
             preserve_overrides=True,
             hardware=hw,
         )
-        self.assertEqual(3.0, plan3.hook_request_budget_seconds)
+        self.assertEqual(5.0, plan3.hook_request_budget_seconds)
         self.assertNotIn("memory_injection.hook_request_budget_seconds", plan3.overrides)
         self.assertIn("performance.sqlite_cache_size_mb", plan3.overrides)
 
@@ -413,7 +413,7 @@ class PerformanceTierAndHardwareTests(unittest.TestCase):
             for tier, expected_hook, expected_recall, expected_conc, expected_wal in (
                 ("eco", 2.0, 1200, 1, 4 * 1024 * 1024),
                 ("balanced", 3.0, 1800, 2, 8 * 1024 * 1024),
-                ("turbo", 3.0, 2200, 4, 16 * 1024 * 1024),
+                ("turbo", 5.0, 2200, 4, 16 * 1024 * 1024),
                 ("compat", 5.0, 3000, 1, 4 * 1024 * 1024),
             ):
                 for zero_val in sentinel_inputs:

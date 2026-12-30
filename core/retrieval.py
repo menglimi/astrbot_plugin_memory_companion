@@ -31,6 +31,7 @@ from .latency import (
     MAX_MODEL_CALL_TIMEOUT_MS,
     await_with_timeout,
     bounded_model_call_timeout_ms,
+    effective_rerank_sub_timeout_seconds,
     exclude_model_call_wait,
 )
 from .memory_lifecycle import (
@@ -125,6 +126,10 @@ class _SharedInflightEmbeddingError(Exception):
     def __init__(self, cause: Exception) -> None:
         super().__init__(str(cause))
         self.cause = cause
+
+
+class _RerankSubBudgetSpent(TimeoutError):
+    """External linkage rerank sub-budget expired before the provider timeout."""
 
 
 _QUERY_EMBEDDING_INFLIGHT_LOCK = threading.Lock()
@@ -1658,6 +1663,20 @@ class RetrievalEngine:
             if breaker is not None:
                 breaker.record_success(provider_key, provider_obj_id=rerank_obj_id)
                 probe_settled = True
+        except _RerankSubBudgetSpent:
+            self.last_path_info = {
+                "mode": self.retrieval_mode,
+                "path": "fallback_basic",
+                "provider_id": self.rerank_provider_id,
+                "reason": "latency_budget_spent",
+                "rerank_applied": False,
+                "candidate_count": len(ranked),
+                "rerank_pool": len(rerank_pool),
+                "rerank_filtered": filtered_count,
+                **request_shape,
+                **self._rank_path_info,
+            }
+            return ranked
         except Exception as error:
             self._notify_auth("rerank", provider_key, self.rerank_provider, error=error)
             if breaker is not None:
@@ -2420,11 +2439,26 @@ class RetrievalEngine:
 
         try:
             async with exclude_model_call_wait():
-                if self.rerank_timeout_ms > 0:
-                    resp = await await_with_timeout(
-                        invoke_provider(),
-                        self.rerank_timeout_ms / 1000.0,
-                    )
+                configured_timeout = (
+                    self.rerank_timeout_ms / 1000.0
+                    if self.rerank_timeout_ms > 0
+                    else math.inf
+                )
+                eff_timeout, sub_clipped = effective_rerank_sub_timeout_seconds(
+                    configured_timeout
+                )
+                if sub_clipped and eff_timeout <= 0.0:
+                    raise _RerankSubBudgetSpent("latency_budget_spent")
+                if math.isfinite(eff_timeout) and eff_timeout > 0.0:
+                    try:
+                        resp = await await_with_timeout(
+                            invoke_provider(),
+                            eff_timeout,
+                        )
+                    except asyncio.TimeoutError as exc:
+                        if sub_clipped:
+                            raise _RerankSubBudgetSpent("latency_budget_spent") from exc
+                        raise
                 else:
                     resp = await invoke_provider()
             success = True
