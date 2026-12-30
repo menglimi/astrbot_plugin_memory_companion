@@ -881,6 +881,8 @@ main { padding: 8px clamp(18px, 2.5vw, 36px) 64px; }
   opacity: 0;
   pointer-events: none;
   transition: opacity 200ms var(--ease-out);
+  touch-action: none;
+  overscroll-behavior: none;
 }
 .scrim.is-open {
   opacity: 1;
@@ -889,7 +891,7 @@ main { padding: 8px clamp(18px, 2.5vw, 36px) 64px; }
 .drawer {
   position: fixed; top: 0; right: 0; bottom: 0; width: min(520px, 100%); height: 100dvh;
   background: var(--bg-soft); border-left: 1px solid var(--line);
-  padding: 24px 22px calc(40px + env(safe-area-inset-bottom)); overflow-x: hidden; overflow-y: auto; z-index: 50;
+  padding: 24px 22px calc(40px + env(safe-area-inset-bottom)); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; z-index: 50;
   box-shadow: var(--drawer-shadow);
   opacity: 0;
   transform: translateX(28px);
@@ -901,8 +903,14 @@ main { padding: 8px clamp(18px, 2.5vw, 36px) 64px; }
   transform: translateX(0);
   pointer-events: auto;
 }
-html:has(#drawer:not([hidden])) {
+html:has(#drawer:not([hidden])),
+html:has(.drawer.is-open) {
   overflow: hidden;
+  overscroll-behavior: none;
+}
+html:has(#drawer:not([hidden])) > body,
+html:has(.drawer.is-open) > body {
+  overflow: clip;
   overscroll-behavior: none;
 }
 .drawer > .close {
@@ -990,7 +998,7 @@ html:has(#drawer:not([hidden])) {
   background: var(--bg-soft);
   color: var(--text);
 }
-.person-confirm::backdrop { background: var(--scrim); }
+.person-confirm::backdrop { background: var(--scrim); touch-action: none; overscroll-behavior: none; }
 .person-confirm h2 { margin: 0; font-size: 16px; }
 .person-confirm p { margin: 8px 0 0; color: var(--dim); overflow-wrap: anywhere; }
 .person-confirm .actions { justify-content: flex-end; }
@@ -1233,6 +1241,8 @@ html, body {
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.16s ease;
+  touch-action: none;
+  overscroll-behavior: none;
 }
 :root[data-theme="light"][data-palette] .cfg-search-overlay {
   --search-accent-ink: var(--accent-2, var(--accent));
@@ -2321,9 +2331,23 @@ html, body {
 }
 
 html:has(.cfg-search-overlay.is-open),
+html:has(.mc-bi-overlay:not([hidden])),
 html:has(dialog[open]) {
   overflow: hidden;
   overscroll-behavior: none;
+}
+html:has(.cfg-search-overlay.is-open) > body,
+html:has(.mc-bi-overlay:not([hidden])) > body,
+html:has(dialog[open]) > body {
+  overflow: clip;
+  overscroll-behavior: none;
+}
+
+@media (max-width: 860px) and (orientation: portrait) {
+  .cfg-search-dialog {
+    max-height: 86vh;
+    max-height: 86dvh;
+  }
 }
 
 @media (hover: none), (pointer: coarse) {
@@ -2341,6 +2365,18 @@ html:has(dialog[open]) {
   .atlas-card-jump {
     min-height: 44px;
   }
+  .drawer > .close {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    display: grid;
+    place-items: center;
+  }
+  .cfg-search-dialog {
+    max-height: 86vh;
+    max-height: 86dvh;
+  }
   .cfg-search-input {
     font-size: max(16px, 1rem);
   }
@@ -2356,6 +2392,12 @@ html:has(dialog[open]) {
     min-height: 44px;
     padding-top: 10px;
     padding-bottom: 10px;
+  }
+}
+
+@media (min-width: 769px) and (hover: none), (min-width: 769px) and (pointer: coarse) {
+  .person-head {
+    margin-right: 48px;
   }
 }
 

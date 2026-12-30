@@ -1107,6 +1107,8 @@
   padding: 18px;
   background: color-mix(in srgb, var(--bg) 65%, transparent);
   backdrop-filter: blur(3px);
+  touch-action: none;
+  overscroll-behavior: none;
 }
 .acl-modal {
   width: min(560px, 100%);
@@ -1624,9 +1626,51 @@ html[data-ui-mode="cinema"] .acl-mx-rh {
     padding: 12px 12px max(16px, env(safe-area-inset-bottom));
   }
   .acl-modal {
-    max-height: min(86dvh, 720px);
+    max-height: 92vh;
+    max-height: 92dvh;
+  }
+  .acl-modal-head .btn,
+  .acl-modal-head [data-modal-close] {
+    height: auto;
+    min-width: 44px;
+    min-height: 44px;
   }
   .acl-modal-foot .btn {
+    height: auto;
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 860px) and (orientation: portrait) {
+  .acl-modal {
+    max-height: 92vh;
+    max-height: 92dvh;
+  }
+}
+
+@media (hover: none), (pointer: coarse) {
+  .acl-modal {
+    max-height: 92vh;
+    max-height: 92dvh;
+  }
+  .acl-modal-head .btn,
+  .acl-modal-head [data-modal-close] {
+    height: auto;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .acl-modal-foot .btn,
+  .acl-tab,
+  .acl-seg-btn,
+  .acl-strategy-btn,
+  .acl-isolate-toggle,
+  .acl-win-item,
+  .acl-sys-fold > summary,
+  .acl-details > summary,
+  .acl-copy-id,
+  .acl-popover-actions button,
+  .acl-bulk-actions .btn,
+  .acl-mx-cell {
     min-height: 44px;
   }
 }
