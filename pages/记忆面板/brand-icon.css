@@ -220,6 +220,8 @@ html[data-mc-brand-icon="custom"] header.top .brand .heart.mc-brand-trigger:focu
   place-items: center;
   padding: 18px;
   background: color-mix(in srgb, var(--bi-bg) 72%, transparent);
+  touch-action: none;
+  overscroll-behavior: none;
 }
 
 /* 10 套深色浅强调色中国传统色板：确保主按钮文字深色高对比可读 */
@@ -691,7 +693,15 @@ html[data-ui-mode="cinema"] .mc-bi-appearance-card {
     padding: 10px 10px max(14px, env(safe-area-inset-bottom));
   }
   .mc-bi-modal {
-    max-height: min(90dvh, 760px);
+    max-height: 92vh;
+    max-height: 92dvh;
+  }
+  .mc-bi-close {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    font-size: 20px;
   }
   .mc-bi-head,
   .mc-bi-body,
@@ -718,11 +728,36 @@ html[data-ui-mode="cinema"] .mc-bi-appearance-card {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .mc-bi-btn {
-    min-height: 38px;
+    min-height: 44px;
     width: 100%;
   }
   .mc-bi-mini-btn {
-    min-height: 34px;
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 860px) and (orientation: portrait) {
+  .mc-bi-modal {
+    max-height: 92vh;
+    max-height: 92dvh;
+  }
+}
+
+@media (hover: none), (pointer: coarse) {
+  .mc-bi-modal {
+    max-height: 92vh;
+    max-height: 92dvh;
+  }
+  .mc-bi-close {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    font-size: 20px;
+  }
+  .mc-bi-btn,
+  .mc-bi-mini-btn {
+    min-height: 44px;
   }
 }
 

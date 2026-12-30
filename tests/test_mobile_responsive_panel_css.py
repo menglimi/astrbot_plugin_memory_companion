@@ -16,6 +16,8 @@ APP_CSS = PANEL_DIR / "app.css"
 APP_JS = PANEL_DIR / "app.js"
 PEOPLE_CSS = PANEL_DIR / "people.css"
 PEOPLE_JS = PANEL_DIR / "people.js"
+ACL_CSS = PANEL_DIR / "acl.css"
+BRAND_ICON_CSS = PANEL_DIR / "brand-icon.css"
 
 
 def _extract_balanced_block(source: str, header_pattern: str) -> str:
@@ -44,6 +46,8 @@ class MobileResponsivePanelCssTests(unittest.TestCase):
         cls.app_css = APP_CSS.read_text(encoding="utf-8")
         cls.app_js = APP_JS.read_text(encoding="utf-8")
         cls.people_css = PEOPLE_CSS.read_text(encoding="utf-8")
+        cls.acl_css = ACL_CSS.read_text(encoding="utf-8")
+        cls.brand_icon_css = BRAND_ICON_CSS.read_text(encoding="utf-8")
         cls.app_mobile = _extract_balanced_block(
             cls.app_css,
             r"/\*\s*-+\s*4\.\s*移动端\s*-+\s*\*/\s*@media\s*\(max-width:\s*768px\)\s*\{",
@@ -94,7 +98,18 @@ class MobileResponsivePanelCssTests(unittest.TestCase):
 
         content_rule = re.search(r"\.content,\s*html\[data-ui-mode=\"cinema\"\]\s*\.content\s*\{([^}]*)\}", self.app_mobile)
         self.assertIsNotNone(content_rule)
-        self.assertIn("overflow: visible;", content_rule.group(1))
+        self.assertIn("overflow-x: clip;", content_rule.group(1))
+        self.assertIn("overflow-y: visible;", content_rule.group(1))
+        self.assertIn("min-width: 0;", content_rule.group(1))
+        self.assertIn("max-width: 100%;", content_rule.group(1))
+
+        section_note_rule = re.search(r"^\.section-note\s*\{([^}]*)\}", self.app_css, re.M)
+        self.assertIsNotNone(section_note_rule)
+        self.assertIn("overflow-wrap: anywhere;", section_note_rule.group(1))
+
+        log_sources_summary = re.search(r"\.log-sources\s+summary\s*\{([^}]*)\}", self.app_mobile)
+        self.assertIsNotNone(log_sources_summary)
+        self.assertIn("min-height: 44px;", log_sources_summary.group(1))
 
         rail_rule = re.search(r"\.rail\s*\{([^}]*)\}", self.app_mobile)
         self.assertIsNotNone(rail_rule)
@@ -682,6 +697,143 @@ const source = fs.readFileSync(process.argv[1], "utf8");
             }],
             out["erasePosts"],
         )
+
+    def test_modal_and_drawer_scroll_lock_and_backdrop_touch_isolation(self) -> None:
+        # 1) app.css 同时锁 html、body (overflow: clip 保留 sticky 贴顶且防跳顶) 与桌面 .content，
+        #    并完整覆盖 .drawer.is-open 与 .mobile-more-sheet.is-open。
+        for selector in (
+            ".cfg-search-overlay.is-open",
+            ".health-clinic-modal-overlay.is-open",
+            ".acl-modal-overlay",
+            ".mc-bi-overlay:not([hidden])",
+            ".inline-confirm-overlay.is-open",
+            ".lightbox.is-open",
+            ".assembly-viewer:not([hidden])",
+            ".drawer.is-open",
+            ".mobile-more-sheet.is-open",
+            "dialog[open]",
+        ):
+            self.assertIn(f"html:has({selector})", self.app_css)
+            self.assertIn(f"html:has({selector}) > body", self.app_css)
+            content_lock = f"html:has({selector}) .content" if selector == "dialog[open]" else f"body:has({selector}) .content"
+            self.assertIn(content_lock, self.app_css)
+
+        body_clip_block = re.search(
+            r"html:has\(\.drawer\.is-open\)\s*>\s*body[\s\S]*?\{([^}]*)\}",
+            self.app_css,
+        )
+        self.assertIsNotNone(body_clip_block)
+        self.assertIn("overflow: clip;", body_clip_block.group(1))
+        self.assertIn("overscroll-behavior: none;", body_clip_block.group(1))
+
+        # 2) people.css 同步锁 html 与 > body，覆盖抽屉、全局搜索、品牌图标与确认对话框
+        for selector in (
+            "#drawer:not([hidden])",
+            ".drawer.is-open",
+            ".cfg-search-overlay.is-open",
+            ".mc-bi-overlay:not([hidden])",
+            "dialog[open]",
+        ):
+            self.assertIn(f"html:has({selector})", self.people_css)
+            self.assertIn(f"html:has({selector}) > body", self.people_css)
+
+        # 3) 全部遮罩/backdrop 声明 touch-action: none 与 overscroll-behavior: none
+        backdrop_targets = (
+            ("app.css", self.app_css, r"^\.scrim\s*\{([^}]*)\}"),
+            ("app.css", self.app_css, r"^\.inline-confirm-overlay\s*\{([^}]*)\}"),
+            ("app.css", self.app_css, r"^\.lightbox\s*\{([^}]*)\}"),
+            ("app.css", self.app_mobile, r"\.mobile-more-scrim\s*\{([^}]*)\}"),
+            ("app.css", self.app_css, r"^\.cfg-search-overlay\s*\{([^}]*)\}"),
+            ("app.css", self.app_css, r"^\.health-clinic-modal-overlay\s*\{([^}]*)\}"),
+            ("people.css", self.people_css, r"^\.scrim\s*\{([^}]*)\}"),
+            ("people.css", self.people_css, r"^\.person-confirm::backdrop\s*\{([^}]*)\}"),
+            ("people.css", self.people_css, r"^\.cfg-search-overlay\s*\{([^}]*)\}"),
+            ("acl.css", self.acl_css, r"^\.acl-modal-overlay\s*\{([^}]*)\}"),
+            ("brand-icon.css", self.brand_icon_css, r"^\.mc-bi-overlay\s*\{([^}]*)\}"),
+        )
+        for label, css_text, pattern in backdrop_targets:
+            m = re.search(pattern, css_text, re.M)
+            self.assertIsNotNone(m, f"{label} 缺少遮罩规则: {pattern}")
+            self.assertIn("touch-action: none;", m.group(1), f"{label} {pattern} 缺少 touch-action: none")
+            self.assertIn("overscroll-behavior: none;", m.group(1), f"{label} {pattern} 缺少 overscroll-behavior: none")
+
+        # 4) 弹窗/抽屉内部可滚动主体声明 overscroll-behavior: contain
+        scroll_bodies = (
+            ("app.css", self.app_css, r"^\.health-clinic-modal-body\s*\{([^}]*)\}"),
+            ("app.css", self.app_css, r"^\.inline-confirm p\s*\{([^}]*)\}"),
+            ("app.css", self.app_css, r"^\.drawer-body\s*\{[^}]*overscroll-behavior:\s*contain;"),
+            ("app.css", self.app_mobile, r"\.mobile-more-body\s*\{([^}]*)\}"),
+            ("people.css", self.people_css, r"^\.drawer\s*\{([^}]*)\}"),
+            ("acl.css", self.acl_css, r"^\.acl-modal-body\s*\{([^}]*)\}"),
+            ("brand-icon.css", self.brand_icon_css, r"^\.mc-bi-body\s*\{([^}]*)\}"),
+        )
+        for label, css_text, pattern in scroll_bodies:
+            m = re.search(pattern, css_text, re.M)
+            self.assertIsNotNone(m, f"{label} 缺少滚动主体规则: {pattern}")
+            if m.lastindex:
+                self.assertIn("overscroll-behavior: contain;", m.group(1), f"{label} {pattern} 缺少 overscroll-behavior: contain")
+
+    def test_high_viewport_modal_uncapping_and_coarse_pointer_44px_close_targets(self) -> None:
+        # 1) brand-icon.css: 触屏与移动端 .mc-bi-close 升至 44x44px，.mc-bi-modal 解除 720/760px 硬封顶改为 92dvh
+        bi_mobile = _extract_balanced_block(self.brand_icon_css, r"@media\s*\(max-width:\s*640px\)\s*\{")
+        bi_portrait = _extract_balanced_block(
+            self.brand_icon_css, r"@media\s*\(max-width:\s*860px\)\s*and\s*\(orientation:\s*portrait\)\s*\{"
+        )
+        bi_coarse = _extract_balanced_block(
+            self.brand_icon_css, r"@media\s*\(hover:\s*none\),\s*\(pointer:\s*coarse\)\s*\{"
+        )
+        self.assertNotIn("760px", bi_mobile)
+        for block in (bi_mobile, bi_portrait, bi_coarse):
+            self.assertRegex(block, r"\.mc-bi-modal\s*\{[^}]*max-height:\s*92dvh;")
+        for block in (bi_mobile, bi_coarse):
+            close_m = re.search(r"\.mc-bi-close\s*\{([^}]*)\}", block)
+            self.assertIsNotNone(close_m)
+            self.assertIn("width: 44px;", close_m.group(1))
+            self.assertIn("height: 44px;", close_m.group(1))
+
+        # 2) acl.css: .acl-modal 在窄屏/高竖屏/触屏解除 720px 硬封顶改为 92dvh，补齐 pointer:coarse 44px 热区
+        acl_mobile = _extract_balanced_block(self.acl_css, r"@media\s*\(max-width:\s*640px\)\s*\{")
+        acl_portrait = _extract_balanced_block(
+            self.acl_css, r"@media\s*\(max-width:\s*860px\)\s*and\s*\(orientation:\s*portrait\)\s*\{"
+        )
+        acl_coarse = _extract_balanced_block(
+            self.acl_css, r"@media\s*\(hover:\s*none\),\s*\(pointer:\s*coarse\)\s*\{"
+        )
+        self.assertNotIn("720px", acl_mobile)
+        for block in (acl_mobile, acl_portrait, acl_coarse):
+            self.assertRegex(block, r"\.acl-modal\s*\{[^}]*max-height:\s*92dvh;")
+        self.assertIn(".acl-modal-head [data-modal-close]", acl_coarse)
+        self.assertIn("min-height: 44px;", acl_coarse)
+
+        # 3) app.css: .mobile-more-sheet 解除 560px 硬高上限改为 85dvh；
+        #    .assembly-viewer-close 与 .lightbox-close 纳入 (hover: none), (pointer: coarse) 44x44px
+        more_sheet = re.search(r"\.mobile-more-sheet\s*\{([^}]*)\}", self.app_mobile)
+        self.assertIsNotNone(more_sheet)
+        self.assertNotIn("560px", more_sheet.group(1))
+        self.assertIn("max-height: 85dvh;", more_sheet.group(1))
+
+        app_coarse_blocks = [
+            _extract_balanced_block(self.app_css[m.start():], r"@media\s*\(hover:\s*none\),\s*\(pointer:\s*coarse\)\s*\{")
+            for m in re.finditer(r"@media\s*\(hover:\s*none\),\s*\(pointer:\s*coarse\)\s*\{", self.app_css)
+        ]
+        app_coarse = "\n".join(app_coarse_blocks)
+        lightbox_m = re.search(r"\.lightbox-close\s*\{([^}]*)\}", app_coarse)
+        self.assertIsNotNone(lightbox_m)
+        self.assertIn("width: 44px;", lightbox_m.group(1))
+        self.assertIn("height: 44px;", lightbox_m.group(1))
+        assembly_m = re.search(r"\.assembly-viewer-close\s*\{([^}]*)\}", app_coarse)
+        self.assertIsNotNone(assembly_m)
+        self.assertIn("min-width: 44px;", assembly_m.group(1))
+        self.assertIn("min-height: 44px;", assembly_m.group(1))
+
+        # 4) people.css: .drawer > .close 纳入 (hover: none), (pointer: coarse) 44x44px
+        people_coarse = _extract_balanced_block(
+            self.people_css, r"@media\s*\(hover:\s*none\),\s*\(pointer:\s*coarse\)\s*\{"
+        )
+        drawer_close_m = re.search(r"\.drawer\s*>\s*\.close\s*\{([^}]*)\}", people_coarse)
+        self.assertIsNotNone(drawer_close_m)
+        self.assertIn("width: 44px;", drawer_close_m.group(1))
+        self.assertIn("height: 44px;", drawer_close_m.group(1))
 
 
 if __name__ == "__main__":

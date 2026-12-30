@@ -873,7 +873,15 @@ html[data-ui-mode="cinema"] .skeleton {
   background: var(--border);
 }
 .section-label .section-note { font-size: 11.5px; color: var(--text-3); }
-.section-note { font-size: 12px; color: var(--text-3); line-height: 1.65; }
+.section-note {
+  font-size: 12px;
+  color: var(--text-3);
+  line-height: 1.65;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 .recovery-card .pill-row { margin-bottom: 10px; }
 .recovery-card .row { cursor: default; }
 .recovery-card .row:hover { transform: none; background: var(--surface); border-color: var(--border); }
@@ -1056,6 +1064,8 @@ html[data-ui-mode="cinema"] .terminal-stage + .recovery-card { margin-top: 16px;
   backdrop-filter: blur(2px);
   z-index: var(--z-scrim, 40);
   animation: fadeIn 0.24s var(--ease);
+  touch-action: none;
+  overscroll-behavior: none;
 }
 .inline-confirm-overlay {
   position: fixed;
@@ -1065,6 +1075,8 @@ html[data-ui-mode="cinema"] .terminal-stage + .recovery-card { margin-top: 16px;
   place-items: center;
   padding: 20px;
   background: rgba(4, 7, 12, 0.62);
+  touch-action: none;
+  overscroll-behavior: none;
 }
 .inline-confirm {
   width: min(420px, 100%);
@@ -1075,7 +1087,7 @@ html[data-ui-mode="cinema"] .terminal-stage + .recovery-card { margin-top: 16px;
   box-shadow: var(--shadow);
 }
 .inline-confirm h2 { margin: 0; font-size: 16px; }
-.inline-confirm p { margin: 10px 0 18px; color: var(--text-2); font-size: 13px; line-height: 1.6; white-space: pre-line; max-height: 55vh; overflow-y: auto; }
+.inline-confirm p { margin: 10px 0 18px; color: var(--text-2); font-size: 13px; line-height: 1.6; white-space: pre-line; max-height: 55vh; max-height: 55dvh; overflow-y: auto; overscroll-behavior: contain; }
 .inline-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .inline-confirm-actions button { min-height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text); cursor: pointer; }
 .inline-confirm-actions button.is-primary { border-color: var(--accent-line); color: var(--accent-2); background: var(--accent-soft); }
@@ -2922,6 +2934,8 @@ html[data-ui-mode="cinema"] .hit-sb-pill {
   place-items: center;
   padding: 40px;
   animation: fadeIn 0.24s var(--ease);
+  touch-action: none;
+  overscroll-behavior: none;
 }
 .lightbox img { max-width: 100%; max-height: 100%; border-radius: var(--mc-radius-md); box-shadow: var(--shadow); }
 .lightbox .lightbox-cap {
@@ -4031,7 +4045,7 @@ html[data-ui-mode="cinema"] .assembly-viewer-close { border-radius: 0; }
     -webkit-box-orient: vertical;
     overflow: hidden;
   }
-  .assembly-viewer-close { min-height: 44px; padding: 0 14px; }
+  .assembly-viewer-close { min-width: 44px; min-height: 44px; padding: 0 14px; }
   .assembly-parts {
     top: auto;
     bottom: 104px;
@@ -4634,6 +4648,8 @@ html.is-theme-switching *::after {
     opacity: 0;
     pointer-events: none;
     transition: opacity 0.2s var(--ease);
+    touch-action: none;
+    overscroll-behavior: none;
   }
   .mobile-more-scrim[hidden] { display: none; }
   .mobile-more-scrim.is-open { opacity: 1; pointer-events: auto; }
@@ -4646,7 +4662,8 @@ html.is-theme-switching *::after {
     right: 0;
     bottom: 0;
     z-index: 66;
-    max-height: min(78dvh, 560px);
+    max-height: 85vh;
+    max-height: 85dvh;
     background: var(--surface);
     border-top: 1px solid var(--border-strong);
     border-radius: var(--mc-radius-xl) var(--mc-radius-xl) 0 0;
@@ -4881,8 +4898,12 @@ html.is-theme-switching *::after {
   .content,
   html[data-ui-mode="cinema"] .content {
     padding: 12px 14px 28px;
-    overflow: visible;
+    overflow-x: clip;
+    overflow-y: visible;
     scrollbar-gutter: auto;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
   }
   .config-field .cf-desc.mono {
     overflow-wrap: break-word;
@@ -4897,6 +4918,35 @@ html.is-theme-switching *::after {
   .card { padding: 13px 14px; }
   .card-head { flex-wrap: wrap; gap: 8px; }
   .card-head-actions { width: 100%; flex-wrap: wrap; justify-content: flex-start; }
+  #content > *,
+  .content > *,
+  .card,
+  .row,
+  .row-main,
+  .row-list,
+  .grid,
+  .kpi-row,
+  .card-head,
+  .card-head-actions {
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+  .row-meta {
+    min-width: 0;
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+  .log-sources {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+  .log-sources summary {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+  }
 
   /* 表单、参数行、导入映射、ACL 与迁移工具移动端自适应 */
   .field.is-inline { flex-direction: column; align-items: stretch; gap: 5px; }
@@ -5719,6 +5769,8 @@ button.kpi.is-link:hover .kpi-go { opacity: 0.9; transform: none; }
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.16s cubic-bezier(0.4, 0, 1, 1);
+  touch-action: none;
+  overscroll-behavior: none;
 }
 [data-theme="light"] .cfg-search-overlay {
   background: rgba(16, 24, 40, 0.32);
@@ -6723,30 +6775,62 @@ html[data-ui-mode="cinema"] .cfg-search-status-banner {
   }
 }
 
-/* Modal scroll-lock & touch-friendly mobile controls
-   仅在 html 与桌面内部滚动容器 .content 上锁滚动，绝不对 body 施加 overflow:hidden，
-   杜绝移动端 390px 弹出模态框时 scrollY 骤跳归零。 */
+/* Modal & drawer scroll-lock & touch-friendly mobile controls
+   html 与桌面内部滚动容器 .content 使用 overflow:hidden 锁定滚动；
+   body 同步施加 overflow:clip 与 overscroll-behavior:none 阻断背景滚动链，
+   同时不创建新滚动容器，保持 position:sticky 贴顶与移动端 scrollY 零跳变。 */
 html:has(.cfg-search-overlay.is-open),
 html:has(.health-clinic-modal-overlay.is-open),
 html:has(.acl-modal-overlay),
-html:has(.mc-bi-overlay.is-open),
+html:has(.mc-bi-overlay:not([hidden])),
 html:has(.inline-confirm-overlay.is-open),
+html:has(.lightbox.is-open),
 html:has(.assembly-viewer:not([hidden])),
+html:has(.drawer.is-open),
+html:has(.mobile-more-sheet.is-open),
 html:has(dialog[open]) {
   overflow: hidden;
+  overscroll-behavior: none;
+}
+html:has(.cfg-search-overlay.is-open) > body,
+html:has(.health-clinic-modal-overlay.is-open) > body,
+html:has(.acl-modal-overlay) > body,
+html:has(.mc-bi-overlay:not([hidden])) > body,
+html:has(.inline-confirm-overlay.is-open) > body,
+html:has(.lightbox.is-open) > body,
+html:has(.assembly-viewer:not([hidden])) > body,
+html:has(.drawer.is-open) > body,
+html:has(.mobile-more-sheet.is-open) > body,
+html:has(dialog[open]) > body {
+  overflow: clip;
   overscroll-behavior: none;
 }
 body:has(.cfg-search-overlay.is-open) .content,
 body:has(.health-clinic-modal-overlay.is-open) .content,
 body:has(.acl-modal-overlay) .content,
-body:has(.mc-bi-overlay.is-open) .content,
+body:has(.mc-bi-overlay:not([hidden])) .content,
 body:has(.inline-confirm-overlay.is-open) .content,
-body:has(.assembly-viewer:not([hidden])) .content {
+body:has(.lightbox.is-open) .content,
+body:has(.assembly-viewer:not([hidden])) .content,
+body:has(.drawer.is-open) .content,
+body:has(.mobile-more-sheet.is-open) .content,
+html:has(dialog[open]) .content {
   overflow: hidden;
   overscroll-behavior: none;
 }
 
+@media (max-width: 860px) and (orientation: portrait) {
+  .cfg-search-dialog {
+    max-height: 86vh;
+    max-height: 86dvh;
+  }
+}
+
 @media (hover: none), (pointer: coarse) {
+  .cfg-search-dialog {
+    max-height: 86vh;
+    max-height: 86dvh;
+  }
   .cfg-search-input {
     font-size: max(16px, 1rem);
   }
@@ -6763,6 +6847,31 @@ body:has(.assembly-viewer:not([hidden])) .content {
     min-height: 44px;
     padding-top: 10px;
     padding-bottom: 10px;
+  }
+  .lightbox-close {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .assembly-viewer-close {
+    height: auto;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 14px;
+  }
+  .drawer-head .icon-btn,
+  .mobile-more-close {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .health-clinic-modal-head .btn,
+  .mc-tour-close {
+    height: auto;
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 
@@ -11433,6 +11542,8 @@ html[data-ui-mode="cinema"] .inline-confirm-actions button {
   background: color-mix(in srgb, var(--bg) 72%, transparent);
   opacity: 0;
   transition: opacity 0.16s var(--ease);
+  touch-action: none;
+  overscroll-behavior: none;
 }
 
 .health-clinic-modal-overlay.is-open {
@@ -11494,10 +11605,12 @@ html[data-ui-mode="cinema"] .inline-confirm-actions button {
   scroll-padding-bottom: 20px;
   box-shadow: inset 0 -14px 12px -12px color-mix(in srgb, var(--text) 14%, transparent);
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 12px;
   min-width: 0;
+  min-height: 0;
 }
 
 .health-clinic-preview-top {
