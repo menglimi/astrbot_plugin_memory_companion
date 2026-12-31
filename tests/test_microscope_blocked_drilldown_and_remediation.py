@@ -297,6 +297,45 @@ class MicroscopeBlockedDrilldownAndRemediationTests(unittest.IsolatedAsyncioTest
         self.assertEqual(filter_data["matched_total"], 1)
         self.assertEqual(filter_data["items"][0]["id"], "mem_exp_01")
 
+    async def test_remediate_reactivate_closes_pending_review_queue_row(self) -> None:
+        await self._seed(
+            MemoryRecord(
+                id="mem_react_pending_01",
+                memory_type="stable_fact",
+                subject=EntityRef(kind="user", id="u_react", name="Dana"),
+                scope="private",
+                session_id="qq:private:u_react",
+                platform="onebot_qq",
+                visibility="private_pair",
+                lifecycle="short_term_candidate",
+                review_status="pending",
+                content="Dana collects vintage vinyl records.",
+                importance=0.80,
+            )
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        with self.service.store._lock:
+            self.service.store._conn.execute(
+                "INSERT INTO review_queue(id, memory_id, reason, status, created_at, updated_at) "
+                "VALUES (?, ?, 'pending_review', 'pending', ?, ?)",
+                ("review_react_pending_01", "mem_react_pending_01", now, now),
+            )
+            self.service.store._conn.commit()
+
+        st, _ = await self._post(
+            "/memory/remediate",
+            self.api.memory_remediate,
+            {"id": "mem_react_pending_01", "action": "reactivate"},
+        )
+
+        self.assertEqual(st, 200)
+        with self.service.store._lock:
+            row = self.service.store._conn.execute(
+                "SELECT status FROM review_queue WHERE memory_id=?",
+                ("mem_react_pending_01",),
+            ).fetchone()
+        self.assertEqual("auto", row["status"])
+
     async def test_remediate_reactivate_moves_excluded_to_selected_and_reverts_cleanly(self) -> None:
         past_iso = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()
         await self._seed(

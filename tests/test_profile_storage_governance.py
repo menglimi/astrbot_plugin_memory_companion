@@ -655,6 +655,44 @@ class ProfileStorageGovernanceTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual([candidate.id], [row.id for row in active])
 
+    async def test_manual_approval_promotes_non_rule_profile_only_when_gate_passes(
+        self,
+    ) -> None:
+        store, _path = self.make_store()
+        activatable = profile_record(
+            record_id="non-rule-activatable",
+            value="主人",
+            source_id="timeline-non-rule-activatable",
+            state="candidate",
+        )
+        activatable.metadata["extractor"] = "rule_profile_v1"
+        activatable.metadata["extraction_quality"] = "explicit"
+        activatable.metadata["evidence_strength"] = "user_confirmed"
+        await store.insert_memory(activatable, "profile_candidate_requires_review")
+
+        low_quality = profile_record(
+            record_id="non-rule-low-quality",
+            value="宝宝",
+            source_id="timeline-non-rule-low-quality",
+            state="candidate",
+        )
+        low_quality.metadata["extractor"] = "rule_profile_v1"
+        low_quality.metadata["extraction_quality_score"] = 0.4
+        await store.insert_memory(low_quality, "profile_candidate_requires_review")
+
+        self.assertTrue(await store.update_review_status(activatable.id, "auto"))
+        self.assertTrue(await store.update_review_status(low_quality.id, "auto"))
+
+        approved = await store.get_memory(activatable.id)
+        self.assertEqual("active", approved.metadata["profile_state"])
+        self.assertEqual("active", approved.metadata["profile_status"])
+        self.assertEqual("stable_memory", approved.lifecycle)
+        below_gate = await store.get_memory(low_quality.id)
+        self.assertEqual("candidate", below_gate.metadata["profile_state"])
+        self.assertEqual(
+            "candidate", below_gate.metadata.get("profile_status", "candidate")
+        )
+
     async def test_manual_approval_rejects_rule_profile_without_dimension(
         self,
     ) -> None:
