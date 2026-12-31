@@ -4001,6 +4001,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         task = self._spawn_background(
             self._lifecycle_maintenance_dispatch_loop(),
             label="lifecycle-maintenance",
+            defer_during_grace=True,
         )
         self._maintenance_dispatch_task = task
         if task is not None:
