@@ -1333,6 +1333,7 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         self._person_card_cache: dict[tuple[Any, ...], tuple[float, str, str]] = {}
         self.store.register_invalidation("person_card", self._invalidate_person_card_cache)
         self._person_weight_refresh_pending: OrderedDict[tuple[str, str, str], float] = OrderedDict()
+        self._person_weight_refresh_attempts: dict[tuple[str, str, str], int] = {}
         self._person_weight_refresh_last_at: dict[tuple[str, str, str], float] = {}
         self._person_weight_refresh_task: asyncio.Task[Any] | None = None
         self._person_weight_refresh_wakeup: asyncio.Event | None = None
@@ -10756,6 +10757,8 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         if not isinstance(pending, OrderedDict):
             pending = OrderedDict()
             self._person_weight_refresh_pending = pending
+        if not isinstance(self.__dict__.get("_person_weight_refresh_attempts"), dict):
+            self._person_weight_refresh_attempts = {}
         if not isinstance(self.__dict__.get("_person_weight_refresh_last_at"), dict):
             self._person_weight_refresh_last_at = {}
         if "_person_weight_refresh_task" not in self.__dict__:
@@ -10950,15 +10953,35 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
                         or getattr(self.store, "_closed", False)
                     ):
                         break
+                    failed_at = time.monotonic()
+                    attempts_map = self._person_weight_refresh_attempts
+                    requeued = 0
+                    dropped = 0
+                    for key in due_keys:
+                        attempts = int(attempts_map.get(key, 0)) + 1
+                        if attempts >= 3:
+                            attempts_map.pop(key, None)
+                            dropped += 1
+                            continue
+                        attempts_map[key] = attempts
+                        pending[key] = failed_at + 60.0 - debounce
+                        requeued += 1
+                    while len(pending) > 1024:
+                        old_key, _ = pending.popitem(last=False)
+                        attempts_map.pop(old_key, None)
                     logger.warning(
-                        "[MemoryCompanion] 人物分量增量刷新失败，已跳过本批: count=%s error=%s",
+                        "[MemoryCompanion] 人物分量增量刷新失败，已回填本批退避重试: count=%s requeued=%s dropped=%s error=%s",
                         len(due_keys),
+                        requeued,
+                        dropped,
                         self._describe_exception(exc),
                     )
                     continue
                 finished_at = time.monotonic()
+                attempts_map = self._person_weight_refresh_attempts
                 for key in due_keys:
                     last_at_map[key] = finished_at
+                    attempts_map.pop(key, None)
                 if len(last_at_map) > 2048:
                     oldest_keys = sorted(last_at_map.items(), key=lambda item: item[1])[:512]
                     for old_key, _ in oldest_keys:
@@ -11004,6 +11027,9 @@ class MemoryCompanionService(SummaryAdmissionMethods, SummaryStatusMethods):
         pending = self.__dict__.get("_person_weight_refresh_pending")
         if isinstance(pending, OrderedDict):
             pending.clear()
+        attempts_map = self.__dict__.get("_person_weight_refresh_attempts")
+        if isinstance(attempts_map, dict):
+            attempts_map.clear()
         if isinstance(task, asyncio.Task) and not task.done():
             task.cancel()
             return task
