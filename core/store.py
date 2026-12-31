@@ -27584,6 +27584,14 @@ class MemoryStore(SummaryBatchStore):
                     ),
                 )
                 refreshed = self._conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
+                if review_status is not None and next_review_status != "pending":
+                    queue_status = (
+                        "rejected" if next_review_status == "rejected" else "auto"
+                    )
+                    self._conn.execute(
+                        "UPDATE review_queue SET status=?, updated_at=? WHERE memory_id=? AND status='pending'",
+                        (queue_status, utc_now(), memory_id),
+                    )
                 self._upsert_memory_fts_row(refreshed)
                 updated = cur.rowcount > 0
                 is_core = self._row_is_core_memory(refreshed)
@@ -28506,16 +28514,61 @@ class MemoryStore(SummaryBatchStore):
                     and extractor in self.PROFILE_RULE_EXTRACTORS
                 )
                 if not is_rule_profile:
-                    self._conn.execute(
-                        "UPDATE memories SET review_status=?, lifecycle=?, validity_status=?, updated_at=? WHERE id=?",
-                        (
-                            review_status,
-                            lifecycle,
-                            "archived" if lifecycle == "archived" else "active",
-                            now,
-                            memory_id,
-                        ),
+                    profile_state = clean_text(
+                        metadata.get("profile_state")
+                        or metadata.get("profile_status"),
+                        40,
+                    ).lower()
+                    is_profile = (
+                        record.memory_type in self.PROFILE_MEMORY_TYPES
+                        or bool(profile_state)
                     )
+                    profile_activated = False
+                    if (
+                        review_status == "auto"
+                        and is_profile
+                        and profile_state in {"candidate", "pending"}
+                    ):
+                        activation_probe = {
+                            **metadata,
+                            "profile_state": "active",
+                            "profile_status": "active",
+                        }
+                        allowed, _reason = profile_quality_decision(
+                            {
+                                "memory_type": record.memory_type,
+                                "metadata": activation_probe,
+                            },
+                            require_active=True,
+                        )
+                        if allowed:
+                            metadata["profile_state"] = "active"
+                            metadata["profile_status"] = "active"
+                            metadata["profile_status_updated_at"] = now
+                            profile_activated = True
+                    if profile_activated:
+                        self._conn.execute(
+                            "UPDATE memories SET review_status=?, lifecycle=?, validity_status=?, metadata=?, updated_at=? WHERE id=?",
+                            (
+                                review_status,
+                                lifecycle,
+                                "archived" if lifecycle == "archived" else "active",
+                                json_dumps(metadata),
+                                now,
+                                memory_id,
+                            ),
+                        )
+                    else:
+                        self._conn.execute(
+                            "UPDATE memories SET review_status=?, lifecycle=?, validity_status=?, updated_at=? WHERE id=?",
+                            (
+                                review_status,
+                                lifecycle,
+                                "archived" if lifecycle == "archived" else "active",
+                                now,
+                                memory_id,
+                            ),
+                        )
                     self._conn.execute(
                         "UPDATE review_queue SET status=?, updated_at=? WHERE memory_id=?",
                         (review_status, now, memory_id),
