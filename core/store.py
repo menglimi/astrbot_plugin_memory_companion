@@ -2260,7 +2260,12 @@ class MemoryStore(SummaryBatchStore):
             self._discard_acl_projection_pending_sync()
             raise
         else:
-            self._conn.commit()
+            try:
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                self._discard_acl_projection_pending_sync()
+                raise
             self._flush_acl_projection_pending_sync()
 
     def register_invalidation(self, name: str, callback: Callable[[], None]) -> None:
