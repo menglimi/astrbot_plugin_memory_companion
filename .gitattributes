@@ -1,2 +1,21 @@
-# Keep development tests out of installable source archives.
+# Keep development tests, offline evaluations, benchmarks, and dev tooling
+# out of installable source archives (git archive / GitHub source ZIP).
 /tests export-ignore
+/benchmarks export-ignore
+/tools export-ignore
+/.github export-ignore
+/docs/*.md export-ignore
+/docs/evaluations export-ignore
+/docs/contracts/*/*/README.md export-ignore
+/docs/contracts/*/*/examples export-ignore
+/docs/contracts/*/*/fixtures export-ignore
+/scripts/* export-ignore
+/scripts/__init__.py -export-ignore
+/scripts/memory_mcp_server.py -export-ignore
+/conftest.py export-ignore
+/pyproject.toml export-ignore
+/requirements-dev.txt export-ignore
+/.editorconfig export-ignore
+/.gitattributes export-ignore
+/.gitignore export-ignore
+/.lexicon-budget.json export-ignore
