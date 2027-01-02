@@ -37,6 +37,9 @@ jobs:
       - name: Check release hygiene
         run: python scripts/check_release.py --repo .
 
+      - name: Check release archive budget
+        run: python scripts/check_release.py --repo . --check-archive
+
       - name: Byte-compile every module
         run: python -m compileall -q .
 
